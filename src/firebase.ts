@@ -9,6 +9,8 @@ import {
   reload,
   signOut,
   onAuthStateChanged,
+  setPersistence,
+  browserLocalPersistence,
   User,
 } from 'firebase/auth';
 import {
@@ -27,6 +29,10 @@ import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
+// Keep session permanently across tab closes and computer restarts
+const persistenceReady = setPersistence(auth, browserLocalPersistence).catch((err) => {
+  console.warn('[Auth] Persistance locale ignorée :', err);
+});
 // CRITICAL: Must pass firestoreDatabaseId
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const storage = getStorage(app);
@@ -34,11 +40,15 @@ export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 
 export async function signInWithGoogle(): Promise<User> {
+  await persistenceReady;
+  await setPersistence(auth, browserLocalPersistence).catch(() => {});
   const result = await signInWithPopup(auth, googleProvider);
   return result.user;
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {
+  await persistenceReady;
+  await setPersistence(auth, browserLocalPersistence).catch(() => {});
   const result = await signInWithEmailAndPassword(auth, email.trim(), password);
   return result.user;
 }

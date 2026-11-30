@@ -2,6 +2,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  onSnapshot,
   collection,
   query,
   where,
@@ -59,6 +60,15 @@ const SCHEMA_VERSION = 2;
 
 let knownCabinetCloudReady = false;
 let lastHydratedCloudUpdatedAt: string | null = null;
+let isPushingToCloud = false;
+
+export type CloudSyncActivityState = 'idle' | 'syncing' | 'synced' | 'error';
+
+function emitCloudSyncActivity(state: CloudSyncActivityState) {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('vp-cloud-sync-activity', { detail: { state } }));
+  }
+}
 
 function sanitizeValue(value: any): any {
   if (value === undefined) return null;
@@ -318,8 +328,16 @@ export async function pushCabinetStateToFirestore(
   const wsPath = `workspaces/${CABINET_WORKSPACE_ID}`;
   const wsRef = doc(db, 'workspaces', CABINET_WORKSPACE_ID);
 
+  isPushingToCloud = true;
+  emitCloudSyncActivity('syncing');
   try {
     const existingWs = await getDoc(wsRef);
+    const existingMissionsCount = existingWs.exists() ? Number(existingWs.data()?.totalMissions || 0) : 0;
+    // Safety guard: never overwrite an existing populated cabinet in Firestore with an empty cold-started server DB
+    if (existingMissionsCount > 0 && missions.length === 0) {
+      throw new Error('Protection anti-écrasement : le serveur vient de redémarrer avec une base vide. Rechargement automatique depuis le Cloud.');
+    }
+
     const existingChunkIds: string[] = existingWs.exists() && Array.isArray(existingWs.data()?.chunkIds)
       ? existingWs.data().chunkIds
       : [];
@@ -378,12 +396,29 @@ export async function pushCabinetStateToFirestore(
       }
       await delBatch.commit();
     }
-  } catch (err) {
+
+    // Capture exact server timestamp so our real-time onSnapshot listener knows this update came from us
+    try {
+      const committedSnap = await getDoc(wsRef);
+      const committedTs = formatUpdatedAt(committedSnap.data()?.updatedAt);
+      if (committedTs) {
+        lastHydratedCloudUpdatedAt = committedTs;
+      }
+    } catch {
+      lastHydratedCloudUpdatedAt = new Date().toISOString();
+    }
+  } catch (err: any) {
+    emitCloudSyncActivity('error');
+    if (String(err?.message || '').includes('Protection anti-écrasement')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, wsPath);
+  } finally {
+    isPushingToCloud = false;
   }
 
   knownCabinetCloudReady = true;
-  lastHydratedCloudUpdatedAt = new Date().toISOString();
+  emitCloudSyncActivity('synced');
   window.dispatchEvent(new CustomEvent('vp-firestore-sync-changed'));
   return {
     chunksWritten: chunkSpecs.length,
@@ -481,15 +516,74 @@ export function scheduleAutoSyncToFirestore(delayMs = 2000): void {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) return;
   if (autoSyncTimer) clearTimeout(autoSyncTimer);
+  emitCloudSyncActivity('syncing');
   autoSyncTimer = setTimeout(async () => {
     try {
       if (!knownCabinetCloudReady) {
         const status = await getFirestoreCabinetStatus();
-        if (!status.authorized || !status.hasCloudData) return;
+        if (!status.authorized || !status.hasCloudData) {
+          emitCloudSyncActivity('idle');
+          return;
+        }
       }
       await pushCabinetStateToFirestore();
-    } catch (err) {
+    } catch (err: any) {
       console.warn('[Firestore AutoSync] Synchronisation différée ignorée :', err);
+      if (String(err?.message || '').includes('Protection anti-écrasement')) {
+        try {
+          await hydrateBackendFromFirestore(true);
+        } catch {}
+      }
     }
   }, delayMs);
+}
+
+/**
+ * Subscribe in real time to the shared VP Expertise workspace document.
+ * Whenever another device (e.g. Valentine's iPhone or another browser tab) saves changes,
+ * this device automatically hydrates the latest state without requiring any manual refresh.
+ */
+export function subscribeToCabinetWorkspace(onRemoteHydrated: () => void): () => void {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) {
+    return () => {};
+  }
+
+  const wsPath = `workspaces/${CABINET_WORKSPACE_ID}`;
+  const wsRef = doc(db, 'workspaces', CABINET_WORKSPACE_ID);
+  let hydratingFromSnapshot = false;
+
+  return onSnapshot(
+    wsRef,
+    async (snap) => {
+      if (!snap.exists() || isPushingToCloud || hydratingFromSnapshot) return;
+      if (snap.metadata.hasPendingWrites) return;
+
+      const remoteUpdatedAt = formatUpdatedAt(snap.data()?.updatedAt);
+      knownCabinetCloudReady = true;
+
+      if (!remoteUpdatedAt || remoteUpdatedAt === lastHydratedCloudUpdatedAt) {
+        return;
+      }
+
+      hydratingFromSnapshot = true;
+      emitCloudSyncActivity('syncing');
+      try {
+        const res = await hydrateBackendFromFirestore(true);
+        if (res.hydrated) {
+          onRemoteHydrated();
+        }
+        emitCloudSyncActivity('synced');
+      } catch (err) {
+        console.warn('[Firestore Realtime] Hydratation temps réel ignorée :', err);
+        emitCloudSyncActivity('error');
+      } finally {
+        hydratingFromSnapshot = false;
+      }
+    },
+    (error) => {
+      emitCloudSyncActivity('error');
+      handleFirestoreError(error, OperationType.GET, wsPath);
+    }
+  );
 }

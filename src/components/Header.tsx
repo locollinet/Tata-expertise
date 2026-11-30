@@ -1,12 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { Calendar, FolderKanban, Receipt, Calculator, Plus, Cloud, LogIn, LogOut, CheckCircle2, Sparkles, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Mail, Lock } from 'lucide-react';
+import { Calendar, FolderKanban, Receipt, Calculator, Plus, Cloud, LogOut, CheckCircle2, Sparkles, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2 } from 'lucide-react';
 import {
   auth,
-  signInWithGoogle,
-  signInWithEmail,
-  sendCabinetPasswordReset,
-  sendCabinetEmailVerification,
-  refreshCurrentUser,
   logOut,
 } from '../firebase.js';
 import { onAuthStateChanged, User } from 'firebase/auth';
@@ -14,8 +9,8 @@ import {
   getFirestoreCabinetStatus,
   pushCabinetStateToFirestore,
   hydrateBackendFromFirestore,
-  isAuthorizedCabinetEmail,
   FirestoreCabinetStatus,
+  CloudSyncActivityState,
 } from '../utils/firestoreSync.js';
 import { 
   getLocalSyncStatus, 
@@ -24,7 +19,6 @@ import {
   enableAutoDownloadSync,
   detectBrowser,
   isInsideIframe,
-  isFileSystemAccessSupported
 } from '../utils/localFolderSync.js';
 import { restoreMissingUploadsToServer } from '../utils/storageSync.js';
 
@@ -47,10 +41,6 @@ export const Header: React.FC<HeaderProps> = ({
   urgentCount = 0,
 }) => {
   const [user, setUser] = useState<User | null>(null);
-  const [authLoading, setAuthLoading] = useState(false);
-  const [loginEmail, setLoginEmail] = useState('valentine.pecheux@vpexpertise.com');
-  const [loginPassword, setLoginPassword] = useState('');
-  const [authFeedback, setAuthFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [syncFolderName, setSyncFolderName] = useState<string | null>(null);
   const [syncLastPath, setSyncLastPath] = useState<string | null>(null);
   const [showSyncModal, setShowSyncModal] = useState(false);
@@ -59,15 +49,15 @@ export const Header: React.FC<HeaderProps> = ({
   const [syncSuccessMsg, setSyncSuccessMsg] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
-  // Firebase Firestore cloud sync modal state
+  // Automatic cloud save status
   const [showCloudModal, setShowCloudModal] = useState(false);
   const [cloudStatus, setCloudStatus] = useState<FirestoreCabinetStatus | null>(null);
+  const [cloudActivity, setCloudActivity] = useState<CloudSyncActivityState>('synced');
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudFeedback, setCloudFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const currentBrowser = detectBrowser();
   const insideIframe = isInsideIframe();
-  const nativeSupported = isFileSystemAccessSupported();
 
   const refreshCloudStatus = async () => {
     try {
@@ -88,13 +78,21 @@ export const Header: React.FC<HeaderProps> = ({
       setSyncFolderName(s.connected ? s.folderName : null);
       setSyncLastPath(s.lastPath);
     };
+    const handleSyncActivity = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ state?: CloudSyncActivityState }>).detail;
+      if (detail?.state) {
+        setCloudActivity(detail.state);
+      }
+    };
     refreshSync();
     window.addEventListener('vp-local-sync-changed', refreshSync);
     window.addEventListener('vp-firestore-sync-changed', refreshCloudStatus);
+    window.addEventListener('vp-cloud-sync-activity', handleSyncActivity);
     return () => {
       unsubscribe();
       window.removeEventListener('vp-local-sync-changed', refreshSync);
       window.removeEventListener('vp-firestore-sync-changed', refreshCloudStatus);
+      window.removeEventListener('vp-cloud-sync-activity', handleSyncActivity);
     };
   }, []);
 
@@ -154,115 +152,8 @@ export const Header: React.FC<HeaderProps> = ({
     setSyncSuccessMsg(null);
   };
 
-  const formatFirebaseAuthError = (err: any): string => {
-    const code = String(err?.code || '');
-    if (code.includes('invalid-credential') || code.includes('wrong-password') || code.includes('user-not-found')) {
-      return 'E-mail ou mot de passe incorrect.';
-    }
-    if (code.includes('too-many-requests')) {
-      return 'Trop de tentatives. Patientez quelques minutes avant de réessayer.';
-    }
-    if (code.includes('popup-closed-by-user')) {
-      return 'Fenêtre de connexion Google fermée.';
-    }
-    return err?.message || 'Erreur lors de la connexion.';
-  };
-
-  const handleLogin = async () => {
-    setAuthFeedback(null);
-    try {
-      setAuthLoading(true);
-      await signInWithGoogle();
-    } catch (err: any) {
-      console.error('Erreur authentification Firebase:', err);
-      setAuthFeedback({ type: 'error', text: formatFirebaseAuthError(err) });
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleEmailLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!loginEmail.trim() || !loginPassword) return;
-    setAuthFeedback(null);
-    try {
-      setAuthLoading(true);
-      await signInWithEmail(loginEmail, loginPassword);
-      setLoginPassword('');
-    } catch (err: any) {
-      console.error('Erreur authentification e-mail:', err);
-      setAuthFeedback({ type: 'error', text: formatFirebaseAuthError(err) });
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handlePasswordReset = async () => {
-    if (!loginEmail.trim()) {
-      setAuthFeedback({ type: 'error', text: 'Indiquez votre adresse e-mail ci-dessus.' });
-      return;
-    }
-    setAuthFeedback(null);
-    try {
-      setAuthLoading(true);
-      await sendCabinetPasswordReset(loginEmail);
-      setAuthFeedback({
-        type: 'success',
-        text: `Un e-mail de réinitialisation vient d’être envoyé à ${loginEmail.trim()}.`,
-      });
-    } catch (err: any) {
-      setAuthFeedback({ type: 'error', text: formatFirebaseAuthError(err) });
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleSendVerificationEmail = async () => {
-    setAuthFeedback(null);
-    try {
-      setAuthLoading(true);
-      await sendCabinetEmailVerification();
-      setAuthFeedback({
-        type: 'success',
-        text: `Lien de confirmation envoyé à ${user?.email}. Cliquez dessus dans votre boîte mail puis cliquez sur « J’ai validé — Actualiser ».`,
-      });
-    } catch (err: any) {
-      setAuthFeedback({ type: 'error', text: formatFirebaseAuthError(err) });
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleRefreshVerification = async () => {
-    setAuthFeedback(null);
-    try {
-      setAuthLoading(true);
-      const updated = await refreshCurrentUser();
-      setUser(updated ? ({ ...updated } as User) : null);
-      if (updated?.emailVerified) {
-        const res = await hydrateBackendFromFirestore(true);
-        if (res.hydrated) onCloudDataChanged?.();
-        await refreshCloudStatus();
-        setAuthFeedback({
-          type: 'success',
-          text: 'Adresse e-mail confirmée ! Vos données VP Expertise sont synchronisées.',
-        });
-      } else {
-        setAuthFeedback({
-          type: 'error',
-          text: 'Pas encore confirmé : cliquez d’abord sur le lien reçu dans votre boîte mail.',
-        });
-      }
-    } catch (err: any) {
-      setAuthFeedback({ type: 'error', text: formatFirebaseAuthError(err) });
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
   const handleLogout = async () => {
     try {
-      setAuthFeedback(null);
       await logOut();
     } catch (err) {
       console.error(err);
@@ -271,7 +162,6 @@ export const Header: React.FC<HeaderProps> = ({
 
   const handleOpenCloudModal = () => {
     setCloudFeedback(null);
-    setAuthFeedback(null);
     setShowCloudModal(true);
     refreshCloudStatus();
   };
@@ -410,29 +300,33 @@ export const Header: React.FC<HeaderProps> = ({
               )}
             </button>
 
-            {/* Firebase Firestore Cloud Sync Button */}
+            {/* Passive Automatic Cloud Save Indicator (no manual action required) */}
             <button
               type="button"
               onClick={handleOpenCloudModal}
-              className={`flex items-center space-x-1.5 px-2 lg:px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                cloudStatus?.hasCloudData
-                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
-                  : 'bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100'
+              className={`flex items-center space-x-1.5 px-2 lg:px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                cloudActivity === 'syncing'
+                  ? 'bg-sky-50 text-sky-800 border border-sky-200'
+                  : 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
               }`}
               title={
                 cloudStatus?.hasCloudData
-                  ? `Base Firebase synchronisée (${cloudStatus.totalMissions} dossiers, ${cloudStatus.totalInvoices} factures)`
-                  : 'Configurer la sauvegarde cloud Firebase Firestore'
+                  ? `Sauvegarde automatique active (${cloudStatus.totalMissions} dossiers, ${cloudStatus.totalInvoices} factures)`
+                  : 'Sauvegarde automatique active'
               }
             >
-              <Cloud className={`w-3.5 h-3.5 shrink-0 ${cloudStatus?.hasCloudData ? 'text-emerald-600' : 'text-amber-600'}`} />
+              {cloudActivity === 'syncing' ? (
+                <Loader2 className="w-3.5 h-3.5 shrink-0 text-sky-600 animate-spin" />
+              ) : (
+                <Cloud className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+              )}
               <span className="hidden xl:inline">
-                {cloudStatus?.hasCloudData ? 'Firebase OK' : 'Firebase'}
+                {cloudActivity === 'syncing' ? 'Enregistrement…' : 'Sauvegardé'}
               </span>
             </button>
 
-            {/* User authentication */}
-            {user ? (
+            {/* User profile & logout */}
+            {user && (
               <div className="flex items-center space-x-1 bg-slate-50 border border-slate-200 rounded-lg p-1 pr-1.5">
                 {user.photoURL ? (
                   <img src={user.photoURL} alt={user.displayName || 'Utilisateur'} className="w-7 h-7 rounded-md object-cover shrink-0" />
@@ -444,22 +338,11 @@ export const Header: React.FC<HeaderProps> = ({
                 <button
                   onClick={handleLogout}
                   title="Déconnexion"
-                  className="text-slate-400 hover:text-rose-600 p-1 rounded transition-colors"
+                  className="text-slate-400 hover:text-rose-600 p-1 rounded transition-colors cursor-pointer"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                 </button>
               </div>
-            ) : (
-              <button
-                type="button"
-                onClick={handleOpenCloudModal}
-                disabled={authLoading}
-                className="inline-flex items-center space-x-1.5 px-2 py-1.5 lg:px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                title="Connexion à votre espace sécurisé"
-              >
-                <LogIn className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                <span className="hidden 2xl:inline">{authLoading ? 'Connexion...' : 'Connexion'}</span>
-              </button>
             )}
 
             {/* AI Assistant Button */}
@@ -718,19 +601,19 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
         </div>
       )}
-      {/* Modal Base de Données Cloud Firebase Firestore */}
+      {/* Modal Sauvegarde Automatique Cloud (information + secours discret) */}
       {showCloudModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full p-6 space-y-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4">
             <div className="flex items-start justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center space-x-2.5">
-                <div className="w-9 h-9 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-center text-[#0f3854]">
+                <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700">
                   <Cloud className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">Espace Cloud VP Expertise (Firebase)</h3>
+                  <h3 className="text-sm font-bold text-slate-900">Sauvegarde automatique active</h3>
                   <p className="text-xs text-slate-500">
-                    Base partagée et sécurisée du cabinet (valentine.pecheux@vpexpertise.com)
+                    Connectée en continu ({user?.email})
                   </p>
                 </div>
               </div>
@@ -743,164 +626,42 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             </div>
 
-            {!user ? (
-              <div className="space-y-4 text-xs">
-                <form onSubmit={handleEmailLogin} className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
-                  <p className="font-semibold text-slate-800">
-                    Connectez-vous avec votre accès cabinet pour synchroniser automatiquement vos dossiers et pièces :
+            <div className="space-y-3 text-xs">
+              <div className="p-3.5 rounded-xl border bg-emerald-50 border-emerald-200 text-emerald-900 space-y-1">
+                <div className="font-bold flex items-center space-x-1.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>Tout est synchronisé automatiquement en temps réel</span>
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  Vous n’avez rien à cliquer : chaque modification faite sur votre Mac ou votre iPhone est enregistrée et partagée automatiquement entre tous vos appareils.
+                </p>
+                {cloudStatus?.hasCloudData && (
+                  <p className="pt-1 text-[11px] font-medium text-emerald-800">
+                    {cloudStatus.totalMissions} dossiers · {cloudStatus.totalInvoices} factures · {cloudStatus.totalAccountingEntries} écritures compta
+                    {cloudStatus.updatedAt ? ` — Mis à jour le ${new Date(cloudStatus.updatedAt).toLocaleString('fr-FR')}` : ''}
                   </p>
-                  <div className="space-y-2">
-                    <div className="relative">
-                      <Mail className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="email"
-                        required
-                        autoComplete="email"
-                        value={loginEmail}
-                        onChange={(e) => setLoginEmail(e.target.value)}
-                        placeholder="valentine.pecheux@vpexpertise.com"
-                        className="w-full pl-8 pr-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-[#0f3854]"
-                      />
-                    </div>
-                    <div className="relative">
-                      <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="password"
-                        required
-                        autoComplete="current-password"
-                        value={loginPassword}
-                        onChange={(e) => setLoginPassword(e.target.value)}
-                        placeholder="Mot de passe"
-                        className="w-full pl-8 pr-3 py-2 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-[#0f3854]"
-                      />
-                    </div>
-                  </div>
-                  {authFeedback && (
-                    <div className={`p-2.5 rounded-lg border text-[11px] ${authFeedback.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'}`}>
-                      {authFeedback.text}
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <button
-                      type="submit"
-                      disabled={authLoading}
-                      className="inline-flex items-center space-x-2 bg-[#0f3854] hover:bg-[#16496d] disabled:opacity-60 text-white px-4 py-2 rounded-lg font-semibold cursor-pointer"
-                    >
-                      <LogIn className="w-3.5 h-3.5" />
-                      <span>{authLoading ? 'Connexion...' : 'Se connecter'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={authLoading}
-                      onClick={handlePasswordReset}
-                      className="text-[11px] text-[#0f3854] hover:underline font-medium cursor-pointer"
-                    >
-                      Mot de passe oublié ?
-                    </button>
-                  </div>
-                </form>
-
-                <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                  <div className="flex-1 h-px bg-slate-200" />
-                  <span>ou connexion administrateur</span>
-                  <div className="flex-1 h-px bg-slate-200" />
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleLogin}
-                  disabled={authLoading}
-                  className="w-full inline-flex items-center justify-center space-x-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 px-4 py-2 rounded-xl font-semibold cursor-pointer"
-                >
-                  <LogIn className="w-4 h-4 text-slate-600" />
-                  <span>Continuer avec Google</span>
-                </button>
-              </div>
-            ) : !user.emailVerified && isAuthorizedCabinetEmail(user.email) ? (
-              <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-3 text-xs text-amber-900">
-                <p className="font-bold">Dernière étape : confirmer {user.email}</p>
-                <p>
-                  Par sécurité, Firebase demande une confirmation unique de votre adresse e-mail avant d’ouvrir l’accès aux données du cabinet.
-                </p>
-                {authFeedback && (
-                  <div className={`p-2.5 rounded-lg border text-[11px] ${authFeedback.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'}`}>
-                    {authFeedback.text}
-                  </div>
                 )}
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={authLoading}
-                    onClick={handleSendVerificationEmail}
-                    className="inline-flex items-center space-x-1.5 bg-[#0f3854] hover:bg-[#16496d] text-white px-3.5 py-2 rounded-lg font-semibold cursor-pointer"
-                  >
-                    <Mail className="w-3.5 h-3.5" />
-                    <span>Envoyer le lien de confirmation</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={authLoading}
-                    onClick={handleRefreshVerification}
-                    className="inline-flex items-center space-x-1.5 bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 px-3.5 py-2 rounded-lg font-semibold cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>J’ai validé — Actualiser</span>
-                  </button>
-                </div>
               </div>
-            ) : cloudStatus && !cloudStatus.authorized ? (
-              <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl space-y-3 text-xs text-rose-900">
-                <p className="font-bold">Compte non autorisé ({user.email})</p>
-                <p>
-                  L’accès à la base Firebase VP Expertise est strictement réservé à <strong>valentine.pecheux@vpexpertise.com</strong> (et à l’administrateur). Déconnectez-vous puis reconnectez-vous avec votre accès cabinet.
-                </p>
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  className="inline-flex items-center space-x-1.5 bg-white hover:bg-rose-100 border border-rose-300 text-rose-900 px-3 py-1.5 rounded-lg font-semibold cursor-pointer"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span>Se déconnecter</span>
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-3 text-xs">
-                <div className={`p-3.5 rounded-xl border ${cloudStatus?.hasCloudData ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-amber-50 border-amber-200 text-amber-900'}`}>
-                  <div className="font-bold flex items-center space-x-1.5">
-                    <CheckCircle2 className={`w-4 h-4 ${cloudStatus?.hasCloudData ? 'text-emerald-600' : 'text-amber-600'}`} />
-                    <span>
-                      {cloudStatus?.hasCloudData
-                        ? `Cloud VP Expertise synchronisé (${user.email})`
-                        : `Espace Cloud prêt à être initialisé (${user.email})`}
-                    </span>
-                  </div>
-                  {cloudStatus?.hasCloudData ? (
-                    <p className="mt-1 text-[11px]">
-                      {cloudStatus.totalMissions} dossiers · {cloudStatus.totalInvoices} factures · {cloudStatus.totalAccountingEntries} écritures compta · {cloudStatus.totalReportDrafts} rapports
-                      {cloudStatus.updatedAt ? ` — Dernière synchro : ${new Date(cloudStatus.updatedAt).toLocaleString('fr-FR')}` : ''}
-                    </p>
-                  ) : (
-                    <p className="mt-1 text-[11px]">
-                      Cliquez ci-dessous pour enregistrer l’état complet du cabinet dans l’espace partagé Firebase. Toutes les modifications futures seront ensuite synchronisées automatiquement en arrière-plan.
-                    </p>
-                  )}
+
+              {cloudFeedback && (
+                <div className={`p-3 rounded-xl border text-xs ${cloudFeedback.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'}`}>
+                  {cloudFeedback.text}
                 </div>
+              )}
 
-                {cloudFeedback && (
-                  <div className={`p-3 rounded-xl border text-xs ${cloudFeedback.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'}`}>
-                    {cloudFeedback.text}
-                  </div>
-                )}
-
-                <div className="flex flex-col gap-2">
+              <details className="pt-1">
+                <summary className="text-[11px] text-slate-400 hover:text-slate-600 cursor-pointer select-none">
+                  Options avancées (dépannage uniquement)
+                </summary>
+                <div className="flex flex-col gap-2 pt-2.5">
                   <button
                     type="button"
                     disabled={cloudBusy}
                     onClick={handlePushToFirestore}
-                    className="w-full inline-flex items-center justify-center space-x-2 bg-[#0f3854] hover:bg-[#16496d] disabled:opacity-60 text-white px-4 py-2.5 rounded-xl font-semibold cursor-pointer"
+                    className="w-full inline-flex items-center justify-center space-x-2 bg-slate-800 hover:bg-slate-900 disabled:opacity-60 text-white px-3.5 py-2 rounded-xl font-semibold cursor-pointer"
                   >
-                    <Upload className="w-4 h-4" />
-                    <span>{cloudBusy ? 'Synchronisation en cours...' : 'Synchroniser maintenant vers le Cloud'}</span>
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{cloudBusy ? 'Enregistrement…' : 'Forcer une sauvegarde maintenant'}</span>
                   </button>
 
                   {cloudStatus?.hasCloudData && (
@@ -908,15 +669,15 @@ export const Header: React.FC<HeaderProps> = ({
                       type="button"
                       disabled={cloudBusy}
                       onClick={handleReloadFromFirestore}
-                      className="w-full inline-flex items-center justify-center space-x-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 px-4 py-2 rounded-xl font-semibold cursor-pointer"
+                      className="w-full inline-flex items-center justify-center space-x-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 px-3.5 py-2 rounded-xl font-semibold cursor-pointer"
                     >
-                      <RefreshCw className="w-4 h-4" />
-                      <span>Recharger la base depuis le Cloud</span>
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Recharger depuis le Cloud</span>
                     </button>
                   )}
                 </div>
-              </div>
-            )}
+              </details>
+            </div>
           </div>
         </div>
       )}

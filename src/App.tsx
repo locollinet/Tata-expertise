@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Calendar, FolderKanban, Receipt, Calculator, Plus, Camera, Sparkles } from 'lucide-react';
 import { Header } from './components/Header.js';
 import { TodayView } from './views/TodayView.js';
@@ -9,11 +9,17 @@ import { ComptaView } from './views/ComptaView.js';
 import { QuickAddModal } from './components/QuickAddModal.js';
 import { CreateMissionModal } from './components/CreateMissionModal.js';
 import { AIAssistantDrawer } from './components/AIAssistantDrawer.js';
+import { CabinetAuthGate } from './components/CabinetAuthGate.js';
 import { Mission, DashboardSummary, DossierVoletKey } from '@shared/types.js';
 import { api } from './api.js';
-import { onAuthStateChanged } from 'firebase/auth';
+import { onAuthStateChanged, User } from 'firebase/auth';
 import { auth } from './firebase.js';
-import { hydrateBackendFromFirestore, scheduleAutoSyncToFirestore } from './utils/firestoreSync.js';
+import {
+  hydrateBackendFromFirestore,
+  scheduleAutoSyncToFirestore,
+  isAuthorizedCabinetEmail,
+  subscribeToCabinetWorkspace,
+} from './utils/firestoreSync.js';
 
 export function App() {
   const [activeTab, setActiveTab] = useState<'today' | 'missions' | 'billing' | 'compta'>('today');
@@ -26,6 +32,9 @@ export function App() {
   const [missionsCache, setMissionsCache] = useState<Record<string, any>>({});
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [hydratingCloud, setHydratingCloud] = useState(false);
 
   // Sync browser URL & history without full page reload
   const updateURL = (tab: string, missionId?: string | null, replace = false, volet?: DossierVoletKey) => {
@@ -92,7 +101,7 @@ export function App() {
   const [createMissionInitialData, setCreateMissionInitialData] = useState<any>(null);
   const [isAssistantOpen, setIsAssistantOpen] = useState(false);
 
-  const refreshData = async (triggerCloudSync = false) => {
+  const refreshData = async (triggerCloudSync = false, clearCache = false) => {
     try {
       const [missionsData, dashboardData] = await Promise.all([
         api.getMissions(),
@@ -100,6 +109,9 @@ export function App() {
       ]);
       setMissions(missionsData);
       setSummary(dashboardData);
+      if (clearCache) {
+        setMissionsCache({});
+      }
       if (triggerCloudSync) {
         scheduleAutoSyncToFirestore();
       }
@@ -110,21 +122,71 @@ export function App() {
     }
   };
 
+  const realtimeUnsubRef = useRef<(() => void) | null>(null);
+
+  const activateCabinetSession = async () => {
+    setHydratingCloud(true);
+    try {
+      await hydrateBackendFromFirestore(true);
+    } catch (err) {
+      console.warn('[Firestore] Hydratation initiale ignorée :', err);
+    }
+    await refreshData(false, true);
+    setHydratingCloud(false);
+
+    if (realtimeUnsubRef.current) {
+      realtimeUnsubRef.current();
+    }
+    realtimeUnsubRef.current = subscribeToCabinetWorkspace(() => {
+      refreshData(false, true);
+    });
+  };
+
   useEffect(() => {
-    refreshData(false);
-    const unsub = onAuthStateChanged(auth, async (u) => {
-      if (u && u.emailVerified) {
-        try {
-          const res = await hydrateBackendFromFirestore(false);
-          if (res.hydrated) {
-            refreshData(false);
-          }
-        } catch (err) {
-          console.warn('[Firestore] Hydratation initiale ignorée :', err);
-        }
+    const unsubAuth = onAuthStateChanged(auth, async (u) => {
+      if (realtimeUnsubRef.current) {
+        realtimeUnsubRef.current();
+        realtimeUnsubRef.current = null;
+      }
+      setAuthUser(u);
+      setAuthReady(true);
+
+      if (u && u.emailVerified && isAuthorizedCabinetEmail(u.email)) {
+        await activateCabinetSession();
+      } else {
+        setHydratingCloud(false);
+        setLoading(false);
       }
     });
-    return () => unsub();
+
+    // Silently recover if Cloud Run restarted overnight while the browser tab stayed open
+    const handleVisibilityChange = async () => {
+      if (document.visibilityState !== 'visible') return;
+      const u = auth.currentUser;
+      if (!u || !u.emailVerified || !isAuthorizedCabinetEmail(u.email)) return;
+      try {
+        const currentMissions = await api.getMissions();
+        if (currentMissions.length === 0) {
+          const res = await hydrateBackendFromFirestore(true);
+          if (res.hydrated) {
+            await refreshData(false, true);
+          }
+        }
+      } catch {
+        // Ignore transient network checks on tab wake
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      unsubAuth();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (realtimeUnsubRef.current) {
+        realtimeUnsubRef.current();
+        realtimeUnsubRef.current = null;
+      }
+    };
   }, []);
 
   // Prefetch top 8 active mission details silently in the background without bursting 385+ requests
@@ -206,6 +268,24 @@ export function App() {
       updateURL('missions', null);
     }
   };
+
+  const isFullyAuthenticated = Boolean(
+    authUser && authUser.emailVerified && isAuthorizedCabinetEmail(authUser.email)
+  );
+
+  if (!authReady || hydratingCloud || !isFullyAuthenticated) {
+    return (
+      <CabinetAuthGate
+        authReady={authReady}
+        hydrating={hydratingCloud}
+        user={authUser}
+        onUserVerified={(verifiedUser) => {
+          setAuthUser({ ...verifiedUser } as User);
+          activateCabinetSession();
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans">
