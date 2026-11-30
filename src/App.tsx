@@ -177,11 +177,17 @@ export function App() {
       }
     };
 
+    const handleCloudRehydrated = () => {
+      refreshData(false, true);
+    };
+
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('vp-cloud-rehydrated', handleCloudRehydrated);
 
     return () => {
       unsubAuth();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('vp-cloud-rehydrated', handleCloudRehydrated);
       if (realtimeUnsubRef.current) {
         realtimeUnsubRef.current();
         realtimeUnsubRef.current = null;
@@ -294,7 +300,7 @@ export function App() {
         setActiveTab={handleTabChange}
         onOpenQuickAdd={() => handleOpenQuickAdd()}
         onOpenAssistant={() => setIsAssistantOpen(true)}
-        onCloudDataChanged={() => refreshData(false)}
+        onCloudDataChanged={() => refreshData(false, true)}
         urgentCount={summary?.urgent_actions?.length || 0}
         unbilledTotal={summary?.total_unbilled_ht || 0}
       />

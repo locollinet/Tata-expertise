@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Calendar, FolderKanban, Receipt, Calculator, Plus, Cloud, LogOut, CheckCircle2, Sparkles, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2 } from 'lucide-react';
+import { Calendar, FolderKanban, Receipt, Calculator, Plus, Cloud, CloudOff, LogOut, CheckCircle2, Sparkles, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2 } from 'lucide-react';
 import {
   auth,
   logOut,
@@ -307,21 +307,31 @@ export const Header: React.FC<HeaderProps> = ({
               className={`flex items-center space-x-1.5 px-2 lg:px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                 cloudActivity === 'syncing'
                   ? 'bg-sky-50 text-sky-800 border border-sky-200'
+                  : cloudActivity === 'error'
+                  ? 'bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100'
                   : 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
               }`}
               title={
-                cloudStatus?.hasCloudData
+                cloudActivity === 'error'
+                  ? 'Connexion interrompue — la sauvegarde reprendra automatiquement dès le retour du réseau'
+                  : cloudStatus?.hasCloudData
                   ? `Sauvegarde automatique active (${cloudStatus.totalMissions} dossiers, ${cloudStatus.totalInvoices} factures)`
                   : 'Sauvegarde automatique active'
               }
             >
               {cloudActivity === 'syncing' ? (
                 <Loader2 className="w-3.5 h-3.5 shrink-0 text-sky-600 animate-spin" />
+              ) : cloudActivity === 'error' ? (
+                <CloudOff className="w-3.5 h-3.5 shrink-0 text-amber-600" />
               ) : (
                 <Cloud className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
               )}
               <span className="hidden xl:inline">
-                {cloudActivity === 'syncing' ? 'Enregistrement…' : 'Sauvegardé'}
+                {cloudActivity === 'syncing'
+                  ? 'Enregistrement…'
+                  : cloudActivity === 'error'
+                  ? 'Hors ligne'
+                  : 'Sauvegardé'}
               </span>
             </button>
 
@@ -627,16 +637,30 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
 
             <div className="space-y-3 text-xs">
-              <div className="p-3.5 rounded-xl border bg-emerald-50 border-emerald-200 text-emerald-900 space-y-1">
+              <div className={`p-3.5 rounded-xl border space-y-1 ${
+                cloudActivity === 'error'
+                  ? 'bg-amber-50 border-amber-200 text-amber-950'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              }`}>
                 <div className="font-bold flex items-center space-x-1.5">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>Tout est synchronisé automatiquement en temps réel</span>
+                  {cloudActivity === 'error' ? (
+                    <CloudOff className="w-4 h-4 text-amber-600 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  )}
+                  <span>
+                    {cloudActivity === 'error'
+                      ? 'Connexion momentanément interrompue'
+                      : 'Tout est synchronisé automatiquement en temps réel'}
+                  </span>
                 </div>
                 <p className="text-[11px] leading-relaxed">
-                  Vous n’avez rien à cliquer : chaque modification faite sur votre Mac ou votre iPhone est enregistrée et partagée automatiquement entre tous vos appareils.
+                  {cloudActivity === 'error'
+                    ? 'Vérifiez votre connexion Internet : la synchronisation automatique reprendra dès que le réseau sera rétabli.'
+                    : 'Vous n’avez rien à cliquer : chaque modification faite sur votre Mac ou votre iPhone est enregistrée et partagée automatiquement entre tous vos appareils.'}
                 </p>
                 {cloudStatus?.hasCloudData && (
-                  <p className="pt-1 text-[11px] font-medium text-emerald-800">
+                  <p className={`pt-1 text-[11px] font-medium ${cloudActivity === 'error' ? 'text-amber-800' : 'text-emerald-800'}`}>
                     {cloudStatus.totalMissions} dossiers · {cloudStatus.totalInvoices} factures · {cloudStatus.totalAccountingEntries} écritures compta
                     {cloudStatus.updatedAt ? ` — Mis à jour le ${new Date(cloudStatus.updatedAt).toLocaleString('fr-FR')}` : ''}
                   </p>

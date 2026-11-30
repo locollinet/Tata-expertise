@@ -502,6 +502,7 @@ export async function hydrateBackendFromFirestore(force = false): Promise<{
   }
 
   lastHydratedCloudUpdatedAt = cloud.updatedAt || new Date().toISOString();
+  emitCloudSyncActivity('synced');
   window.dispatchEvent(new CustomEvent('vp-firestore-sync-changed'));
   return {
     hydrated: true,
@@ -531,8 +532,14 @@ export function scheduleAutoSyncToFirestore(delayMs = 2000): void {
       console.warn('[Firestore AutoSync] Synchronisation différée ignorée :', err);
       if (String(err?.message || '').includes('Protection anti-écrasement')) {
         try {
-          await hydrateBackendFromFirestore(true);
-        } catch {}
+          const recovered = await hydrateBackendFromFirestore(true);
+          emitCloudSyncActivity('synced');
+          if (recovered.hydrated && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('vp-cloud-rehydrated'));
+          }
+        } catch {
+          emitCloudSyncActivity('error');
+        }
       }
     }
   }, delayMs);
@@ -563,6 +570,7 @@ export function subscribeToCabinetWorkspace(onRemoteHydrated: () => void): () =>
       knownCabinetCloudReady = true;
 
       if (!remoteUpdatedAt || remoteUpdatedAt === lastHydratedCloudUpdatedAt) {
+        emitCloudSyncActivity('synced');
         return;
       }
 
@@ -582,8 +590,29 @@ export function subscribeToCabinetWorkspace(onRemoteHydrated: () => void): () =>
       }
     },
     (error) => {
+      // Ignore expected teardown errors when user logs out
+      if (!auth.currentUser) {
+        emitCloudSyncActivity('idle');
+        return;
+      }
+      const code = String((error as any)?.code || '');
       emitCloudSyncActivity('error');
-      handleFirestoreError(error, OperationType.GET, wsPath);
+      // Avoid uncaught exceptions on transient Wi-Fi drops / offline transitions
+      if (
+        code === 'unavailable' ||
+        code === 'cancelled' ||
+        code === 'deadline-exceeded' ||
+        code === 'aborted'
+      ) {
+        console.warn(`[Firestore Realtime] Connexion momentanément interrompue (${code}) sur ${wsPath}`);
+        return;
+      }
+      console.warn('[Firestore Realtime] Erreur listener :', code || error?.message || error);
+      try {
+        handleFirestoreError(error, OperationType.GET, wsPath);
+      } catch {
+        // Structured FirestoreErrorInfo already logged by handleFirestoreError without crashing the UI
+      }
     }
   );
 }
