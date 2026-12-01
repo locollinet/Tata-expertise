@@ -3580,13 +3580,17 @@ apiRouter.post('/assistant/chat', async (req, res) => {
     LIMIT 60
   `).all() as any[];
 
-  const unbilledActivitiesByMission = db.prepare(`
+  const unbilledActivitiesByMissionRaw = db.prepare(`
     SELECT a.mission_code,
            m.title as mission_title,
            m.insurance_client,
            COUNT(*) as lines_count,
            ROUND(SUM(a.hours), 2) as total_hours,
+           ROUND(SUM(CASE WHEN a.category = 'expertise' THEN a.hours ELSE 0 END), 2) as expertise_hours,
            ROUND(SUM(CASE WHEN a.category = 'deplacement' THEN a.hours ELSE 0 END), 2) as travel_hours,
+           ROUND(SUM(CASE WHEN a.category = 'visio' THEN a.hours ELSE 0 END), 2) as visio_hours,
+           ROUND(SUM(CASE WHEN a.category = 'redaction' THEN a.hours ELSE 0 END), 2) as redaction_hours,
+           ROUND(SUM(CASE WHEN a.category NOT IN ('expertise', 'deplacement', 'visio', 'redaction') THEN a.hours ELSE 0 END), 2) as etude_hours,
            ROUND(SUM(a.total_ht), 2) as total_ht,
            MIN(a.date) as first_date,
            MAX(a.date) as last_date
@@ -3596,6 +3600,37 @@ apiRouter.post('/assistant/chat', async (req, res) => {
     GROUP BY a.mission_id, a.mission_code
     ORDER BY last_date DESC, total_ht DESC
   `).all() as any[];
+
+  const unbilledExpensesByCode = new Map<string, number>();
+  const unbilledExpRows = db.prepare(`
+    SELECT mission_code, ROUND(SUM(total_ht), 2) as exp_ht
+    FROM expenses
+    WHERE status = 'a_facturer' AND billable = 1
+    GROUP BY mission_code
+  `).all() as any[];
+  for (const er of unbilledExpRows) {
+    if (er.mission_code && Number(er.exp_ht) > 0) {
+      unbilledExpensesByCode.set(er.mission_code, Number(er.exp_ht));
+    }
+  }
+
+  const fmtH = (n: number) => (Math.round(n * 100) / 100).toString().replace('.', ',');
+  const formatNatureBreakdown = (r: any): string => {
+    const segs: string[] = [];
+    if (Number(r.expertise_hours) > 0) segs.push(`${fmtH(Number(r.expertise_hours))}h Expertise`);
+    if (Number(r.travel_hours) > 0) segs.push(`${fmtH(Number(r.travel_hours))}h Trajet`);
+    if (Number(r.visio_hours) > 0) segs.push(`${fmtH(Number(r.visio_hours))}h Visio`);
+    if (Number(r.redaction_hours) > 0) segs.push(`${fmtH(Number(r.redaction_hours))}h Rédac`);
+    if (Number(r.etude_hours) > 0) segs.push(`${fmtH(Number(r.etude_hours))}h Étude`);
+    const expHt = unbilledExpensesByCode.get(r.mission_code) || 0;
+    if (expHt > 0) segs.push(`+ ${formatEurFr(expHt)} € frais`);
+    return segs.join(' · ') || '—';
+  };
+
+  const unbilledActivitiesByMission = unbilledActivitiesByMissionRaw.map((r) => ({
+    ...r,
+    nature_summary: formatNatureBreakdown(r),
+  }));
 
   const unbilledActivitiesTotalHours = Math.round(
     unbilledActivitiesByMission.reduce((s, r) => s + Number(r.total_hours || 0), 0) * 100
@@ -3607,6 +3642,13 @@ apiRouter.post('/assistant/chat', async (req, res) => {
     (s, r) => s + Number(r.lines_count || 0),
     0
   );
+  const globalNatureSummary = formatNatureBreakdown({
+    expertise_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.expertise_hours || 0), 0),
+    travel_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.travel_hours || 0), 0),
+    visio_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.visio_hours || 0), 0),
+    redaction_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.redaction_hours || 0), 0),
+    etude_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.etude_hours || 0), 0),
+  });
   const latestActivityRow = recentActivities[0] || null;
 
   const recentExpenses = db.prepare(`
@@ -3833,7 +3875,7 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
     `=== REPÈRES CABINET VP EXPERTISE (${todayIso}) ===\n` +
     `- Dossiers : ${totalMissionsCount} total (${activeMissionsCount} actifs, ${closedMissionsCount} clôturés, ${judicialCount} judiciaires)\n` +
     `- Factures (2017–2026) : ${totalInvoicesAll} factures (${formatEurFr(cumulativeHT)} € HT) | Impayés : ${unpaidSummary.c} fact. (${formatEurFr(unpaidSummary.total_ttc)} € TTC)\n` +
-    `- Pointages à facturer : ${unbilledActivitiesTotalHours} h sur ${unbilledActivitiesByMission.length} dossiers (${formatEurFr(unbilledActivitiesTotalHT)} € HT honoraires, ${formatEurFr(totalUnbilledHT)} € HT avec frais) | ${unbilledActivitiesLinesCount} lignes à facturer (${totalActivitiesCount} au total)\n` +
+    `- Pointages à facturer : ${unbilledActivitiesTotalHours} h (${globalNatureSummary}) sur ${unbilledActivitiesByMission.length} dossiers (${formatEurFr(unbilledActivitiesTotalHT)} € HT honoraires, ${formatEurFr(totalUnbilledHT)} € HT avec frais) | ${unbilledActivitiesLinesCount} lignes à facturer (${totalActivitiesCount} au total)\n` +
     `- Dernier pointage en base : ${latestActivityRow ? `${latestActivityRow.date} [${latestActivityRow.mission_code}] ${latestActivityRow.label} (${latestActivityRow.hours}h)` : 'Aucun'}`
   );
 
@@ -3844,7 +3886,7 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
         ? unbilledActivitiesByMission
             .map(
               (r) =>
-                `* [${r.mission_code}] ${String(r.mission_title || '').slice(0, 42)} | Dernier: ${r.last_date} | ${r.total_hours}h${r.travel_hours > 0 ? ` (dont ${r.travel_hours}h trajet)` : ''} | ${formatEurFr(r.total_ht)} € HT | ${r.lines_count} lig.`
+                `* [${r.mission_code}] ${String(r.mission_title || '').slice(0, 40)} | Dernier: ${r.last_date} | ${r.total_hours}h | Nature: ${r.nature_summary} | ${formatEurFr(r.total_ht)} € HT`
             )
             .join('\n')
         : 'Aucun pointage à facturer')
@@ -3913,8 +3955,8 @@ STYLE DE RÉPONSE OBLIGATOIRE :
 - **Court, direct, précis, facile à lire en 5 secondes.**
 - **Zéro bavardage** : pas de formule d'introduction longue (*"Avec grand plaisir..."*, *"Je suis ravi..."*) ni de paragraphe de conclusion inutile.
 - Utilise un **tableau Markdown** propre pour les listes/tableaux, ou **3 à 5 puces courtes** avec les chiffres en gras.
-- Si elle demande son **tableau de pointage global** (sans viser un seul dossier), donne un **tableau par dossier** des 15 à 20 dossiers les plus récents ou prioritaires (\`| Dossier | Dernier pointage | Heures | Montant HT |\`) avec le **Total général exact** des ${unbilledActivitiesByMission.length} dossiers, et mentionne en 1 ligne l'onglet **Pointages** pour le détail complet.
-- Si elle vise **un dossier précis** ou **une période précise** (ex. novembre, cette semaine), affiche toutes les lignes exactes datées + total.
+- Si elle demande son **tableau de pointage global** (sans viser un seul dossier), donne un **tableau par dossier** des 15 à 20 dossiers les plus récents ou prioritaires avec les colonnes exactes : \`| Dossier | Dernier pointage | Heures | Détail par nature | Montant HT |\` (en recopiant fidèlement le détail par nature : Expertise, Trajet, Visio, Rédac, Étude et éventuels frais) + la ligne **Total général exact** des ${unbilledActivitiesByMission.length} dossiers, et mentionne en 1 ligne l'onglet **Pointages** pour le détail complet.
+- Si elle vise **un dossier précis** ou **une période précise** (ex. novembre, cette semaine), affiche toutes les lignes exactes datées avec leur nature (\`| Date | Dossier | Nature | Libellé | Heures | Montant HT |\`) + total.
 - Ne confonds jamais la date de réception d'un dossier avec une date de pointage. N'invente jamais un chiffre.
 - Ne prétends jamais avoir enregistré un pointage en base via une simple réponse texte (pour enregistrer, il faut utiliser la carte de validation via « Pointe 2h sur [code] ... » ou le micro 🎙️).
 
@@ -4052,26 +4094,33 @@ ${contextSections.join('\n\n')}`;
   }
 
   if (!focusMissionDetails && /\b(pointage|pointages|vacation|vacations|heures?|dernier|activite|tableau)\b/i.test(normalizedQuery)) {
+    const catLabelMap: Record<string, string> = {
+      expertise: 'Expertise',
+      deplacement: 'Trajet',
+      visio: 'Visio',
+      redaction: 'Rédaction',
+      etude_documents: 'Étude / Gestion',
+    };
     if (/\b(tableau|dossier|dossiers|recap|tous|toutes|ensemble)\b/i.test(normalizedQuery) && unbilledActivitiesByMission.length > 0) {
       const topRows = unbilledActivitiesByMission.slice(0, 20);
       const rowsMd = topRows
-        .map(r => `| ${r.mission_code} | ${r.last_date} | ${r.total_hours} h | ${formatEurFr(r.total_ht)} € | ${r.lines_count} |`)
+        .map(r => `| ${r.mission_code} | ${r.last_date} | ${r.total_hours} h | ${r.nature_summary} | ${formatEurFr(r.total_ht)} € |`)
         .join('\n');
       parts.push(
         `📋 **Tableau de pointage par dossier** (20 plus récents sur **${unbilledActivitiesByMission.length}** dossiers à facturer) :\n\n` +
-        `| Dossier | Dernier pointage | Heures | Montant HT | Lignes |\n` +
+        `| Dossier | Dernier pointage | Heures | Détail par nature | Montant HT |\n` +
         `| --- | --- | --- | --- | --- |\n` +
         `${rowsMd}\n` +
-        `| **Total (${unbilledActivitiesByMission.length} dossiers)** | **${latestActivityRow?.date || '—'}** | **${unbilledActivitiesTotalHours} h** | **${formatEurFr(unbilledActivitiesTotalHT)} €** | **${unbilledActivitiesLinesCount}** |\n\n` +
+        `| **Total (${unbilledActivitiesByMission.length} dossiers)** | **${latestActivityRow?.date || '—'}** | **${unbilledActivitiesTotalHours} h** | **${globalNatureSummary}** | **${formatEurFr(unbilledActivitiesTotalHT)} €** |\n\n` +
         `Consultez l'onglet **Pointages** en haut pour le détail complet et filtrable.`
       );
     } else if (recentActivities.length > 0) {
       const topRecent = recentActivities.slice(0, 10);
       parts.push(
         `⏱️ **Derniers pointages** (dernier le **${topRecent[0].date}**) :\n\n` +
-        `| Date | Dossier | Libellé | Heures | Montant HT |\n` +
-        `| --- | --- | --- | --- | --- |\n` +
-        topRecent.map(a => `| ${a.date} | ${a.mission_code} | ${String(a.label || '').replace(/\|/g, ' ')} | ${a.hours} h | ${formatEurFr(a.total_ht)} € |`).join('\n')
+        `| Date | Dossier | Nature | Libellé | Heures | Montant HT |\n` +
+        `| --- | --- | --- | --- | --- | --- |\n` +
+        topRecent.map(a => `| ${a.date} | ${a.mission_code} | ${catLabelMap[a.category] || a.category} | ${String(a.label || '').replace(/\|/g, ' ')} | ${a.hours} h | ${formatEurFr(a.total_ht)} € |`).join('\n')
       );
     } else {
       parts.push(`⏱️ Aucun pointage enregistré pour l'instant.`);

@@ -813,7 +813,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
 
   // Quick suggestions tailored to current view
   const quickSuggestions = [
-    { label: '📋 Tableau des pointages', query: 'Fais-moi le tableau de pointage par dossier à facturer (dossier, dernier pointage, heures, montant HT) avec le total.' },
+    { label: '📋 Tableau des pointages', query: 'Fais-moi le tableau de pointage par dossier à facturer (dossier, dernier pointage, heures, détail par nature, montant HT) avec le total.' },
     { label: '⏱️ Derniers pointages', query: 'Quels sont mes 10 derniers pointages enregistrés ?' },
     { label: '💶 Prêts à facturer', query: 'Quels dossiers ont atteint leur palier de facturation ?' },
     { label: '🧾 Factures impayées', query: 'Quelles sont mes factures en attente de règlement ?' },

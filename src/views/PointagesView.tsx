@@ -153,8 +153,11 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
         client: string;
         billingThreshold: number;
         totalHours: number;
-        travelHours: number;
         expertiseHours: number;
+        travelHours: number;
+        visioHours: number;
+        redactionHours: number;
+        etudeHours: number;
         totalHT: number;
         lastDate: string;
         firstDate: string;
@@ -168,15 +171,15 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
       const existing = map.get(codeKey);
       const h = Number(act.hours) || 0;
       const ht = Number(act.total_ht) || 0;
-      const isTravel = act.category === 'deplacement';
+      const cat = act.category;
 
       if (existing) {
         existing.totalHours = Math.round((existing.totalHours + h) * 100) / 100;
-        if (isTravel) {
-          existing.travelHours = Math.round((existing.travelHours + h) * 100) / 100;
-        } else {
-          existing.expertiseHours = Math.round((existing.expertiseHours + h) * 100) / 100;
-        }
+        if (cat === 'expertise') existing.expertiseHours = Math.round((existing.expertiseHours + h) * 100) / 100;
+        else if (cat === 'deplacement') existing.travelHours = Math.round((existing.travelHours + h) * 100) / 100;
+        else if (cat === 'visio') existing.visioHours = Math.round((existing.visioHours + h) * 100) / 100;
+        else if (cat === 'redaction') existing.redactionHours = Math.round((existing.redactionHours + h) * 100) / 100;
+        else existing.etudeHours = Math.round((existing.etudeHours + h) * 100) / 100;
         existing.totalHT = Math.round((existing.totalHT + ht) * 100) / 100;
         if (act.date > existing.lastDate) existing.lastDate = act.date;
         if (act.date < existing.firstDate) existing.firstDate = act.date;
@@ -189,8 +192,11 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
           client: act.insurance_client || mInfo?.insurance_client || '—',
           billingThreshold: Number(act.billing_threshold || mInfo?.custom_billing_threshold || 3500),
           totalHours: h,
-          travelHours: isTravel ? h : 0,
-          expertiseHours: isTravel ? 0 : h,
+          expertiseHours: cat === 'expertise' ? h : 0,
+          travelHours: cat === 'deplacement' ? h : 0,
+          visioHours: cat === 'visio' ? h : 0,
+          redactionHours: cat === 'redaction' ? h : 0,
+          etudeHours: !['expertise', 'deplacement', 'visio', 'redaction'].includes(cat) ? h : 0,
           totalHT: ht,
           lastDate: act.date,
           firstDate: act.date,
@@ -213,10 +219,14 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
   const kpis = useMemo(() => {
     const unbilled = activities.filter((a) => a.status === 'a_facturer');
     const latest = activities[0] || null;
+    const sumCat = (pred: (cat: string) => boolean) =>
+      Math.round(unbilled.filter((a) => pred(a.category)).reduce((s, a) => s + (Number(a.hours) || 0), 0) * 100) / 100;
     const totalHours = Math.round(unbilled.reduce((s, a) => s + (Number(a.hours) || 0), 0) * 100) / 100;
-    const travelHours = Math.round(
-      unbilled.filter((a) => a.category === 'deplacement').reduce((s, a) => s + (Number(a.hours) || 0), 0) * 100
-    ) / 100;
+    const expertiseHours = sumCat((c) => c === 'expertise');
+    const travelHours = sumCat((c) => c === 'deplacement');
+    const visioHours = sumCat((c) => c === 'visio');
+    const redactionHours = sumCat((c) => c === 'redaction');
+    const etudeHours = sumCat((c) => !['expertise', 'deplacement', 'visio', 'redaction'].includes(c));
     const totalHT = Math.round(unbilled.reduce((s, a) => s + (Number(a.total_ht) || 0), 0) * 100) / 100;
     const byCode = new Map<string, { ht: number; threshold: number }>();
     for (const a of unbilled) {
@@ -228,7 +238,11 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
     return {
       latest,
       totalHours,
+      expertiseHours,
       travelHours,
+      visioHours,
+      redactionHours,
+      etudeHours,
       totalHT,
       missionsCount: byCode.size,
       readyToBillCount,
@@ -332,9 +346,16 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
           <div className="mt-1.5 text-xl font-extrabold text-slate-900">
             {formatHoursFr(kpis.totalHours)} h
           </div>
-          <p className="mt-0.5 text-xs text-slate-500">
+          <p className="mt-0.5 text-[11px] text-slate-500 leading-snug">
             Sur <strong>{kpis.missionsCount}</strong> dossier{kpis.missionsCount > 1 ? 's' : ''}
-            {kpis.travelHours > 0 ? ` · dont ${formatHoursFr(kpis.travelHours)} h trajet` : ''}
+            {' · '}
+            {[
+              kpis.expertiseHours > 0 ? `${formatHoursFr(kpis.expertiseHours)} h Exp.` : '',
+              kpis.travelHours > 0 ? `${formatHoursFr(kpis.travelHours)} h Trajet` : '',
+              kpis.visioHours > 0 ? `${formatHoursFr(kpis.visioHours)} h Visio` : '',
+              kpis.redactionHours > 0 ? `${formatHoursFr(kpis.redactionHours)} h Rédac` : '',
+              kpis.etudeHours > 0 ? `${formatHoursFr(kpis.etudeHours)} h Étude` : '',
+            ].filter(Boolean).join(' · ')}
           </p>
         </div>
 
@@ -460,7 +481,8 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                 <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase text-[11px]">
                   <th className="py-3 px-4 font-bold">Dossier</th>
                   <th className="py-3 px-3 font-bold whitespace-nowrap">Dernier pointage</th>
-                  <th className="py-3 px-3 font-bold text-right whitespace-nowrap">Heures</th>
+                  <th className="py-3 px-3 font-bold">Nature des heures</th>
+                  <th className="py-3 px-3 font-bold text-right whitespace-nowrap">Total h</th>
                   <th className="py-3 px-3 font-bold text-right whitespace-nowrap">Montant HT</th>
                   <th className="py-3 px-4 font-bold text-right whitespace-nowrap">Actions</th>
                 </tr>
@@ -508,15 +530,39 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                             {formatDateFr(group.lastDate)}
                           </span>
                         </td>
+                        <td className="py-3 px-3">
+                          <div className="flex flex-wrap gap-1">
+                            {group.expertiseHours > 0 && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-[#0f3854]/10 text-[#0f3854] font-semibold text-[10px] whitespace-nowrap">
+                                {formatHoursFr(group.expertiseHours)} h Expertise
+                              </span>
+                            )}
+                            {group.travelHours > 0 && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200/60 font-semibold text-[10px] whitespace-nowrap">
+                                {formatHoursFr(group.travelHours)} h Trajet
+                              </span>
+                            )}
+                            {group.visioHours > 0 && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-cyan-50 text-cyan-800 font-semibold text-[10px] whitespace-nowrap">
+                                {formatHoursFr(group.visioHours)} h Visio
+                              </span>
+                            )}
+                            {group.redactionHours > 0 && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-800 font-semibold text-[10px] whitespace-nowrap">
+                                {formatHoursFr(group.redactionHours)} h Rédac
+                              </span>
+                            )}
+                            {group.etudeHours > 0 && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-700 font-semibold text-[10px] whitespace-nowrap">
+                                {formatHoursFr(group.etudeHours)} h Étude
+                              </span>
+                            )}
+                          </div>
+                        </td>
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           <div className="font-mono font-extrabold text-slate-900">
                             {formatHoursFr(group.totalHours)} h
                           </div>
-                          {group.travelHours > 0 && (
-                            <div className="text-[10px] text-amber-700 font-medium">
-                              dont {formatHoursFr(group.travelHours)} h trajet
-                            </div>
-                          )}
                         </td>
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           <span className="font-mono font-extrabold text-emerald-800">
@@ -558,7 +604,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
 
                       {isExpanded && (
                         <tr className="bg-slate-50/70">
-                          <td colSpan={5} className="px-4 py-2.5 sm:px-10">
+                          <td colSpan={6} className="px-4 py-2.5 sm:px-10">
                             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                               <table className="w-full text-left border-collapse text-[11px]">
                                 <thead>
@@ -628,6 +674,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                     Total ({groupedByMission.length} dossier{groupedByMission.length > 1 ? 's' : ''} · {filteredActivities.length} lignes)
                   </td>
                   <td className="py-3 px-3 text-slate-500">—</td>
+                  <td className="py-3 px-3 text-slate-500 text-[11px] font-semibold">Détail par nature ci-dessus</td>
                   <td className="py-3 px-3 text-right font-mono">{formatHoursFr(filteredTotalHours)} h</td>
                   <td className="py-3 px-3 text-right font-mono text-emerald-800">{formatEurFr(filteredTotalHT)} € HT</td>
                   <td className="py-3 px-4" />
