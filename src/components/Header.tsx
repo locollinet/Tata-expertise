@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Calendar, FolderKanban, Receipt, Calculator, Plus, Cloud, CloudOff, LogOut, CheckCircle2, Sparkles, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2 } from 'lucide-react';
+import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Cloud, CloudOff, LogOut, CheckCircle2, Sparkles, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2 } from 'lucide-react';
 import {
   auth,
   logOut,
@@ -23,8 +23,8 @@ import {
 import { restoreMissingUploadsToServer } from '../utils/storageSync.js';
 
 interface HeaderProps {
-  activeTab: 'today' | 'missions' | 'billing' | 'compta';
-  setActiveTab: (tab: 'today' | 'missions' | 'billing' | 'compta') => void;
+  activeTab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta';
+  setActiveTab: (tab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta') => void;
   onOpenQuickAdd: () => void;
   onOpenAssistant: () => void;
   onCloudDataChanged?: () => void;
@@ -215,7 +215,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   interface NavTab {
-    id: 'today' | 'missions' | 'billing' | 'compta';
+    id: 'today' | 'missions' | 'pointages' | 'billing' | 'compta';
     label: string;
     icon: typeof Calendar;
     badge?: number | string | undefined;
@@ -225,6 +225,7 @@ export const Header: React.FC<HeaderProps> = ({
   const tabs: NavTab[] = [
     { id: 'today', label: "Aujourd'hui", icon: Calendar, badge: urgentCount > 0 ? urgentCount : undefined, badgeColor: 'bg-slate-100 text-slate-700 border border-slate-200' },
     { id: 'missions', label: 'Dossiers', icon: FolderKanban },
+    { id: 'pointages', label: 'Pointages', icon: Clock },
     { id: 'billing', label: 'Factures', icon: Receipt },
     { id: 'compta', label: 'Compta', icon: Calculator },
   ];

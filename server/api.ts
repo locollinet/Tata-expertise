@@ -670,6 +670,29 @@ const DEFAULT_ACTIVITY_LABELS: Record<string, string> = {
   redaction: 'Rédaction Expert',
 };
 
+apiRouter.get('/activities', (req, res) => {
+  const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+  const whereClause = statusFilter && statusFilter !== 'all' ? 'WHERE a.status = ?' : '';
+  const sql = `
+    SELECT a.*,
+           m.title as mission_title,
+           m.insurance_client,
+           m.insured_party,
+           m.status as mission_status,
+           COALESCE(m.custom_billing_threshold, 3500) as billing_threshold,
+           COALESCE(m.custom_hourly_rate, 190) as mission_hourly_rate,
+           COALESCE(m.custom_travel_rate, 135) as mission_travel_rate
+    FROM activities a
+    LEFT JOIN missions m ON a.mission_id = m.id
+    ${whereClause}
+    ORDER BY a.date DESC, a.created_at DESC, a.id DESC
+  `;
+  const rows = whereClause
+    ? db.prepare(sql).all(statusFilter)
+    : db.prepare(sql).all();
+  res.json(rows);
+});
+
 apiRouter.post('/activities', (req, res) => {
   const { mission_id, date, category = 'expertise', label, hours, hourly_rate, notes, billable = true } = req.body;
   if (!mission_id || !date || hours === undefined) {
@@ -3546,7 +3569,7 @@ apiRouter.post('/assistant/chat', async (req, res) => {
   const totalUnbilledHT = Math.round(unbilledMissions.reduce((s, m) => s + Number(m.total_unbilled_ht || 0), 0) * 100) / 100;
   const totalUnbilledHours = Math.round(unbilledMissions.reduce((s, m) => s + Number(m.unbilled_hours || 0), 0) * 100) / 100;
 
-  // Global chronological pointages (activities) and expenses across ALL missions (up to 200 to avoid silent truncation on tables)
+  // Global chronological pointages (activities) + complete per-mission unbilled summary (zero truncation even with 450+ rows)
   const todayIso = new Date().toISOString().slice(0, 10);
   const totalActivitiesCount = (db.prepare('SELECT COUNT(*) as c FROM activities').get() as { c: number }).c;
   const recentActivities = db.prepare(`
@@ -3554,8 +3577,37 @@ apiRouter.post('/assistant/chat', async (req, res) => {
     FROM activities a
     LEFT JOIN missions m ON a.mission_id = m.id
     ORDER BY a.date DESC, a.created_at DESC, a.id DESC
-    LIMIT 200
+    LIMIT 60
   `).all() as any[];
+
+  const unbilledActivitiesByMission = db.prepare(`
+    SELECT a.mission_code,
+           m.title as mission_title,
+           m.insurance_client,
+           COUNT(*) as lines_count,
+           ROUND(SUM(a.hours), 2) as total_hours,
+           ROUND(SUM(CASE WHEN a.category = 'deplacement' THEN a.hours ELSE 0 END), 2) as travel_hours,
+           ROUND(SUM(a.total_ht), 2) as total_ht,
+           MIN(a.date) as first_date,
+           MAX(a.date) as last_date
+    FROM activities a
+    LEFT JOIN missions m ON a.mission_id = m.id
+    WHERE a.status = 'a_facturer' AND a.billable = 1
+    GROUP BY a.mission_id, a.mission_code
+    ORDER BY last_date DESC, total_ht DESC
+  `).all() as any[];
+
+  const unbilledActivitiesTotalHours = Math.round(
+    unbilledActivitiesByMission.reduce((s, r) => s + Number(r.total_hours || 0), 0) * 100
+  ) / 100;
+  const unbilledActivitiesTotalHT = Math.round(
+    unbilledActivitiesByMission.reduce((s, r) => s + Number(r.total_ht || 0), 0) * 100
+  ) / 100;
+  const unbilledActivitiesLinesCount = unbilledActivitiesByMission.reduce(
+    (s, r) => s + Number(r.lines_count || 0),
+    0
+  );
+  const latestActivityRow = recentActivities[0] || null;
 
   const recentExpenses = db.prepare(`
     SELECT e.id, e.mission_code, m.title as mission_title, e.date, e.category, e.label, e.total_ht, e.total_ttc, e.status
@@ -3619,7 +3671,14 @@ apiRouter.post('/assistant/chat', async (req, res) => {
   // Extract explicit year(s), invoice number(s), mission code(s), and meaningful search tokens
   const mentionedYears = Array.from(new Set((message.match(/\b(201[7-9]|202[0-9])\b/g) || [])));
   const mentionedInvoiceNums = Array.from(new Set((message.match(/\b20\d{2}-\d{2,4}\b/g) || [])));
-  const mentionedMissionCodes = Array.from(new Set((message.match(/\bVP\d{4}[A-Z0-9()_-]{1,10}\b/gi) || []).map(c => c.toUpperCase())));
+  const invoiceNumSet = new Set(mentionedInvoiceNums.map(n => n.toUpperCase()));
+  const mentionedMissionCodes = Array.from(
+    new Set(
+      (message.match(/\b(?:VP|SD)?20\d{2}[A-Z0-9()_-]{1,10}\b/gi) || [])
+        .map(c => c.toUpperCase())
+        .filter(c => !/^\d{4}$/.test(c) && !invoiceNumSet.has(c))
+    )
+  );
 
   const stopWords = new Set([
     'bonjour', 'rocco', 'valentine', 'merci', 'svp', 'peux', 'peut', 'pour', 'avec', 'dans', 'plus', 'tout',
@@ -3631,6 +3690,10 @@ apiRouter.post('/assistant/chat', async (req, res) => {
     'dont', 'entre', 'sans', 'sous', 'vers', 'chez', 'notre', 'votre', 'leurs', 'elle', 'elles', 'nous', 'vous',
     'phrases', 'phrase', 'gros', 'grand', 'meilleur', 'liste', 'lister', 'montre', 'affiche', 'chercher', 'trouve',
     'impaye', 'impayes', 'impayee', 'impayees', 'regle', 'regles', 'emis', 'emises', 'attente', 'facturer',
+    'pointage', 'pointages', 'vacation', 'vacations', 'heure', 'heures', 'tableau', 'recap', 'recapitulatif',
+    'dernier', 'derniers', 'derniere', 'dernieres', 'recent', 'recents', 'semaine', 'aujourdhui', 'hier',
+    'enregistre', 'enregistres', 'enregistree', 'enregistrees', 'date', 'dates', 'libelle', 'montant',
+    'janvier', 'fevrier', 'mars', 'avril', 'mai', 'juin', 'juillet', 'aout', 'septembre', 'octobre', 'novembre', 'decembre',
   ]);
 
   const searchTokens = normalizedQuery
@@ -3690,8 +3753,8 @@ apiRouter.post('/assistant/chat', async (req, res) => {
     const sm = allMissionsBasic.find(m => m.id === focusMissionId || m.code.toLowerCase() === String(focusMissionId).toLowerCase());
     if (sm) {
       const smInvs = db.prepare("SELECT invoice_number, date, client_name, subject, total_ht, total_ttc, status, payment_date FROM invoices WHERE mission_id = ? ORDER BY date DESC").all(sm.id) as any[];
-      const smActs = db.prepare("SELECT date, category, label, hours, total_ht, status FROM activities WHERE mission_id = ? ORDER BY date DESC, created_at DESC LIMIT 25").all(sm.id) as any[];
-      const smExps = db.prepare("SELECT date, category, label, total_ht, total_ttc, status FROM expenses WHERE mission_id = ? ORDER BY date DESC, created_at DESC LIMIT 20").all(sm.id) as any[];
+      const smActs = db.prepare("SELECT date, category, label, hours, hourly_rate, total_ht, status FROM activities WHERE mission_id = ? ORDER BY date DESC, created_at DESC LIMIT 100").all(sm.id) as any[];
+      const smExps = db.prepare("SELECT date, category, label, total_ht, total_ttc, status FROM expenses WHERE mission_id = ? ORDER BY date DESC, created_at DESC LIMIT 25").all(sm.id) as any[];
       const smDraft = db.prepare("SELECT title, section_facts, section_observations, section_analysis, section_conclusions FROM report_drafts WHERE mission_id = ?").get(sm.id) as any;
       const smDocs = db.prepare("SELECT original_name, category, caption, piece_number FROM documents WHERE mission_id = ? ORDER BY piece_number ASC LIMIT 10").all(sm.id) as any[];
       const smAtt = db.prepare("SELECT name, organization, role FROM attendees WHERE mission_id = ?").all(sm.id) as any[];
@@ -3700,22 +3763,18 @@ apiRouter.post('/assistant/chat', async (req, res) => {
       focusMissionDetails = { mission: sm, invoices: smInvs, activities: smActs, expenses: smExps, draft: smDraft, docs: smDocs, attendees: smAtt, adverse: advList };
 
       specificMissionContext = `
-=== FICHE COMPLÈTE DU DOSSIER CIBLÉ : [${sm.code}] ${sm.title} ===
-- Statut : ${sm.status} | Judiciaire : ${sm.is_judicial ? 'Oui' : 'Non'} | Garantie : ${sm.guarantee_type || 'RC'}
-- Réception : ${sm.reception_date || 'N/A'} | Date sinistre : ${sm.incident_date || 'N/A'} | Réf. dossier : ${sm.case_reference || 'N/A'}
-- Mandant / Client : ${sm.insurance_client || 'N/A'} (Contact: ${sm.client_contact || 'N/A'})
-- Assureur : ${sm.insurer_company || 'N/A'} | Assuré : ${sm.insured_party || 'N/A'} | Courtier : ${sm.broker_name || 'N/A'} | Avocat : ${sm.client_lawyer || 'N/A'}
-- Parties adverses / Tiers : ${advList.map((a: any) => `${a.party_name}${a.expert_firm ? ` (Expert: ${a.expert_firm} ${a.expert_name || ''})` : ''}`).join(', ') || sm.third_parties || 'Aucun'}
-- Enjeu estimé : ${sm.stake_amount ? `${formatEurFr(sm.stake_amount)} €` : 'Non renseigné'}
-- Total déjà facturé : ${formatEurFr(sm.total_billed_ht)} € HT (${sm.invoices_count} facture(s))
-- Non facturé en cours : ${formatEurFr(sm.total_unbilled_ht)} € HT (${sm.unbilled_hours} h de vacations + frais) — Seuil : ${sm.custom_billing_threshold || 3500} € HT
-- Prochaine échéance : ${sm.next_deadline || 'Aucune'} — Action : ${sm.next_action || 'Aucune'}
-- Factures du dossier (${smInvs.length}) : ${smInvs.length > 0 ? smInvs.map((i: any) => `${i.invoice_number} du ${i.date} (${formatEurFr(i.total_ht)} € HT / ${formatEurFr(i.total_ttc)} € TTC, statut: ${i.status}${i.payment_date ? `, réglée le ${i.payment_date}` : ''})`).join(' | ') : 'Aucune'}
-- Vacations / Activités (${smActs.length}) : ${smActs.length > 0 ? smActs.map((a: any) => `${a.date}: ${a.label} (${a.hours}h, ${formatEurFr(a.total_ht)} € HT, ${a.status})`).join(' | ') : 'Aucune'}
+=== DOSSIER CIBLÉ : [${sm.code}] ${sm.title} ===
+- Statut : ${sm.status} | Judiciaire : ${sm.is_judicial ? 'Oui' : 'Non'} | Réception : ${sm.reception_date || 'N/A'} | Réf. : ${sm.case_reference || 'N/A'}
+- Mandant : ${sm.insurance_client || 'N/A'} | Assuré : ${sm.insured_party || 'N/A'} | Avocat : ${sm.client_lawyer || 'N/A'} | Enjeu : ${sm.stake_amount ? `${formatEurFr(sm.stake_amount)} €` : 'N/A'}
+- Déjà facturé : ${formatEurFr(sm.total_billed_ht)} € HT (${sm.invoices_count} fact.) | À facturer : ${formatEurFr(sm.total_unbilled_ht)} € HT (${sm.unbilled_hours} h) | Seuil : ${sm.custom_billing_threshold || 3500} € HT
+- Échéance : ${sm.next_deadline || 'Aucune'} — ${sm.next_action || 'Aucune'}
+- Factures (${smInvs.length}) : ${smInvs.length > 0 ? smInvs.map((i: any) => `${i.invoice_number} (${i.date}, ${formatEurFr(i.total_ht)} € HT, ${i.status}${i.payment_date ? `, réglée ${i.payment_date}` : ''})`).join(' | ') : 'Aucune'}
+- Pointages (${smActs.length}) :
+${smActs.length > 0 ? smActs.map((a: any) => `  * ${a.date} | ${a.category} | ${a.label} | ${a.hours}h | ${formatEurFr(a.total_ht)} € HT | ${a.status}`).join('\n') : '  Aucun'}
 - Frais (${smExps.length}) : ${smExps.length > 0 ? smExps.map((e: any) => `${e.date}: ${e.label} (${formatEurFr(e.total_ht)} € HT, ${e.status})`).join(' | ') : 'Aucun'}
-- Participants (${smAtt.length}) : ${smAtt.map((a: any) => `${a.name} (${a.organization})`).join(', ') || 'Aucun'}
-- Documents (${smDocs.length}) : ${smDocs.map((d: any) => `P${d.piece_number || '-'}: ${d.original_name} (${d.category})`).join(', ') || 'Aucun'}
-${smDraft ? `- Brouillon de rapport (${smDraft.title}) :\n  Faits : ${(smDraft.section_facts || '').slice(0, 350)}\n  Constatations : ${(smDraft.section_observations || '').slice(0, 350)}\n  Analyse : ${(smDraft.section_analysis || '').slice(0, 350)}` : ''}
+${smAtt.length > 0 ? `- Participants (${smAtt.length}) : ${smAtt.map((a: any) => `${a.name} (${a.organization})`).join(', ')}` : ''}
+${smDocs.length > 0 ? `- Documents (${smDocs.length}) : ${smDocs.map((d: any) => `P${d.piece_number || '-'}: ${d.original_name}`).join(', ')}` : ''}
+${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0, 220)} | Constats=${(smDraft.section_observations || '').slice(0, 220)}` : ''}
 `;
     }
   }
@@ -3742,7 +3801,7 @@ ${smDraft ? `- Brouillon de rapport (${smDraft.title}) :\n  Faits : ${(smDraft.s
         `  - Principaux dossiers facturés en ${yr} : ${yrTopMissions.map(r => `[${r.code}] ${r.title.slice(0, 60)} (${r.insurance_client}) = ${formatEurFr(r.billed_ht)} € HT (${r.inv_c} fact., ${r.status})`).join(' ; ') || 'Aucun'}`
       );
     }
-    yearSpecificContext = `\n=== FOCUS ANNÉE(S) DEMANDÉE(S) ===\n${blocks.join('\n')}\n`;
+    yearSpecificContext = `\n=== FOCUS ANNÉE(S) ===\n${blocks.join('\n')}\n`;
   }
 
   // Specific invoice lookup if user mentioned an invoice number (e.g. 2026-107)
@@ -3760,54 +3819,106 @@ ${smDraft ? `- Brouillon de rapport (${smDraft.title}) :\n  Faits : ${(smDraft.s
     }
   }
 
-  const recentActiveSample = allMissionsBasic.filter(m => m.status !== 'cloture').slice(0, 20);
+  // Scope context strictly to the user's question for 2-3x lower latency and sharper, shorter answers
+  const wantsPointages = /\b(pointag|vacation|heures?|tableau|temps|palier|seuil|facturer|dernier|ou\s+j.?en\s+suis|ou\s+en\s+est|en\s+cours|activit)\b/i.test(normalizedQuery);
+  const wantsBillingOrCompta =
+    /\b(chiffre|ca\b|factur|impay|tva|compta|recette|depense|bilan|client|top|avoir|regl|encaisse|frais|palier|seuil)\b/i.test(normalizedQuery) ||
+    mentionedYears.length > 0 ||
+    mentionedInvoiceNums.length > 0;
+  const wantsDeadlinesOrMissions = /\b(echeance|delai|dire|deplacement|voyage|clotur|actif|judiciaire|combien)\b/i.test(normalizedQuery);
+  const wantsGeneral = !wantsPointages && !wantsBillingOrCompta && !wantsDeadlinesOrMissions && !focusMissionDetails;
 
-  const contextPrompt = `
-Tu t'appelles **Rocco**. Tu es l'assistant personnel, exécutif, technique et comptable dévoué de Valentine Pécheux, ingénieure experte fondatrice du cabinet VP EXPERTISE (Cabinet d'Ingénierie Mécanique & Matériels Ferroviaires, Expert de Justice).
+  const contextSections: string[] = [];
+  contextSections.push(
+    `=== REPÈRES CABINET VP EXPERTISE (${todayIso}) ===\n` +
+    `- Dossiers : ${totalMissionsCount} total (${activeMissionsCount} actifs, ${closedMissionsCount} clôturés, ${judicialCount} judiciaires)\n` +
+    `- Factures (2017–2026) : ${totalInvoicesAll} factures (${formatEurFr(cumulativeHT)} € HT) | Impayés : ${unpaidSummary.c} fact. (${formatEurFr(unpaidSummary.total_ttc)} € TTC)\n` +
+    `- Pointages à facturer : ${unbilledActivitiesTotalHours} h sur ${unbilledActivitiesByMission.length} dossiers (${formatEurFr(unbilledActivitiesTotalHT)} € HT honoraires, ${formatEurFr(totalUnbilledHT)} € HT avec frais) | ${unbilledActivitiesLinesCount} lignes à facturer (${totalActivitiesCount} au total)\n` +
+    `- Dernier pointage en base : ${latestActivityRow ? `${latestActivityRow.date} [${latestActivityRow.mission_code}] ${latestActivityRow.label} (${latestActivityRow.hours}h)` : 'Aucun'}`
+  );
 
-TON DE VOIX & ATTITUDE (ESSENTIEL) :
-- Tu es extrêmement agréable, chaleureux, bienveillant, prévenant et d'une politesse impeccable avec Valentine.
-- Adresse-toi toujours à elle avec respect et douceur ("Bonjour Valentine", "Avec grand plaisir Valentine", etc.).
-- Tu as accès en DIRECT à l'INTÉGRALITÉ des 10 années d'historique du cabinet (2017 à 2026) : dossiers actifs ET clôturés, factures, avoirs, comptabilité et rapports d'expertise. Ne dis JAMAIS que tu n'as accès qu'aux dossiers actifs !
+  if (wantsPointages || wantsGeneral) {
+    contextSections.push(
+      `=== TABLEAU DE POINTAGE PAR DOSSIER (TOUS LES DOSSIERS À FACTURER : ${unbilledActivitiesByMission.length} dossiers, triés par dernier pointage) ===\n` +
+      (unbilledActivitiesByMission.length > 0
+        ? unbilledActivitiesByMission
+            .map(
+              (r) =>
+                `* [${r.mission_code}] ${String(r.mission_title || '').slice(0, 42)} | Dernier: ${r.last_date} | ${r.total_hours}h${r.travel_hours > 0 ? ` (dont ${r.travel_hours}h trajet)` : ''} | ${formatEurFr(r.total_ht)} € HT | ${r.lines_count} lig.`
+            )
+            .join('\n')
+        : 'Aucun pointage à facturer')
+    );
+    contextSections.push(
+      `=== 40 DERNIERS POINTAGES CHRONOLOGIQUES (sur ${totalActivitiesCount} au total) ===\n` +
+      (recentActivities.slice(0, 40).length > 0
+        ? recentActivities
+            .slice(0, 40)
+            .map((a) => `* ${a.date} | [${a.mission_code}] | ${a.category} | ${a.label} | ${a.hours}h | ${formatEurFr(a.total_ht)} € HT | ${a.status}`)
+            .join('\n')
+        : 'Aucun')
+    );
+  }
 
-=== SYNTHÈSE GLOBALE DU CABINET VP EXPERTISE (DATE DU JOUR : ${todayIso} — BASE COMPLÈTE 2017–2026) ===
-- Total dossiers intégrés : **${totalMissionsCount} dossiers** (${activeMissionsCount} actifs : ${statusMap['en_cours'] || 0} en cours, ${statusMap['attente_pieces'] || 0} en attente de pièces, ${statusMap['rapport_remis'] || 0} rapport remis ; et **${closedMissionsCount} dossiers clôturés**). Dont ${judicialCount} dossiers judiciaires.
-- Répartition des dossiers par année d'ouverture : ${missionsByYear.map(r => `${r.year}: ${r.total} (${r.active_count} actifs / ${r.closed_count} clos)`).join(' | ')}
-- Facturation historique (10 ans) : **${totalInvoicesAll} factures** (${creditNotesStats.c} avoirs pour ${formatEurFr(creditNotesStats.total_ht)} € HT) — Cumul 2017–2026 : **${formatEurFr(cumulativeHT)} € HT** (${formatEurFr(cumulativeTTC)} € TTC).
-- Chiffre d'affaires annuel HT (factures hors annulées) :
-${invoicesByYear.map(r => `  * ${r.year} : ${formatEurFr(r.total_ht)} € HT (${formatEurFr(r.total_ttc)} € TTC) — ${r.inv_count} factures${r.unpaid_count > 0 ? ` (dont ${r.unpaid_count} en attente de règlement : ${formatEurFr(r.unpaid_ttc)} € TTC)` : ''}`).join('\n')}
-- Dernier mois facturé (${formatMonthLabelFr(latestInvoiceMonth)}) : ${formatEurFr(latestMonthRev.rev_ht)} € HT (${latestMonthRev.c} factures).
-- Factures émises en attente de règlement (impayés) : **${unpaidSummary.c} factures** pour **${formatEurFr(unpaidSummary.total_ht)} € HT** (${formatEurFr(unpaidSummary.total_ttc)} € TTC).
-  Principales factures en attente :
-${topUnpaidInvoices.map(i => `  * ${i.invoice_number} [${i.mission_code}] (${i.resolved_client}) du ${i.date} : ${formatEurFr(i.total_ht)} € HT / ${formatEurFr(i.total_ttc)} € TTC`).join('\n') || '  Aucune'}
-- Honoraires non encore facturés en cours : **${formatEurFr(totalUnbilledHT)} € HT** (${totalUnbilledHours} h sur ${unbilledMissions.length} dossier(s)).
-${unbilledMissions.slice(0, 15).map(m => `  * [${m.code}] ${m.title} (${m.insurance_client}) : ${formatEurFr(m.total_unbilled_ht)} € HT (${m.unbilled_hours}h) — Seuil: ${m.billing_threshold} €`).join('\n') || '  Aucun'}
-- POINTAGES / VACATIONS ENREGISTRÉS EN BASE (${recentActivities.length} affichés sur ${totalActivitiesCount} au total, triés du plus récent au plus ancien) :
-${recentActivities.map(a => `  * ${a.date} | [${a.mission_code}] | ${a.category} | ${a.label} | ${a.hours}h | ${formatEurFr(a.total_ht)} € HT | statut: ${a.status}`).join('\n') || '  Aucun pointage enregistré'}
-- FRAIS ENREGISTRÉS (${recentExpenses.length} les plus récents, du plus récent au plus ancien) :
-${recentExpenses.map(e => `  * ${e.date} | [${e.mission_code}] | ${e.label} | ${formatEurFr(e.total_ht)} € HT | statut: ${e.status}`).join('\n') || '  Aucun frais enregistré'}
-- Top 15 clients / mandants historiques (cumul 2017–2026, libellés résolus) :
-${topClients.map((c, idx) => `  ${idx + 1}. ${c.client} : ${formatEurFr(c.total_ht)} € HT (${c.inv_count} factures sur ${c.dossiers_count} dossiers)`).join('\n')}
-- Comptabilité intégrée : **${totalAccountingCount} écritures** et **${reportDraftsCount} brouillons de rapports** en base :
-${accountingByYear.map(a => `  * Compta ${a.year} (${a.entries_count} écritures) : Recettes ${formatEurFr(a.recettes_ht)} € HT | Dépenses ${formatEurFr(a.depenses_ht)} € HT | TVA nette ${formatEurFr(a.tva_nette)} €`).join('\n')}
-- 10 dernières factures émises :
-${latestInvoices.map(i => `  * ${i.invoice_number} [${i.mission_code}] (${i.resolved_client}) du ${i.date} : ${formatEurFr(i.total_ht)} € HT (${i.status})`).join('\n')}
-${recentBilledLines.length > 0 ? `- Détail des lignes (pointages déjà facturés) sur les 5 dernières factures :\n${recentBilledLines.map(l => `  * Facture ${l.invoice_number} (${l.invoice_date}, [${l.mission_code}]) : ${l.description} (${l.time_spent || 0}h, ${formatEurFr(l.total_ht)} € HT)`).join('\n')}\n` : ''}- Échéances enregistrées (${deadlinesMissions.length}) : ${deadlinesMissions.map(d => `${d.next_deadline} [${d.code}] ${d.next_action}`).join(' | ') || 'Aucune échéance datée'}
-- Prochains déplacements (${upcomingTravels.length}) : ${upcomingTravels.map(t => `${t.start_date} [${t.mission_code}] ${t.destination}`).join(' | ') || 'Aucun'}
-${yearSpecificContext}${specificInvoicesContext}${specificMissionContext}
-${matchedMissionsList.length > 0 ? `=== DOSSIERS CORRESPONDANT À LA RECHERCHE (${matchedMissionsList.length} sur ${totalMissionsCount}, actifs ET clôturés) ===\n${matchedMissionsList.map(m => `  * [${m.code}] (${m.status}) ${m.title} — Mandant: ${m.insurance_client || 'N/A'} | Assuré: ${m.insured_party || 'N/A'} | Réception: ${m.reception_date || 'N/A'} | Facturé: ${formatEurFr(m.total_billed_ht)} € HT (${m.invoices_count} fact.) | Non facturé: ${formatEurFr(m.total_unbilled_ht)} € HT${m.stake_amount ? ` | Enjeu: ${formatEurFr(m.stake_amount)} €` : ''}`).join('\n')}\n` : ''}
-${matchedReports.length > 0 ? `=== EXTRAITS DE RAPPORTS CORRESPONDANTS ===\n${matchedReports.map(r => `  * [${r.mission_code}] ${r.title} — Faits: ${r.facts || 'N/A'} | Constats: ${r.obs || 'N/A'}`).join('\n')}\n` : ''}
-=== 20 DOSSIERS ACTIFS LES PLUS RÉCENTS ===
-${recentActiveSample.map(m => `  * [${m.code}] ${m.title} — ${m.insurance_client || 'N/A'} (reçu ${m.reception_date || 'N/A'}, facturé ${formatEurFr(m.total_billed_ht)} € HT)`).join('\n')}
+  if (wantsBillingOrCompta || wantsGeneral) {
+    contextSections.push(
+      `=== FACTURATION, PALIERS & COMPTA (2017–2026) ===\n` +
+      `- CA annuel HT : ${invoicesByYear.map(r => `${r.year}: ${formatEurFr(r.total_ht)} € (${r.inv_count} fact.${r.unpaid_count > 0 ? `, ${r.unpaid_count} impayées=${formatEurFr(r.unpaid_ttc)} € TTC` : ''})`).join(' | ')}\n` +
+      `- Dernier mois facturé (${formatMonthLabelFr(latestInvoiceMonth)}) : ${formatEurFr(latestMonthRev.rev_ht)} € HT (${latestMonthRev.c} fact.) | Avoirs : ${creditNotesStats.c} (${formatEurFr(creditNotesStats.total_ht)} € HT)\n` +
+      `- Top dossiers prêts à facturer (par montant HT) :\n` +
+      (unbilledMissions.slice(0, 20).map(m => `  * [${m.code}] ${String(m.title || '').slice(0, 40)} (${m.insurance_client}) : ${formatEurFr(m.total_unbilled_ht)} € HT (${m.unbilled_hours}h) — Seuil: ${m.billing_threshold} €`).join('\n') || '  Aucun') +
+      `\n- Factures en attente de règlement (${unpaidSummary.c}) :\n` +
+      (topUnpaidInvoices.map(i => `  * ${i.invoice_number} [${i.mission_code}] (${i.resolved_client}) ${i.date} : ${formatEurFr(i.total_ht)} € HT / ${formatEurFr(i.total_ttc)} € TTC`).join('\n') || '  Aucune') +
+      `\n- 10 dernières factures émises :\n` +
+      latestInvoices.map(i => `  * ${i.invoice_number} [${i.mission_code}] (${i.resolved_client}) ${i.date} : ${formatEurFr(i.total_ht)} € HT (${i.status})`).join('\n') +
+      `\n- Top 15 clients (2017–2026) : ${topClients.map((c, idx) => `${idx + 1}.${c.client} (${formatEurFr(c.total_ht)} €)`).join(' | ')}\n` +
+      `- Compta par année (${totalAccountingCount} écritures) : ${accountingByYear.map(a => `${a.year}: Rec ${formatEurFr(a.recettes_ht)} € / Dép ${formatEurFr(a.depenses_ht)} € / TVA ${formatEurFr(a.tva_nette)} €`).join(' | ')}\n` +
+      (recentExpenses.length > 0 ? `- Frais récents (${recentExpenses.length}) : ${recentExpenses.slice(0, 15).map(e => `${e.date} [${e.mission_code}] ${e.label} (${formatEurFr(e.total_ht)} € HT, ${e.status})`).join(' | ')}\n` : '') +
+      (recentBilledLines.length > 0 ? `- Lignes des 5 dernières factures :\n${recentBilledLines.map(l => `  * ${l.invoice_number} (${l.invoice_date}, [${l.mission_code}]): ${l.description} (${l.time_spent || 0}h, ${formatEurFr(l.total_ht)} € HT)`).join('\n')}` : '')
+    );
+  }
 
-Consignes strictes (FIABILITÉ ABSOLUE) :
-1. Réponds STRICTEMENT et UNIQUEMENT à ce que Valentine demande, à partir des données exactes ci-dessus. Ne jamais inventer, deviner ni extrapoler un chiffre, une date ou un dossier.
-2. Si Valentine demande un TABLEAU (ex. tableau de pointage, récapitulatif d'heures, tableau par dossier ou par mois), réponds directement avec un vrai tableau Markdown propre (\`| Date | Dossier | Libellé | Heures | Montant HT | Statut |\`), incluant TOUTES les lignes exactes correspondantes et une ligne **Total** rigoureusement vérifiée. Pas de bavardage inutile autour.
-3. Si Valentine demande un mail/courrier, rédige un brouillon prêt à copier-coller signé "Valentine Pécheux - VP Expertise".
-4. Pour toute question sur les pointages / vacations, appuie-toi UNIQUEMENT sur la liste "POINTAGES / VACATIONS ENREGISTRÉS EN BASE" (et mentionne les lignes des dernières factures déjà émises si elle demande aussi ce qui est déjà facturé). Ne confonds JAMAIS la date de réception d'un dossier avec la date d'un pointage.
-5. Ne prétends JAMAIS avoir enregistré, créé ou modifié un pointage/frais dans la base par une simple réponse texte : précise que pour enregistrer un pointage, il suffit d'indiquer par exemple « Pointe 2h sur [code dossier] pour [motif] » ou d'utiliser le micro afin d'ouvrir la carte de validation.
-6. Si une information demandée n'existe pas dans les données ci-dessus, dis-le clairement et honnêtement.
-`;
+  if (wantsDeadlinesOrMissions || wantsGeneral) {
+    const recentActiveSample = allMissionsBasic.filter(m => m.status !== 'cloture').slice(0, 15);
+    contextSections.push(
+      `=== ÉCHÉANCES & DOSSIERS RÉCENTS ===\n` +
+      `- Répartition par année : ${missionsByYear.map(r => `${r.year}:${r.total}(${r.active_count}act/${r.closed_count}clos)`).join(' | ')}\n` +
+      `- Échéances (${deadlinesMissions.length}) : ${deadlinesMissions.map(d => `${d.next_deadline} [${d.code}] ${d.next_action}`).join(' | ') || 'Aucune'}\n` +
+      `- Déplacements prévus (${upcomingTravels.length}) : ${upcomingTravels.map(t => `${t.start_date} [${t.mission_code}] ${t.destination}`).join(' | ') || 'Aucun'}\n` +
+      `- 15 dossiers actifs récents : ${recentActiveSample.map(m => `[${m.code}] ${String(m.title || '').slice(0, 35)} (${m.insurance_client || 'N/A'})`).join(' | ')}`
+    );
+  }
+
+  if (yearSpecificContext) contextSections.push(yearSpecificContext.trim());
+  if (specificInvoicesContext) contextSections.push(specificInvoicesContext.trim());
+  if (specificMissionContext) contextSections.push(specificMissionContext.trim());
+  if (matchedMissionsList.length > 0 && !focusMissionDetails) {
+    contextSections.push(
+      `=== DOSSIERS CORRESPONDANT À LA RECHERCHE ===\n` +
+      matchedMissionsList
+        .map(m => `* [${m.code}] (${m.status}) ${m.title} — ${m.insurance_client || 'N/A'} | Facturé: ${formatEurFr(m.total_billed_ht)} € HT | À facturer: ${formatEurFr(m.total_unbilled_ht)} € HT (${m.unbilled_hours}h)`)
+        .join('\n')
+    );
+  }
+  if (matchedReports.length > 0) {
+    contextSections.push(
+      `=== EXTRAITS DE RAPPORTS ===\n` +
+      matchedReports.map(r => `* [${r.mission_code}] ${r.title} — ${r.facts || r.obs || ''}`).join('\n')
+    );
+  }
+
+  const contextPrompt = `Tu es **Rocco**, l'assistant exécutif de Valentine Pécheux (Cabinet VP EXPERTISE).
+
+STYLE DE RÉPONSE OBLIGATOIRE :
+- **Court, direct, précis, facile à lire en 5 secondes.**
+- **Zéro bavardage** : pas de formule d'introduction longue (*"Avec grand plaisir..."*, *"Je suis ravi..."*) ni de paragraphe de conclusion inutile.
+- Utilise un **tableau Markdown** propre pour les listes/tableaux, ou **3 à 5 puces courtes** avec les chiffres en gras.
+- Si elle demande son **tableau de pointage global** (sans viser un seul dossier), donne un **tableau par dossier** des 15 à 20 dossiers les plus récents ou prioritaires (\`| Dossier | Dernier pointage | Heures | Montant HT |\`) avec le **Total général exact** des ${unbilledActivitiesByMission.length} dossiers, et mentionne en 1 ligne l'onglet **Pointages** pour le détail complet.
+- Si elle vise **un dossier précis** ou **une période précise** (ex. novembre, cette semaine), affiche toutes les lignes exactes datées + total.
+- Ne confonds jamais la date de réception d'un dossier avec une date de pointage. N'invente jamais un chiffre.
+- Ne prétends jamais avoir enregistré un pointage en base via une simple réponse texte (pour enregistrer, il faut utiliser la carte de validation via « Pointe 2h sur [code] ... » ou le micro 🎙️).
+
+${contextSections.join('\n\n')}`;
 
   // 3. Intentions purement didacticiels / aide UI (uniquement si pas de question analytique/donnée combinée)
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENAI_API_KEY || process.env.API_KEY;
@@ -3820,35 +3931,24 @@ Consignes strictes (FIABILITÉ ABSOLUE) :
 
   if (isBankReconciliationQuery) {
     return res.json({
-      reply: `🏦 **Bonjour Valentine ! C'est Rocco.** Oui, absolument : je réalise le rapprochement entre votre relevé de compte bancaire et votre comptabilité pour vérifier que **tout est bien carré** à la fin du mois.\n\n` +
-        `1. 📄 Déposez votre relevé bancaire PDF (ou scan/photo) dans **Comptabilité ➔ Rapprochement Bancaire IA**, ou glissez-le ici.\n` +
-        `2. 🔍 Je pointe automatiquement vos virements clients face à vos **${totalInvoicesAll} factures** ainsi que vos charges récurrentes et notes de frais.\n` +
-        `3. 🟢 Toute dépense oubliée peut être ajoutée en 1 clic avec le bon calcul de TVA déductible.`,
-      model: 'Rocco (Rapprochement Bancaire)',
+      reply: `🏦 **Rapprochement bancaire** :\n* Glissez votre relevé bancaire (PDF/photo) dans **Compta ➔ Rapprochement Bancaire IA**.\n* Je rapproche automatiquement vos virements avec vos **${totalInvoicesAll} factures** et vos frais.`,
+      model: 'Rocco (Rapprochement)',
       hasKey: Boolean(apiKey),
     });
   }
 
   if (isVoiceNoteQuery || isMediaStorageQuery) {
     return res.json({
-      reply: `🎙️ **Bonjour Valentine ! Avec grand plaisir.** Vous pouvez déposer vos photos de terrain, vos notes d'analyse et vos enregistrements vocaux en toute confiance : je m'occupe d'analyser, classer et ranger le tout proprement dans vos dossiers.\n\n` +
-        `1. 📷 **Photos de terrain** : analyse technique et légende factuelle insérée dans le dossier et le rapport Word.\n` +
-        `2. 🎙️ **Notes vocales & dictée au micro** : cliquez sur 🎙️ ci-dessous ou déposez un fichier audio (.mp3, .m4a, .wav, .ogg, .webm) pour transcrire vos constats et pointer vos vacations.\n` +
-        `3. 📝 **Notes & justificatifs** : reçus SNCF, hôtels, péages et Dires d'avocat classés automatiquement.`,
-      model: 'Rocco (Ingestion Multimodale)',
+      reply: `🎙️ **Dictée & Pièces jointes** :\n* **Micro 🎙️** : dictez un ou **plusieurs pointages sur plusieurs dossiers d'un coup** (ex. *"2h de visio sur BF50 et 1h30 de rédaction sur 916"*), je prépare chaque ligne à valider en 1 clic.\n* **Photos / Reçus / PDF** : glissez-les ici, je propose le bon dossier et la bonne catégorie.`,
+      model: 'Rocco (Multimodal)',
       hasKey: Boolean(apiKey),
     });
   }
 
   if (isCapabilityQuery) {
     return res.json({
-      reply: `👋 **Bonjour Valentine ! Je suis Rocco**, votre assistant connecté à l'ensemble de vos **${totalMissionsCount} dossiers** (${activeMissionsCount} actifs et ${closedMissionsCount} clôturés), vos **${totalInvoicesAll} factures (2017–2026)**, vos **${totalAccountingCount} écritures comptables** et vos **${reportDraftsCount} rapports**.\n\n` +
-        `Je peux notamment :\n` +
-        `* 🔍 Rechercher et résumer n'importe quel dossier (actif ou archivé), ses factures, ses parties et son rapport.\n` +
-        `* 📊 Calculer votre chiffre d'affaires sur n'importe quelle année (2017–2026), vos top clients et vos factures en attente de règlement.\n` +
-        `* 🎙️ Transcrire vos notes vocales, analyser vos photos terrain et extraire vos justificatifs de frais.\n` +
-        `* 🏦 Effectuer votre rapprochement bancaire mensuel et rédiger vos courriers de relance.`,
-      model: 'Rocco (Capacités opérationnelles)',
+      reply: `Voici ce que je fais en direct sur vos **${totalMissionsCount} dossiers** et **${totalInvoicesAll} factures** :\n* ⏱️ **Pointer vos heures** (au micro ou en texte, même plusieurs dossiers d'un coup) avec validation en 1 clic.\n* 📋 **Tableau de pointage** : derniers pointages, heures à facturer par dossier, paliers atteints.\n* 📊 **Chiffres & dossiers** : CA annuel, impayés, synthèse d'un dossier actif ou clôturé.\n* ✉️ **Courriers** : brouillons de mails / relances prêts à copier.`,
+      model: 'Rocco (Aide)',
       hasKey: Boolean(apiKey),
     });
   }
@@ -3857,6 +3957,7 @@ Consignes strictes (FIABILITÉ ABSOLUE) :
   if (apiKey) {
     const candidateModels = [
       process.env.GEMINI_MODEL,
+      'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       'gemini-4-hydrogen',
     ].filter(Boolean) as string[];
@@ -3872,26 +3973,28 @@ Consignes strictes (FIABILITÉ ABSOLUE) :
 
     let conversationContext = '';
     if (Array.isArray(history) && history.length > 0) {
-      const recentHistory = history.slice(-6);
-      conversationContext = `Historique récent de la discussion :\n` +
-        recentHistory.map((h: any) => `${(h.sender === 'user' || h.role === 'user') ? 'Valentine' : 'Rocco'} : ${h.text}`).join('\n') + '\n\n';
+      const recentHistory = history.slice(-4);
+      conversationContext = `Historique récent :\n` +
+        recentHistory.map((h: any) => `${(h.sender === 'user' || h.role === 'user') ? 'Valentine' : 'Rocco'} : ${String(h.text || '').slice(0, 400)}`).join('\n') + '\n\n';
     }
 
-    const fullPrompt = `${contextPrompt}\n\n${conversationContext}Demande de Valentine :\n${message}`;
+    const fullPrompt = `${contextPrompt}\n\n${conversationContext}Question de Valentine :\n${message}`;
 
     for (const model of candidateModels) {
       try {
         const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`Timeout Gemini ${model} (> 20000ms)`)), 20000)
+          setTimeout(() => reject(new Error(`Timeout Gemini ${model} (> 15000ms)`)), 15000)
         );
 
         const config: any = {
           systemInstruction:
-            "Tu t'appelles Rocco, l'assistant personnel, technique, juridique et comptable dévoué de Valentine Pécheux (Cabinet VP EXPERTISE — Ingénierie Mécanique & Matériels Ferroviaires, Expert de Justice). " +
-            "Tu disposes des données exactes des 10 dernières années du cabinet (2017 à 2026) : dossiers actifs et clôturés, pointages/vacations, frais, factures, impayés, clients, comptabilité et rapports. " +
-            "Réponds en français avec politesse et concision, STRICTEMENT à la question posée et à partir des données exactes du contexte. Quand un tableau est demandé, produis un tableau Markdown propre et exhaustif avec total exact. N'invente jamais rien.",
+            "Tu es Rocco, l'assistant exécutif de Valentine Pécheux (VP EXPERTISE). " +
+            "Réponds en français de façon COURTE, DIRECTE et ULTRA-LISIBLE (zéro blabla d'intro ou de conclusion, tableaux Markdown propres ou puces chiffrées). " +
+            "Appuie-toi STRICTEMENT sur les chiffres exacts du contexte, sans jamais rien inventer.",
         };
-        if (model.startsWith('gemini-3') || model.startsWith('gemini-4')) {
+        if (model.startsWith('gemini-3.5') || model.startsWith('gemini-3.1') || model.startsWith('gemini-3.6')) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+        } else if (model.startsWith('gemini-3') || model.startsWith('gemini-4')) {
           config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
 
@@ -3919,20 +4022,20 @@ Consignes strictes (FIABILITÉ ABSOLUE) :
     }
   }
 
-  // 5. Fallback déterministe intelligent et 100% fidèle aux 10 ans de données (si hors-ligne ou sans clé API)
+  // 5. Fallback déterministe concis et 100% fidèle (si hors-ligne ou sans clé API)
   const parts: string[] = [];
 
   if (focusMissionDetails) {
     const m = focusMissionDetails.mission;
+    const mActs = focusMissionDetails.activities || [];
     parts.push(
-      `🔍 **Point détaillé sur le dossier ${m.code} — ${m.title} :**\n` +
-      `* **Statut :** ${m.status === 'cloture' ? 'Clôturé' : m.status} | **Réception :** ${m.reception_date || 'N/A'}\n` +
-      `* **Mandant / Client :** ${m.insurance_client || 'N/A'}${m.insured_party ? ` | **Assuré :** ${m.insured_party}` : ''}\n` +
-      `* **Déjà facturé :** **${formatEurFr(m.total_billed_ht)} € HT** (${m.invoices_count} facture${m.invoices_count > 1 ? 's' : ''})\n` +
-      `* **En cours non facturé :** **${formatEurFr(m.total_unbilled_ht)} € HT** (${m.unbilled_hours} h)\n` +
-      (focusMissionDetails.invoices.length > 0
-        ? `* **Factures :**\n${focusMissionDetails.invoices.slice(0, 6).map((i: any) => `  * ${i.invoice_number} (${i.date}) : ${formatEurFr(i.total_ht)} € HT — ${i.status}`).join('\n')}`
-        : `* **Factures :** Aucune facture émise pour l'instant.`)
+      `**${m.code} — ${m.title}** (${m.status === 'cloture' ? 'Clôturé' : m.status})\n` +
+      `* **Mandant :** ${m.insurance_client || 'N/A'}${m.insured_party ? ` · **Assuré :** ${m.insured_party}` : ''}\n` +
+      `* **Facturé :** **${formatEurFr(m.total_billed_ht)} € HT** (${m.invoices_count} fact.) | **À facturer :** **${formatEurFr(m.total_unbilled_ht)} € HT** (**${m.unbilled_hours} h**)` +
+      (mActs.length > 0
+        ? `\n\n| Date | Libellé | Heures | Montant HT |\n| --- | --- | --- | --- |\n` +
+          mActs.slice(0, 15).map((a: any) => `| ${a.date} | ${String(a.label || '').replace(/\|/g, ' ')} | ${a.hours} h | ${formatEurFr(a.total_ht)} € |`).join('\n')
+        : '')
     );
   }
 
@@ -3941,67 +4044,54 @@ Consignes strictes (FIABILITÉ ABSOLUE) :
       ? invoicesByYear.filter(r => mentionedYears.includes(r.year))
       : invoicesByYear.slice(-3);
     parts.push(
-      `📊 **Chiffre d'affaires & Facturation VP Expertise :**\n` +
-      `* **Cumul 2017–2026 :** **${formatEurFr(cumulativeHT)} € HT** (${totalInvoicesAll} factures)\n` +
-      targetYears.map(r => `* **Année ${r.year} :** **${formatEurFr(r.total_ht)} € HT** (${formatEurFr(r.total_ttc)} € TTC, ${r.inv_count} factures)`).join('\n') +
-      `\n* **Dernier mois facturé (${formatMonthLabelFr(latestInvoiceMonth)}) :** **${formatEurFr(latestMonthRev.rev_ht)} € HT** (${latestMonthRev.c} factures)\n` +
-      `* **Factures en attente de règlement :** ${unpaidSummary.c} factures (**${formatEurFr(unpaidSummary.total_ttc)} € TTC**)`
+      `📊 **Facturation VP Expertise :**\n` +
+      targetYears.map(r => `* **${r.year} :** **${formatEurFr(r.total_ht)} € HT** (${r.inv_count} fact.)`).join('\n') +
+      `\n* **Impayés :** ${unpaidSummary.c} factures (**${formatEurFr(unpaidSummary.total_ttc)} € TTC**)`
     );
   }
 
-  if (/\b(pointage|pointages|vacation|vacations|heures?\s+pointe|dernier\s+pointage|activite|activites|tableau)\b/i.test(normalizedQuery)) {
-    const filteredActs = focusMissionDetails
-      ? recentActivities.filter(a => a.mission_code === focusMissionDetails.mission.code)
-      : recentActivities;
-    if (filteredActs.length > 0) {
-      if (/\b(tableau|liste|recap|rekap|tous|toutes|ensemble)\b/i.test(normalizedQuery)) {
-        const sumH = Math.round(filteredActs.reduce((s, a) => s + Number(a.hours || 0), 0) * 100) / 100;
-        const sumHT = Math.round(filteredActs.reduce((s, a) => s + Number(a.total_ht || 0), 0) * 100) / 100;
-        const rows = filteredActs.map(a =>
-          `| ${a.date} | ${a.mission_code} | ${String(a.label || '').replace(/\|/g, ' ')} | ${a.hours} h | ${formatEurFr(a.total_ht)} € | ${a.status === 'a_facturer' ? 'À facturer' : a.status} |`
-        ).join('\n');
-        parts.push(
-          `📋 **Tableau des pointages (${filteredActs.length} ligne${filteredActs.length > 1 ? 's' : ''}) :**\n\n` +
-          `| Date | Dossier | Libellé | Heures | Montant HT | Statut |\n` +
-          `| --- | --- | --- | --- | --- | --- |\n` +
-          `${rows}\n` +
-          `| **Total** | — | **${filteredActs.length} pointages** | **${sumH} h** | **${formatEurFr(sumHT)} €** | — |`
-        );
-      } else {
-        const latest = filteredActs[0];
-        parts.push(
-          `⏱️ **Dernier pointage enregistré (${filteredActs.length} en base) :**\n` +
-          `* **${latest.date}** — **[${latest.mission_code}]** : ${latest.label} (**${latest.hours} h**, **${formatEurFr(latest.total_ht)} € HT**, statut : ${latest.status})\n` +
-          (filteredActs.length > 1
-            ? `* **Pointages précédents :**\n` +
-              filteredActs.slice(1, 6).map(a => `  * **${a.date}** — [${a.mission_code}] ${a.label} (${a.hours} h, ${formatEurFr(a.total_ht)} € HT)`).join('\n')
-            : '')
-        );
-      }
+  if (!focusMissionDetails && /\b(pointage|pointages|vacation|vacations|heures?|dernier|activite|tableau)\b/i.test(normalizedQuery)) {
+    if (/\b(tableau|dossier|dossiers|recap|tous|toutes|ensemble)\b/i.test(normalizedQuery) && unbilledActivitiesByMission.length > 0) {
+      const topRows = unbilledActivitiesByMission.slice(0, 20);
+      const rowsMd = topRows
+        .map(r => `| ${r.mission_code} | ${r.last_date} | ${r.total_hours} h | ${formatEurFr(r.total_ht)} € | ${r.lines_count} |`)
+        .join('\n');
+      parts.push(
+        `📋 **Tableau de pointage par dossier** (20 plus récents sur **${unbilledActivitiesByMission.length}** dossiers à facturer) :\n\n` +
+        `| Dossier | Dernier pointage | Heures | Montant HT | Lignes |\n` +
+        `| --- | --- | --- | --- | --- |\n` +
+        `${rowsMd}\n` +
+        `| **Total (${unbilledActivitiesByMission.length} dossiers)** | **${latestActivityRow?.date || '—'}** | **${unbilledActivitiesTotalHours} h** | **${formatEurFr(unbilledActivitiesTotalHT)} €** | **${unbilledActivitiesLinesCount}** |\n\n` +
+        `Consultez l'onglet **Pointages** en haut pour le détail complet et filtrable.`
+      );
+    } else if (recentActivities.length > 0) {
+      const topRecent = recentActivities.slice(0, 10);
+      parts.push(
+        `⏱️ **Derniers pointages** (dernier le **${topRecent[0].date}**) :\n\n` +
+        `| Date | Dossier | Libellé | Heures | Montant HT |\n` +
+        `| --- | --- | --- | --- | --- |\n` +
+        topRecent.map(a => `| ${a.date} | ${a.mission_code} | ${String(a.label || '').replace(/\|/g, ' ')} | ${a.hours} h | ${formatEurFr(a.total_ht)} € |`).join('\n')
+      );
     } else {
-      parts.push(`⏱️ Aucun pointage en cours n'est enregistré dans la table des vacations.`);
+      parts.push(`⏱️ Aucun pointage enregistré pour l'instant.`);
     }
   }
 
-  if (/\b(combien|total|clotur|actif|dossier|client|top)\b/i.test(normalizedQuery) && !focusMissionDetails) {
+  if (/\b(combien|total|clotur|actif|client|top)\b/i.test(normalizedQuery) && !focusMissionDetails && parts.length === 0) {
     parts.push(
-      `📁 **Synthèse de vos dossiers (2017–2026) :**\n` +
-      `* **Total :** **${totalMissionsCount} dossiers** (${activeMissionsCount} actifs, **${closedMissionsCount} clôturés**, ${judicialCount} judiciaires)\n` +
-      `* **Top 5 clients historiques :**\n` +
-      topClients.slice(0, 5).map((c, idx) => `  ${idx + 1}. **${c.client}** : ${formatEurFr(c.total_ht)} € HT (${c.inv_count} factures / ${c.dossiers_count} dossiers)`).join('\n')
+      `📁 **${totalMissionsCount} dossiers** (${activeMissionsCount} actifs, ${closedMissionsCount} clôturés) · **${totalInvoicesAll} factures** (${formatEurFr(cumulativeHT)} € HT).`
     );
   }
 
   if (parts.length === 0) {
     parts.push(
-      `Bonjour Valentine ! ☀️ Je suis **Rocco**, connecté à vos **${totalMissionsCount} dossiers** (${activeMissionsCount} actifs, ${closedMissionsCount} clôturés), vos **${totalInvoicesAll} factures (2017–2026)** et vos **${totalAccountingCount} écritures comptables**.\n\n` +
-      `Vous pouvez m'interroger sur n'importe quel code dossier (ex. \`${allMissionsBasic[0]?.code || 'VP2026BF50'}\`), votre chiffre d'affaires annuel, vos impayés (${unpaidSummary.c} factures en attente), vos clients historiques ou déposer une pièce / note vocale.`
+      `Je suis prêt : **${totalMissionsCount} dossiers**, **${totalUnbilledHours} h** à facturer (dernier pointage : **${latestActivityRow?.date || '—'}**). Posez-moi une question précise ou dictez vos pointages au micro 🎙️.`
     );
   }
 
   res.json({
     reply: parts.join('\n\n'),
-    model: 'Rocco (Synthèse Base Complète)',
+    model: 'Rocco (Synthèse)',
     hasKey: Boolean(apiKey),
   });
 });
@@ -4017,32 +4107,69 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
       return res.status(400).json({ error: "Veuillez fournir un justificatif ou une consigne." });
     }
 
-    // 1. Fetch missions (prioritize active & keyword matches to avoid bloating prompt with 393 dossiers)
-    const missions = db.prepare("SELECT id, code, title, case_reference, insurance_client, insured_party, custom_hourly_rate, status FROM missions ORDER BY CASE WHEN status = 'cloture' THEN 1 ELSE 0 END ASC, reception_date DESC, code DESC").all() as any[];
+    // 1. Fetch ALL missions (active first) and expose ALL active missions (~160) to Gemini so voice notes recognize 2017-2026 dossiers
+    const missions = db.prepare("SELECT id, code, title, case_reference, insurance_client, insured_party, custom_hourly_rate, custom_travel_rate, status FROM missions ORDER BY CASE WHEN status = 'cloture' THEN 1 ELSE 0 END ASC, reception_date DESC, code DESC").all() as any[];
 
-    let matchedMission = preselectedMissionId ? missions.find(m => m.id === preselectedMissionId || m.code.toLowerCase() === preselectedMissionId.toLowerCase()) : null;
+    const resolveMissionByQuery = (rawCodeOrId?: string | null, fallbackText?: string): any | null => {
+      if (rawCodeOrId) {
+        const needle = String(rawCodeOrId).trim().toLowerCase();
+        const exact = missions.find(m => m.id.toLowerCase() === needle || m.code.toLowerCase() === needle);
+        if (exact) return exact;
+        const cleanNeedle = needle.replace(/^vp/i, '').replace(/[^a-z0-9-]/g, '');
+        if (cleanNeedle.length >= 3) {
+          const bySuffix = missions.find(m => m.code.toLowerCase().endsWith(cleanNeedle));
+          if (bySuffix) return bySuffix;
+          const byPart = missions.find(m => m.code.toLowerCase().includes(cleanNeedle));
+          if (byPart) return byPart;
+        }
+      }
+      if (fallbackText) {
+        const t = fallbackText.toLowerCase();
+        const byCode = missions.find(m => t.includes(m.code.toLowerCase()));
+        if (byCode) return byCode;
+        // Match short suffixes like "BF50", "E19", "916", "443" when active
+        const tokens = t.match(/\b[a-z]{0,2}\d{2,4}[a-z0-9-]{0,4}\b/gi) || [];
+        for (const tok of tokens) {
+          if (tok.length < 3 || /^20\d{2}$/.test(tok)) continue;
+          const suffixHit = missions.find(m => m.status !== 'cloture' && m.code.toLowerCase().endsWith(tok.toLowerCase()));
+          if (suffixHit) return suffixHit;
+        }
+        return missions.find(m =>
+          (m.case_reference && m.case_reference.length >= 4 && t.includes(m.case_reference.toLowerCase())) ||
+          (m.insured_party && m.insured_party.length >= 4 && t.includes(m.insured_party.toLowerCase())) ||
+          (m.insurance_client && m.insurance_client.length >= 4 && t.includes(m.insurance_client.toLowerCase()))
+        ) || null;
+      }
+      return null;
+    };
 
-    // Check if filename / instruction references a mission
+    let matchedMission = preselectedMissionId
+      ? resolveMissionByQuery(preselectedMissionId)
+      : null;
+
     const combinedLower = `${instruction} ${file ? file.originalname : ''}`.toLowerCase();
     if (!matchedMission && combinedLower.trim()) {
-      matchedMission = missions.find(m =>
-        combinedLower.includes(m.code.toLowerCase()) ||
-        (m.case_reference && m.case_reference.length >= 4 && combinedLower.includes(m.case_reference.toLowerCase())) ||
-        (m.insured_party && m.insured_party.length >= 4 && combinedLower.includes(m.insured_party.toLowerCase())) ||
-        (m.insurance_client && m.insurance_client.length >= 4 && combinedLower.includes(m.insurance_client.toLowerCase()))
-      );
+      matchedMission = resolveMissionByQuery(null, combinedLower);
     }
 
-    // Select compact candidate list for LLM prompt (matched + top 45 most recent active missions)
+    // Include ALL active missions (~160) + any explicitly referenced closed mission so audio dictation never misses 2017-2025 dossiers
     const promptMissions: any[] = [];
-    if (matchedMission) promptMissions.push(matchedMission);
+    const seenPromptIds = new Set<string>();
+    const pushPromptMission = (m: any) => {
+      if (m && !seenPromptIds.has(m.id)) {
+        seenPromptIds.add(m.id);
+        promptMissions.push(m);
+      }
+    };
+    if (matchedMission) pushPromptMission(matchedMission);
     for (const m of missions) {
-      if (promptMissions.length >= 45) break;
-      if (!promptMissions.some(p => p.id === m.id)) promptMissions.push(m);
+      if (m.status !== 'cloture') pushPromptMission(m);
+      else if (combinedLower && combinedLower.includes(m.code.toLowerCase())) pushPromptMission(m);
     }
 
     const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENAI_API_KEY || process.env.API_KEY;
-    let extracted: any = null;
+    let extractedActions: any[] = [];
+    let overallSummary = '';
     let modelUsed = 'Règles déterministes locales';
 
     const isAudio = file && (
@@ -4058,6 +4185,7 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
     if (apiKey && (file || instruction)) {
       const candidateModels = [
         process.env.GEMINI_MODEL,
+        'gemini-3.5-flash-lite',
         'gemini-3.1-flash-lite',
         'gemini-4-hydrogen',
       ].filter(Boolean) as string[];
@@ -4080,68 +4208,72 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
       }
 
       const todayIsoIngest = new Date().toISOString().slice(0, 10);
-      const systemPrompt = `Tu t'appelles Rocco, l'assistant d'ingestion technique, comptable et juridique dévoué de VP EXPERTISE (Cabinet d'Ingénierie Mécanique & Ferroviaire de Valentine Pécheux, Expert de Justice). Sois toujours précis, rigoureux et fidèle aux consignes.
+      const systemPrompt = `Tu es Rocco, l'assistant d'ingestion de VP EXPERTISE (Valentine Pécheux, Expert de Justice ferroviaire).
 
-Date du jour : ${todayIsoIngest} (résous "aujourd'hui", "hier", etc. en YYYY-MM-DD par rapport à cette date).
+Date du jour : ${todayIsoIngest} (résous "aujourd'hui", "hier", "avant-hier", "lundi dernier", etc. en YYYY-MM-DD).
 
-Dossiers d'expertise candidats (${promptMissions.length} les plus pertinents / récents sur ${missions.length} au total) :
-${promptMissions.map(m => `- [${m.code}] (ID: ${m.id}, ${m.status}) : ${m.title} (Réf : ${m.case_reference}, Assureur : ${m.insurance_client}, Assuré : ${m.insured_party || 'N/A'})`).join('\n')}
+Tous les dossiers actifs (${promptMissions.length}) :
+${promptMissions.map(m => `- [${m.code}] (${m.id}) ${String(m.title || '').slice(0, 55)} | ${m.insurance_client || ''}${m.insured_party ? ` / ${m.insured_party}` : ''}`).join('\n')}
 
-Instruction de Valentine : "${instruction || 'Analyse ce justificatif, cette note ou cet enregistrement.'}"
-Nom du fichier original : "${file ? file.originalname : 'Saisie textuelle directe'}"
-Nature du fichier : ${!file ? 'Consigne textuelle directe (sans fichier joint)' : (isAudio ? 'Enregistrement audio / Note vocale de terrain' : (isImage ? 'Photo / Cliché ou Reçu' : 'Document PDF / Procédure'))}
+Consigne de Valentine : "${instruction || 'Analyse cet enregistrement audio, cette photo ou ce document.'}"
+Fichier : "${file ? file.originalname : 'Saisie textuelle directe'}" (${!file ? 'Texte' : (isAudio ? 'Note vocale audio' : (isImage ? 'Image' : 'Document PDF'))})
 
-Consignes de classification :
-1. "field_photo" : si l'image est une photo technique de terrain (matériels roulants ferroviaires, bogies, essieux, rails, caténaires, trémies, aiguillages, déformations, fissures, corrosion, pièces mécaniques). N'invente ni cause ni responsabilité.
-2. "attendance_sheet" : si l'image/PDF est une feuille d'émargement ou une liste manuscrite/imprimée de participants à une réunion. Remplis "attendees": [{ "name", "role", "organization", "email" }].
-3. "field_note" : si c'est une note vocale ou un texte décrivant des constatations matérielles de visite. Remets au propre factuellement SANS inventer ni causes ni responsabilités ("section_observations"). Si un nombre d'heures est évoqué (ex: "3h de visite"), extrais "hours".
-4. "activity" : si la note vocale ou la consigne textuelle sert à pointer / enregistrer une vacation ou des heures (ex: "pointe 2h30 sur VP2026922 pour étude de pièces", "ajoute 4h de déplacement hier sur Alstom"). Choisis la catégorie exacte dans "category": "expertise" | "etude_documents" | "redaction" | "visio" | "deplacement". Convertis les durées en décimal (ex: 1h30 = 1.5, 2h15 = 2.25).
-5. "expense" : si c'est un ticket de train SNCF, note d'hôtel, restaurant, péage, taxi, carburant, frais de déplacement.
-   - Billets SNCF/RATP : TVA à 10%.
-   - Hôtel & Restauration : TVA à 10%.
-   - Péage / Taxi : TVA à 20%.
-   - Kilométrique : TVA à 0%.
-6. "document" : si c'est un Dire d'avocat, un PV de réunion contradictoire, une convocation, une NAP ou une pièce juridique.
-7. "new_mission" : si c'est une nouvelle ordonnance de référé ou lettre de mission judiciaire pour une affaire inexistante.
-8. "deliverable_draft" : si Valentine demande de préparer/rédiger/générer un courrier ou rapport Word à émettre ("prépare une mise en cause", "convoque à une réunion", "prépare les constatations", "note de situation", "note technique", "rapport EAD"). Indique deliverable_type: "mise_en_cause" | "convocation" | "mec_convocation" | "courrier_position" | "constatations" | "note_situation" | "note_technique" | "rapport_ead".
+RÈGLE CRITIQUE MULTI-POINTAGES / MULTI-DOSSIERS :
+- Si Valentine dicte ou écrit PLUSIEURS pointages (sur le même dossier avec des catégories distinctes comme Trajet + Expertise, OU sur PLUSIEURS dossiers différents), renvoie UN ÉLÉMENT PAR POINTAGE dans le tableau "actions" !
+- Exemple : "Hier sur BF50 j'ai fait 3h de trajet et 4h d'expertise, et aujourd'hui 1h30 de visio sur Alstom 914" => 3 objets "activity" distincts dans "actions" avec leurs dates, dossiers, catégories et durées exactes.
+- Si Valentine cite un code raccourci (ex. "BF50", "916", "E19", "914", "443") ou un nom de lieu/client ("Valognes", "Fréjus", "Alstom MP14"), retrouve le vrai code dossier exact dans la liste ci-dessus.
+- Convertis toutes les durées en décimal : 15 min / quart d'heure = 0.25, 30 min / demi-heure = 0.5, 45 min = 0.75, 1h30 = 1.5, 2h15 = 2.25.
 
-Rapproche toujours l'action du dossier le plus pertinent de la liste selon le code dossier, la référence, le mandant, l'assuré ou le lieu du sinistre.
+Types d'action possibles :
+1. "activity" : pointage d'heures / vacation. Catégorie exacte : "expertise" | "etude_documents" | "redaction" | "visio" | "deplacement".
+2. "field_photo" : photo technique terrain (bogies, essieux, rails...).
+3. "attendance_sheet" : feuille d'émargement -> "attendees": [{"name","role","organization","email"}].
+4. "field_note" : note vocale/texte de constatations techniques factuelles (sans inventer causes/responsabilités).
+5. "expense" : justificatif de frais (SNCF/hôtel/repas = TVA 10%, péage/taxi = 20%, km = 0%).
+6. "document" : Dire d'avocat, PV, convocation, NAP.
+7. "new_mission" : nouvelle ordonnance / lettre de mission.
+8. "deliverable_draft" : préparation de courrier / rapport Word.
 
-Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni texte additionnel :
+Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
 {
-  "action_type": "expense" | "document" | "new_mission" | "activity" | "field_photo" | "field_note" | "attendance_sheet" | "deliverable_draft",
-  "confidence": 0.95,
-  "matched_mission_id": "id du dossier correspondant ou null",
-  "matched_mission_code": "code du dossier correspondant (ex: VP2026922) ou null",
-  "summary": "Résumé en français court et clair pour Valentine",
-  "payload": {
-    "date": "YYYY-MM-DD",
-    "category": "expertise" | "etude_documents" | "redaction" | "visio" | "deplacement" | "train" | "hotel" | "repas" | "peage" | "km" | "autre",
-    "label": "Libellé de la dépense ou du pointage",
-    "supplier": "Fournisseur",
-    "amount_ht": 0.0,
-    "vat_rate": 0.10,
-    "vat_amount": 0.0,
-    "total_ttc": 0.0,
-    "document_title": "Titre du document",
-    "document_category": "dire" | "pv" | "technique" | "autre",
-    "deadline": "YYYY-MM-DD",
-    "caption": "Légende courte facultative si pertinente",
-    "attendees": [{"name": "...", "role": "...", "organization": "...", "email": ""}],
-    "deliverable_type": "mise_en_cause" | "convocation" | "mec_convocation" | "courrier_position" | "constatations" | "note_situation" | "note_technique" | "rapport_ead",
-    "recipient_name": "Destinataire si mentionné",
-    "meeting_date": "YYYY-MM-DD",
-    "meeting_time": "10h00",
-    "meeting_place": "Lieu / Adresse si mentionné",
-    "section": "section_observations" | "section_analysis" | "section_facts" | "section_conclusions",
-    "notes": "Texte factuel nettoyé",
-    "hours": 1.5,
-    "new_mission_title": "Titre",
-    "new_mission_case_reference": "Réf",
-    "new_mission_client": "Assureur/Client",
-    "new_mission_insured": "Assuré",
-    "new_mission_court": "Tribunal"
-  }
+  "summary": "Résumé court en 1 phrase (ex: 3 pointages préparés sur 2 dossiers)",
+  "actions": [
+    {
+      "action_type": "activity" | "expense" | "document" | "new_mission" | "field_photo" | "field_note" | "attendance_sheet" | "deliverable_draft",
+      "confidence": 0.95,
+      "matched_mission_id": "id du dossier ou null",
+      "matched_mission_code": "code exact du dossier (ex: VP2026BF50) ou null",
+      "summary": "Résumé court de cette ligne",
+      "payload": {
+        "date": "YYYY-MM-DD",
+        "category": "expertise" | "etude_documents" | "redaction" | "visio" | "deplacement" | "train" | "hotel" | "repas" | "peage" | "km" | "autre",
+        "label": "Libellé court et clair",
+        "hours": 1.5,
+        "supplier": "",
+        "amount_ht": 0.0,
+        "vat_rate": 0.10,
+        "vat_amount": 0.0,
+        "total_ttc": 0.0,
+        "document_title": "",
+        "document_category": "dire" | "pv" | "technique" | "autre",
+        "deadline": "",
+        "caption": "",
+        "attendees": [],
+        "deliverable_type": "",
+        "recipient_name": "",
+        "meeting_date": "",
+        "meeting_time": "",
+        "meeting_place": "",
+        "section": "section_observations",
+        "notes": "",
+        "new_mission_title": "",
+        "new_mission_case_reference": "",
+        "new_mission_client": "",
+        "new_mission_insured": "",
+        "new_mission_court": ""
+      }
+    }
+  ]
 }`;
 
       const ai = new GoogleGenAI({
@@ -4204,8 +4336,16 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
               const rawText = result.text || '';
               const cleaned = rawText.replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
               const parsed = JSON.parse(cleaned);
-              if (parsed && parsed.action_type) {
-                extracted = parsed;
+              if (parsed && Array.isArray(parsed.actions) && parsed.actions.length > 0) {
+                extractedActions = parsed.actions.filter((a: any) => a && a.action_type);
+                overallSummary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
+                if (extractedActions.length > 0) {
+                  modelUsed = `${mName} (Multimodal & Vocal)`;
+                  break;
+                }
+              } else if (parsed && parsed.action_type) {
+                extractedActions = [parsed];
+                overallSummary = parsed.summary || '';
                 modelUsed = `${mName} (Multimodal & Vocal)`;
                 break;
               }
@@ -4223,42 +4363,81 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
     }
 
     // 3. Fallback déterministe local (si pas de clé API ou modèle échoué ou saisie textuelle)
-    if (!extracted) {
+    if (extractedActions.length === 0) {
       const lower = `${instruction} ${file ? file.originalname : ''}`.toLowerCase();
       const today = new Date().toISOString().slice(0, 10);
 
-      // Check for mission match if not already found
       if (!matchedMission) {
-        matchedMission = missions.find(m =>
-          lower.includes(m.code.toLowerCase()) ||
-          (m.case_reference && m.case_reference.length >= 4 && lower.includes(m.case_reference.toLowerCase())) ||
-          (m.insured_party && m.insured_party.length >= 4 && lower.includes(m.insured_party.toLowerCase())) ||
-          (m.insurance_client && m.insurance_client.length >= 4 && lower.includes(m.insurance_client.toLowerCase())) ||
-          (m.title && m.title.length >= 8 && lower.includes(m.title.toLowerCase().slice(0, 14)))
-        ) || missions[0];
+        matchedMission = resolveMissionByQuery(null, lower) || missions[0];
       }
 
-      if (isAudio) {
-        // Traitement note vocale locale
-        const hoursMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(?:h|heures?)/i);
-        const hours = hoursMatch ? parseFloat(hoursMatch[1].replace(',', '.')) : 2.0;
+      const parseDurationHours = (txt: string): number | null => {
+        const hmMatch = txt.match(/(\d+)\s*h\s*(\d{2})\b/i);
+        if (hmMatch) {
+          return Math.round((parseInt(hmMatch[1], 10) + parseInt(hmMatch[2], 10) / 60) * 100) / 100;
+        }
+        const decMatch = txt.match(/(\d+(?:[.,]\d+)?)\s*(?:h|heures?)\b/i);
+        if (decMatch) {
+          return parseFloat(decMatch[1].replace(',', '.'));
+        }
+        const minMatch = txt.match(/(\d+)\s*(?:min|minutes?|mn)\b/i);
+        if (minMatch) {
+          return Math.round((parseInt(minMatch[1], 10) / 60) * 100) / 100;
+        }
+        if (/\bdemi[- ]?heure\b/i.test(txt)) return 0.5;
+        if (/\bquart\s+d[' ]?heure\b/i.test(txt)) return 0.25;
+        return null;
+      };
 
-        extracted = {
+      const inferActivityCategory = (txt: string): string => {
+        if (/\b(d[eé]placement|trajet|route|train|aller|retour)\b/i.test(txt)) return 'deplacement';
+        if (/\b(r[eé]daction|r[eé]dac|r[eé]dig|rapport|note\s+de\s+synth[eè]se|courrier)\b/i.test(txt)) return 'redaction';
+        if (/\b(visio|t[eé]l[eé]phone|appel|visioconf)\b/i.test(txt)) return 'visio';
+        if (/\b([eé]tude|analyse|pi[eè]ces?|devis|gestion|[eé]changes?)\b/i.test(txt)) return 'etude_documents';
+        return 'expertise';
+      };
+
+      const inferActivityDate = (txt: string): string => {
+        const isoDateMatch = txt.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+        if (isoDateMatch) return isoDateMatch[1];
+        const frDateMatch = txt.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(20\d{2}))?\b/);
+        if (frDateMatch) {
+          const dd = frDateMatch[1].padStart(2, '0');
+          const mm = frDateMatch[2].padStart(2, '0');
+          const yyyy = frDateMatch[3] || today.slice(0, 4);
+          return `${yyyy}-${mm}-${dd}`;
+        }
+        if (/\bavant[- ]?hier\b/i.test(txt)) {
+          const d = new Date();
+          d.setDate(d.getDate() - 2);
+          return d.toISOString().slice(0, 10);
+        }
+        if (/\bhier\b/i.test(txt)) {
+          const d = new Date();
+          d.setDate(d.getDate() - 1);
+          return d.toISOString().slice(0, 10);
+        }
+        return today;
+      };
+
+      if (isAudio) {
+        const hours = parseDurationHours(lower) ?? 2.0;
+        extractedActions = [{
           action_type: 'field_note',
           confidence: 0.90,
           matched_mission_id: matchedMission?.id || null,
           matched_mission_code: matchedMission?.code || null,
-          summary: `Note vocale de terrain transcrite et rattachée à [${matchedMission?.code || ''}]`,
+          summary: `Note vocale transcrite et rattachée à [${matchedMission?.code || ''}]`,
           payload: {
             date: today,
             section: 'section_observations',
-            notes: instruction || `Compte-rendu audio de la visite sur site du dossier ${matchedMission?.code || ''}. Constatations techniques contradictoires enregistrées.`,
+            notes: instruction || `Compte-rendu audio du dossier ${matchedMission?.code || ''}.`,
             hours,
-            label: `Vacation d'expertise sur site (${hours} h)`,
+            label: `Vacation d'expertise (${hours} h)`,
           },
-        };
+        }];
       } else if (isImage && (lower.includes('emargement') || lower.includes('émargement') || lower.includes('presence') || lower.includes('présence'))) {
-        extracted = {
+        extractedActions = [{
           action_type: 'attendance_sheet',
           confidence: 0.90,
           matched_mission_id: matchedMission?.id || null,
@@ -4268,11 +4447,10 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
             date: today,
             attendees: instruction ? parseAttendanceLinesDeterministically(instruction) : [],
           },
-        };
+        }];
       } else if (isImage && (lower.includes('photo') || lower.includes('terrain') || lower.includes('bogie') || lower.includes('rail') || lower.includes('avarie') || lower.includes('fissure') || lower.includes('trémie') || lower.includes('constat') || !lower.match(/\d+\s*(?:€|eur)/))) {
-        // Photo de terrain technique (légende facultative)
         const caption = instruction ? instruction.trim() : '';
-        extracted = {
+        extractedActions = [{
           action_type: 'field_photo',
           confidence: 0.92,
           matched_mission_id: matchedMission?.id || null,
@@ -4283,7 +4461,7 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
             caption,
             label: caption,
           },
-        };
+        }];
       } else if (!file && /\b(pr[eé]pare|r[eé]dige|g[eé]n[eè]re|fais|envoi|convoque)\b.*\b(mise en cause|\bmec\b|convocation|constatations|note de situation|note technique|\bead\b|courrier)\b/i.test(lower)) {
         const dType: DeliverableType = lower.includes('mise en cause') && lower.includes('convoc')
           ? 'mec_convocation'
@@ -4300,7 +4478,7 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
                     : lower.includes('courrier')
                       ? 'courrier_position'
                       : 'constatations';
-        extracted = {
+        extractedActions = [{
           action_type: 'deliverable_draft',
           confidence: 0.92,
           matched_mission_id: matchedMission?.id || null,
@@ -4312,9 +4490,9 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
             meeting_date: today,
             meeting_time: (lower.match(/(\d{1,2}h(?:\d{2})?)/i)?.[1]) || '10h00',
           },
-        };
+        }];
       } else if (lower.includes('dire') || lower.includes('conclusions') || lower.includes('avocat') || lower.includes('signifi')) {
-        extracted = {
+        extractedActions = [{
           action_type: 'document',
           confidence: 0.90,
           matched_mission_id: matchedMission?.id || null,
@@ -4326,9 +4504,9 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
             document_category: 'dire',
             deadline: null,
           },
-        };
+        }];
       } else if (lower.includes('ordonnance') || lower.includes('désignation') || lower.includes('designation') || lower.includes('nouveau dossier')) {
-        extracted = {
+        extractedActions = [{
           action_type: 'new_mission',
           confidence: 0.88,
           matched_mission_id: null,
@@ -4341,53 +4519,57 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
             new_mission_client: "Tribunal Judiciaire",
             new_mission_court: "TJ",
           },
-        };
-      } else if (!file && (/\b(pointe|pointer|pointage|vacation|heures?)\b/i.test(lower) || /\b\d+(?:[.,]\d+)?\s*h(?:\d{2})?\b/i.test(lower))) {
-        // Saisie textuelle directe d'un pointage / vacation
-        const hmMatch = lower.match(/(\d+)\s*h\s*(\d{2})\b/i);
-        const decMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(?:h|heures?)\b/i);
-        const hours = hmMatch
-          ? Math.round((parseInt(hmMatch[1], 10) + parseInt(hmMatch[2], 10) / 60) * 100) / 100
-          : (decMatch ? parseFloat(decMatch[1].replace(',', '.')) : 1);
-
-        let category = 'expertise';
-        if (/\b(d[eé]placement|trajet|route|train|aller|retour)\b/i.test(lower)) category = 'deplacement';
-        else if (/\b(r[eé]daction|r[eé]dig|rapport|note\s+de\s+synth[eè]se|courrier)\b/i.test(lower)) category = 'redaction';
-        else if (/\b(visio|t[eé]l[eé]phone|appel|visioconf)\b/i.test(lower)) category = 'visio';
-        else if (/\b([eé]tude|analyse|pi[eè]ces?|dossier|devis|gestion|[eé]changes?)\b/i.test(lower)) category = 'etude_documents';
-
-        let resolvedDate = today;
-        const isoDateMatch = lower.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
-        const frDateMatch = lower.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(20\d{2}))?\b/);
-        if (isoDateMatch) {
-          resolvedDate = isoDateMatch[1];
-        } else if (frDateMatch) {
-          const dd = frDateMatch[1].padStart(2, '0');
-          const mm = frDateMatch[2].padStart(2, '0');
-          const yyyy = frDateMatch[3] || today.slice(0, 4);
-          resolvedDate = `${yyyy}-${mm}-${dd}`;
-        } else if (/\bhier\b/i.test(lower)) {
-          const d = new Date();
-          d.setDate(d.getDate() - 1);
-          resolvedDate = d.toISOString().slice(0, 10);
+        }];
+      } else if (!file && (/\b(pointe|pointer|pointage|vacation|heures?|demi[- ]?heure|quart\s+d[' ]?heure)\b/i.test(lower) || /\b\d+(?:[.,]\d+)?\s*(?:h(?:\d{2})?|min|minutes?|mn)\b/i.test(lower))) {
+        // Saisie textuelle directe d'un ou plusieurs pointages (séparés par retour ligne, point-virgule, virgule ou "et")
+        const rawSegments = instruction
+          .split(/\n+|;|\s+et\s+(?=(?:sur\s+|pour\s+|\d|un[e]?\s+(?:demi|quart)))|,\s*(?=(?:sur\s+|pour\s+|\d|vp\d|20\d{2}))/i)
+          .map(s => s.trim())
+          .filter(Boolean);
+        const globalDate = inferActivityDate(lower);
+        const built: any[] = [];
+        for (const seg of rawSegments) {
+          const segLower = seg.toLowerCase();
+          const h = parseDurationHours(segLower);
+          if (h === null && rawSegments.length > 1) continue;
+          const segMission = resolveMissionByQuery(null, segLower) || matchedMission;
+          const cat = inferActivityCategory(segLower);
+          const segDate = inferActivityDate(segLower) || globalDate;
+          const defaultLbl = DEFAULT_ACTIVITY_LABELS[cat] || 'Expertise contradictoire';
+          const hoursVal = h ?? 1;
+          built.push({
+            action_type: 'activity',
+            confidence: 0.92,
+            matched_mission_id: segMission?.id || null,
+            matched_mission_code: segMission?.code || null,
+            summary: `${hoursVal} h (${defaultLbl}) sur [${segMission?.code || 'Dossier à choisir'}]`,
+            payload: {
+              date: segDate,
+              category: cat,
+              hours: hoursVal,
+              label: seg.length > 6 ? seg : defaultLbl,
+            },
+          });
         }
-
-        const defaultLbl = DEFAULT_ACTIVITY_LABELS[category] || 'Expertise contradictoire';
-        const cleanLabel = instruction.trim().length > 6 ? instruction.trim() : defaultLbl;
-
-        extracted = {
-          action_type: 'activity',
-          confidence: 0.92,
-          matched_mission_id: matchedMission?.id || null,
-          matched_mission_code: matchedMission?.code || null,
-          summary: `Pointage de ${hours} h (${defaultLbl}) prêt à enregistrer sur [${matchedMission?.code || 'Dossier à choisir'}]`,
-          payload: {
-            date: resolvedDate,
-            category,
-            hours,
-            label: cleanLabel,
-          },
-        };
+        if (built.length === 0) {
+          const cat = inferActivityCategory(lower);
+          const defaultLbl = DEFAULT_ACTIVITY_LABELS[cat] || 'Expertise contradictoire';
+          const hoursVal = parseDurationHours(lower) ?? 1;
+          built.push({
+            action_type: 'activity',
+            confidence: 0.92,
+            matched_mission_id: matchedMission?.id || null,
+            matched_mission_code: matchedMission?.code || null,
+            summary: `${hoursVal} h (${defaultLbl}) sur [${matchedMission?.code || 'Dossier à choisir'}]`,
+            payload: {
+              date: globalDate,
+              category: cat,
+              hours: hoursVal,
+              label: instruction.trim().length > 6 ? instruction.trim() : defaultLbl,
+            },
+          });
+        }
+        extractedActions = built;
       } else {
         // Default to Expense
         let category: 'train' | 'hotel' | 'repas' | 'peage' | 'autre' = 'train';
@@ -4412,14 +4594,13 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
           supplier = "Société d'autoroutes";
         }
 
-        // Amount extraction
         const amountMatch = lower.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur|euros)/i) || lower.match(/(?:montant|total|prix|de)\s*(\d+(?:[.,]\d{1,2})?)/i);
         const amount_raw = amountMatch ? parseFloat(amountMatch[1].replace(',', '.')) : 118.00;
         const amount_ht = Math.round((amount_raw / (1 + vat_rate)) * 100) / 100;
         const vat_amount = Math.round((amount_raw - amount_ht) * 100) / 100;
         const total_ttc = Math.round((amount_ht + vat_amount) * 100) / 100;
 
-        extracted = {
+        extractedActions = [{
           action_type: 'expense',
           confidence: 0.85,
           matched_mission_id: matchedMission?.id || null,
@@ -4435,43 +4616,64 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
             vat_amount,
             total_ttc,
           },
-        };
+        }];
       }
     }
 
-    // 4. Resolve mission ID consistently and ensure payload arithmetic is 100% deterministic
-    if (extracted) {
-      if (extracted.matched_mission_code && (!extracted.matched_mission_id || !missions.some(m => m.id === extracted.matched_mission_id))) {
-        const byCode = missions.find(m => m.code.toUpperCase() === String(extracted.matched_mission_code).toUpperCase());
-        if (byCode) {
-          extracted.matched_mission_id = byCode.id;
-          extracted.matched_mission_code = byCode.code;
-        }
-      } else if (extracted.matched_mission_id) {
-        const byId = missions.find(m => m.id === extracted.matched_mission_id);
-        if (byId) extracted.matched_mission_code = byId.code;
+    // 4. Normalize EVERY extracted action (mission resolution, activity defaults, expense VAT arithmetic)
+    const todayDefault = new Date().toISOString().slice(0, 10);
+    for (const act of extractedActions) {
+      if (!act.payload || typeof act.payload !== 'object') act.payload = {};
+
+      const resolved =
+        (act.matched_mission_id && missions.find(m => m.id === act.matched_mission_id)) ||
+        resolveMissionByQuery(act.matched_mission_code, `${act.summary || ''} ${act.payload.label || ''}`);
+      if (resolved) {
+        act.matched_mission_id = resolved.id;
+        act.matched_mission_code = resolved.code;
       }
 
-      if (extracted.action_type === 'activity' && extracted.payload) {
-        if (!extracted.payload.date) extracted.payload.date = new Date().toISOString().slice(0, 10);
-        if (!extracted.payload.category || !DEFAULT_ACTIVITY_LABELS[extracted.payload.category]) {
-          extracted.payload.category = 'expertise';
+      if (act.action_type === 'activity') {
+        if (!act.payload.date || !/^\d{4}-\d{2}-\d{2}$/.test(String(act.payload.date))) {
+          act.payload.date = todayDefault;
         }
+        if (!act.payload.category || !DEFAULT_ACTIVITY_LABELS[act.payload.category]) {
+          act.payload.category = 'expertise';
+        }
+        const hNum = Number(String(act.payload.hours ?? '').replace(',', '.'));
+        act.payload.hours = Number.isFinite(hNum) && hNum > 0 ? Math.round(hNum * 100) / 100 : 1;
+        if (!act.payload.label || !String(act.payload.label).trim()) {
+          act.payload.label = DEFAULT_ACTIVITY_LABELS[act.payload.category] || 'Expertise contradictoire';
+        }
+      }
+
+      if (act.action_type === 'expense') {
+        const p = act.payload;
+        const rate = typeof p.vat_rate === 'number' ? p.vat_rate : 0.10;
+        const ht = typeof p.amount_ht === 'number' && p.amount_ht > 0
+          ? p.amount_ht
+          : (p.total_ttc ? Math.round((p.total_ttc / (1 + rate)) * 100) / 100 : 0);
+        const vat = Math.round(ht * rate * 100) / 100;
+        const ttc = Math.round((ht + vat) * 100) / 100;
+        p.amount_ht = ht;
+        p.vat_rate = rate;
+        p.vat_amount = vat;
+        p.total_ttc = ttc;
+        if (!p.date) p.date = todayDefault;
       }
     }
 
-    if (extracted.action_type === 'expense' && extracted.payload) {
-      const p = extracted.payload;
-      const rate = typeof p.vat_rate === 'number' ? p.vat_rate : 0.10;
-      let ht = typeof p.amount_ht === 'number' && p.amount_ht > 0 ? p.amount_ht : (p.total_ttc ? Math.round((p.total_ttc / (1 + rate)) * 100) / 100 : 0);
-      let vat = Math.round(ht * rate * 100) / 100;
-      let ttc = Math.round((ht + vat) * 100) / 100;
-
-      p.amount_ht = ht;
-      p.vat_rate = rate;
-      p.vat_amount = vat;
-      p.total_ttc = ttc;
-      if (!p.date) p.date = new Date().toISOString().slice(0, 10);
+    const primaryAction = extractedActions[0];
+    if (!overallSummary) {
+      if (extractedActions.length > 1) {
+        const totalH = Math.round(
+          extractedActions.reduce((s, a) => s + (a.action_type === 'activity' ? Number(a.payload?.hours || 0) : 0), 0) * 100
+        ) / 100;
+        const distinctCodes = Array.from(new Set(extractedActions.map(a => a.matched_mission_code).filter(Boolean)));
+        overallSummary = `${extractedActions.length} lignes préparées${totalH > 0 ? ` (${totalH} h)` : ''}${distinctCodes.length > 0 ? ` sur ${distinctCodes.join(', ')}` : ''} — vérifiez puis validez :`;
+      } else {
+        overallSummary = primaryAction?.summary || "Action préparée — vérifiez puis validez :";
+      }
     }
 
     // 5. Attach file details if present
@@ -4487,7 +4689,9 @@ Renvoie UNIQUEMENT un JSON valide respectant ce schéma sans balise Markdown ni 
       success: true,
       model: modelUsed,
       file: fileInfo,
-      action: extracted,
+      summary: overallSummary,
+      action: primaryAction,
+      actions: extractedActions,
     });
   } catch (err: any) {
     console.error("[Assistant Ingest Error] :", err);

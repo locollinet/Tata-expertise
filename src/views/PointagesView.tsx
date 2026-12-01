@@ -1,0 +1,719 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  Clock,
+  Search,
+  Plus,
+  ChevronDown,
+  ChevronRight,
+  Receipt,
+  FolderOpen,
+  Trash2,
+  Mic,
+  Calendar,
+  List,
+  Layers,
+  AlertCircle,
+} from 'lucide-react';
+import { Activity, Mission } from '@shared/types.js';
+import { api } from '../api.js';
+
+interface EnrichedActivity extends Activity {
+  mission_title?: string;
+  insurance_client?: string;
+  insured_party?: string;
+  mission_status?: string;
+  billing_threshold?: number;
+  mission_hourly_rate?: number;
+  mission_travel_rate?: number;
+}
+
+interface PointagesViewProps {
+  missions: Mission[];
+  refreshTrigger?: number;
+  onNavigateToMission: (codeOrId: string) => void;
+  onNavigateToBilling: (missionCode: string) => void;
+  onOpenQuickAdd: (missionId?: string) => void;
+  onOpenAssistant: () => void;
+  onDataChanged: () => void;
+}
+
+const CATEGORY_SHORT_LABELS: Record<string, string> = {
+  expertise: 'Expertise',
+  etude_documents: 'Étude / Gestion',
+  redaction: 'Rédaction',
+  visio: 'Visio',
+  deplacement: 'Trajet',
+  reunion_assureurs: 'Réunion assureurs',
+  reunion_assure: 'Réunion assuré',
+  analyse: 'Analyse',
+  reunion: 'Réunion',
+  echanges_tel: 'Échanges',
+};
+
+const CATEGORY_BADGE_CLASSES: Record<string, string> = {
+  expertise: 'bg-[#0f3854]/10 text-[#0f3854]',
+  etude_documents: 'bg-slate-100 text-slate-700',
+  redaction: 'bg-indigo-50 text-indigo-800',
+  visio: 'bg-cyan-50 text-cyan-800',
+  deplacement: 'bg-amber-50 text-amber-800',
+};
+
+function formatDateFr(iso?: string | null): string {
+  if (!iso) return '—';
+  if (iso === '2025-12-31') return 'Reste 2025';
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
+  if (!m) return iso;
+  return `${m[3]}/${m[2]}/${m[1]}`;
+}
+
+function formatHoursFr(h: number): string {
+  return (Math.round(h * 100) / 100).toString().replace('.', ',');
+}
+
+function formatEurFr(v: number): string {
+  return (Math.round(v * 100) / 100).toLocaleString('fr-FR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+export const PointagesView: React.FC<PointagesViewProps> = ({
+  missions,
+  refreshTrigger = 0,
+  onNavigateToMission,
+  onNavigateToBilling,
+  onOpenQuickAdd,
+  onOpenAssistant,
+  onDataChanged,
+}) => {
+  const [activities, setActivities] = useState<EnrichedActivity[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [viewMode, setViewMode] = useState<'by_mission' | 'chronological'>('by_mission');
+  const [statusFilter, setStatusFilter] = useState<'a_facturer' | 'all'>('a_facturer');
+  const [periodFilter, setPeriodFilter] = useState<'all' | '30d' | '2026' | 'reste2025'>('all');
+  const [sortBy, setSortBy] = useState<'last_date' | 'total_ht' | 'hours' | 'code'>('last_date');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [expandedCodes, setExpandedCodes] = useState<Record<string, boolean>>({});
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const loadActivities = async () => {
+    try {
+      setError(null);
+      const data = await api.getActivities();
+      setActivities(Array.isArray(data) ? data : []);
+    } catch (err: any) {
+      setError(err?.message || 'Impossible de charger le tableau de pointage.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadActivities();
+  }, [refreshTrigger]);
+
+  const missionMap = useMemo(() => {
+    const map = new Map<string, Mission>();
+    for (const m of missions) {
+      map.set(m.id, m);
+      map.set(m.code.toUpperCase(), m);
+    }
+    return map;
+  }, [missions]);
+
+  const filteredActivities = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const cutoff30 = new Date();
+    cutoff30.setDate(cutoff30.getDate() - 30);
+    const cutoff30Iso = cutoff30.toISOString().slice(0, 10);
+
+    return activities.filter((a) => {
+      if (statusFilter === 'a_facturer' && a.status !== 'a_facturer') return false;
+      if (periodFilter === '30d' && a.date < cutoff30Iso) return false;
+      if (periodFilter === '2026' && !a.date.startsWith('2026-')) return false;
+      if (periodFilter === 'reste2025' && a.date !== '2025-12-31') return false;
+
+      if (q) {
+        const hay = `${a.mission_code || ''} ${a.mission_title || ''} ${a.insurance_client || ''} ${a.insured_party || ''} ${a.label || ''} ${a.date || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [activities, statusFilter, periodFilter, searchQuery]);
+
+  const groupedByMission = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        missionId: string;
+        missionCode: string;
+        missionTitle: string;
+        client: string;
+        billingThreshold: number;
+        totalHours: number;
+        travelHours: number;
+        expertiseHours: number;
+        totalHT: number;
+        lastDate: string;
+        firstDate: string;
+        items: EnrichedActivity[];
+      }
+    >();
+
+    for (const act of filteredActivities) {
+      const codeKey = act.mission_code || act.mission_id;
+      const mInfo = missionMap.get(act.mission_id) || missionMap.get((act.mission_code || '').toUpperCase());
+      const existing = map.get(codeKey);
+      const h = Number(act.hours) || 0;
+      const ht = Number(act.total_ht) || 0;
+      const isTravel = act.category === 'deplacement';
+
+      if (existing) {
+        existing.totalHours = Math.round((existing.totalHours + h) * 100) / 100;
+        if (isTravel) {
+          existing.travelHours = Math.round((existing.travelHours + h) * 100) / 100;
+        } else {
+          existing.expertiseHours = Math.round((existing.expertiseHours + h) * 100) / 100;
+        }
+        existing.totalHT = Math.round((existing.totalHT + ht) * 100) / 100;
+        if (act.date > existing.lastDate) existing.lastDate = act.date;
+        if (act.date < existing.firstDate) existing.firstDate = act.date;
+        existing.items.push(act);
+      } else {
+        map.set(codeKey, {
+          missionId: act.mission_id,
+          missionCode: act.mission_code,
+          missionTitle: act.mission_title || mInfo?.title || 'Dossier d’expertise',
+          client: act.insurance_client || mInfo?.insurance_client || '—',
+          billingThreshold: Number(act.billing_threshold || mInfo?.custom_billing_threshold || 3500),
+          totalHours: h,
+          travelHours: isTravel ? h : 0,
+          expertiseHours: isTravel ? 0 : h,
+          totalHT: ht,
+          lastDate: act.date,
+          firstDate: act.date,
+          items: [act],
+        });
+      }
+    }
+
+    const list = Array.from(map.values());
+    list.sort((a, b) => {
+      if (sortBy === 'total_ht') return b.totalHT - a.totalHT;
+      if (sortBy === 'hours') return b.totalHours - a.totalHours;
+      if (sortBy === 'code') return b.missionCode.localeCompare(a.missionCode);
+      return b.lastDate.localeCompare(a.lastDate) || b.totalHT - a.totalHT;
+    });
+    return list;
+  }, [filteredActivities, missionMap, sortBy]);
+
+  // Global unbilled KPIs (always computed across all unbilled activities so Valentine sees her true live status)
+  const kpis = useMemo(() => {
+    const unbilled = activities.filter((a) => a.status === 'a_facturer');
+    const latest = activities[0] || null;
+    const totalHours = Math.round(unbilled.reduce((s, a) => s + (Number(a.hours) || 0), 0) * 100) / 100;
+    const travelHours = Math.round(
+      unbilled.filter((a) => a.category === 'deplacement').reduce((s, a) => s + (Number(a.hours) || 0), 0) * 100
+    ) / 100;
+    const totalHT = Math.round(unbilled.reduce((s, a) => s + (Number(a.total_ht) || 0), 0) * 100) / 100;
+    const byCode = new Map<string, { ht: number; threshold: number }>();
+    for (const a of unbilled) {
+      const prev = byCode.get(a.mission_code) || { ht: 0, threshold: Number(a.billing_threshold || 3500) };
+      prev.ht += Number(a.total_ht) || 0;
+      byCode.set(a.mission_code, prev);
+    }
+    const readyToBillCount = Array.from(byCode.values()).filter((x) => x.ht >= x.threshold).length;
+    return {
+      latest,
+      totalHours,
+      travelHours,
+      totalHT,
+      missionsCount: byCode.size,
+      readyToBillCount,
+    };
+  }, [activities]);
+
+  const filteredTotalHours = useMemo(
+    () => Math.round(filteredActivities.reduce((s, a) => s + (Number(a.hours) || 0), 0) * 100) / 100,
+    [filteredActivities]
+  );
+  const filteredTotalHT = useMemo(
+    () => Math.round(filteredActivities.reduce((s, a) => s + (Number(a.total_ht) || 0), 0) * 100) / 100,
+    [filteredActivities]
+  );
+
+  const toggleExpand = (code: string) => {
+    setExpandedCodes((prev) => ({ ...prev, [code]: !prev[code] }));
+  };
+
+  const handleDeleteActivity = async (act: EnrichedActivity) => {
+    if (act.status === 'facture') return;
+    if (!window.confirm(`Supprimer le pointage du ${formatDateFr(act.date)} (${formatHoursFr(act.hours)} h sur ${act.mission_code}) ?`)) {
+      return;
+    }
+    setDeletingId(act.id);
+    try {
+      await api.deleteActivity(act.id);
+      setActivities((prev) => prev.filter((x) => x.id !== act.id));
+      onDataChanged();
+    } catch (err: any) {
+      setError(err?.message || 'Erreur lors de la suppression du pointage.');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
+            <Clock className="w-6 h-6 text-[#0f3854]" />
+            <span>Tableau de pointage</span>
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+            Suivi en temps réel de vos heures pointées par dossier et de votre en-cours à facturer.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenAssistant}
+            className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-cyan-300 bg-cyan-50 hover:bg-cyan-100 text-cyan-900 text-xs font-bold transition-colors cursor-pointer"
+          >
+            <Mic className="w-3.5 h-3.5 text-cyan-700" />
+            <span>Dicter à Rocco</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenQuickAdd()}
+            className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-[#0f3854] hover:bg-[#16496d] text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Pointer des heures</span>
+          </button>
+        </div>
+      </div>
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+            <span>Dernier pointage enregistré</span>
+            <Calendar className="w-4 h-4 text-[#0f3854]" />
+          </div>
+          {kpis.latest ? (
+            <div className="mt-1.5">
+              <div className="text-xl font-extrabold text-slate-900">
+                {formatDateFr(kpis.latest.date)}
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigateToMission(kpis.latest!.mission_code)}
+                className="mt-0.5 text-xs text-[#0f3854] hover:underline font-semibold cursor-pointer text-left truncate max-w-full block"
+              >
+                [{kpis.latest.mission_code}] {formatHoursFr(kpis.latest.hours)} h — {kpis.latest.label}
+              </button>
+            </div>
+          ) : (
+            <div className="mt-1.5 text-sm text-slate-400">Aucun pointage</div>
+          )}
+        </div>
+
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+            <span>Total heures à facturer</span>
+            <Clock className="w-4 h-4 text-sky-600" />
+          </div>
+          <div className="mt-1.5 text-xl font-extrabold text-slate-900">
+            {formatHoursFr(kpis.totalHours)} h
+          </div>
+          <p className="mt-0.5 text-xs text-slate-500">
+            Sur <strong>{kpis.missionsCount}</strong> dossier{kpis.missionsCount > 1 ? 's' : ''}
+            {kpis.travelHours > 0 ? ` · dont ${formatHoursFr(kpis.travelHours)} h trajet` : ''}
+          </p>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-2xs">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+            <span>En-cours honoraires HT</span>
+            <Receipt className="w-4 h-4 text-emerald-600" />
+          </div>
+          <div className="mt-1.5 text-xl font-extrabold text-emerald-800">
+            {formatEurFr(kpis.totalHT)} € HT
+          </div>
+          <p className="mt-0.5 text-xs text-slate-500">
+            {kpis.readyToBillCount > 0
+              ? `${kpis.readyToBillCount} dossier${kpis.readyToBillCount > 1 ? 's' : ''} au-dessus du palier de facturation`
+              : 'Prêt à facturer en 1 clic'}
+          </p>
+        </div>
+      </div>
+
+      {/* Filters & View Switch */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* View mode */}
+          <div className="inline-flex rounded-xl bg-slate-100 p-0.5 border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setViewMode('by_mission')}
+              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                viewMode === 'by_mission'
+                  ? 'bg-white text-[#0f3854] shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Par dossier ({groupedByMission.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('chronological')}
+              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                viewMode === 'chronological'
+                  ? 'bg-white text-[#0f3854] shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <List className="w-3.5 h-3.5" />
+              <span>Chronologique ({filteredActivities.length})</span>
+            </button>
+          </div>
+
+          {/* Status filter */}
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as 'a_facturer' | 'all')}
+            className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
+          >
+            <option value="a_facturer">À facturer uniquement</option>
+            <option value="all">Tous les statuts</option>
+          </select>
+
+          {/* Period filter */}
+          <select
+            value={periodFilter}
+            onChange={(e) => setPeriodFilter(e.target.value as 'all' | '30d' | '2026' | 'reste2025')}
+            className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
+          >
+            <option value="all">Toutes périodes</option>
+            <option value="30d">30 derniers jours</option>
+            <option value="2026">2026 uniquement</option>
+            <option value="reste2025">Report Reste 2025</option>
+          </select>
+
+          {viewMode === 'by_mission' && (
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'last_date' | 'total_ht' | 'hours' | 'code')}
+              className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
+            >
+              <option value="last_date">Trier : Dernier pointage</option>
+              <option value="total_ht">Trier : Montant HT</option>
+              <option value="hours">Trier : Heures</option>
+              <option value="code">Trier : Code dossier</option>
+            </select>
+          )}
+        </div>
+
+        {/* Search */}
+        <div className="relative w-full lg:w-72">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Rechercher dossier, client, motif..."
+            className="w-full pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:bg-white focus:border-[#0f3854]"
+          />
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {/* Table Container */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
+        {loading ? (
+          <div className="p-10 text-center text-sm text-slate-400">Chargement du tableau de pointage…</div>
+        ) : filteredActivities.length === 0 ? (
+          <div className="p-10 text-center space-y-2">
+            <Clock className="w-8 h-8 text-slate-300 mx-auto" />
+            <p className="text-sm font-semibold text-slate-600">Aucun pointage correspondant à ces filtres.</p>
+            <p className="text-xs text-slate-400">
+              Cliquez sur « Pointer des heures » ou dictez vos pointages à Rocco.
+            </p>
+          </div>
+        ) : viewMode === 'by_mission' ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase text-[11px]">
+                  <th className="py-3 px-4 font-bold">Dossier</th>
+                  <th className="py-3 px-3 font-bold whitespace-nowrap">Dernier pointage</th>
+                  <th className="py-3 px-3 font-bold text-right whitespace-nowrap">Heures</th>
+                  <th className="py-3 px-3 font-bold text-right whitespace-nowrap">Montant HT</th>
+                  <th className="py-3 px-4 font-bold text-right whitespace-nowrap">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {groupedByMission.map((group) => {
+                  const isExpanded = Boolean(expandedCodes[group.missionCode]);
+                  const overThreshold = group.totalHT >= group.billingThreshold;
+                  return (
+                    <React.Fragment key={group.missionCode}>
+                      <tr
+                        onClick={() => toggleExpand(group.missionCode)}
+                        className="hover:bg-slate-50/90 transition-colors cursor-pointer"
+                      >
+                        <td className="py-3 px-4">
+                          <div className="flex items-start gap-2">
+                            <span className="mt-0.5 text-slate-400 shrink-0">
+                              {isExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex items-center flex-wrap gap-1.5">
+                                <span className="font-mono font-extrabold text-[#0f3854]">
+                                  {group.missionCode}
+                                </span>
+                                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold">
+                                  {group.items.length} ligne{group.items.length > 1 ? 's' : ''}
+                                </span>
+                                {overThreshold && (
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold">
+                                    Palier atteint
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-slate-700 font-medium truncate max-w-md mt-0.5">
+                                {group.missionTitle}
+                              </div>
+                              <div className="text-[11px] text-slate-400 truncate max-w-md">
+                                {group.client}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          <span className="inline-block px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-mono font-semibold">
+                            {formatDateFr(group.lastDate)}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          <div className="font-mono font-extrabold text-slate-900">
+                            {formatHoursFr(group.totalHours)} h
+                          </div>
+                          {group.travelHours > 0 && (
+                            <div className="text-[10px] text-amber-700 font-medium">
+                              dont {formatHoursFr(group.travelHours)} h trajet
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          <span className="font-mono font-extrabold text-emerald-800">
+                            {formatEurFr(group.totalHT)} €
+                          </span>
+                        </td>
+                        <td
+                          className="py-3 px-4 text-right whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onOpenQuickAdd(group.missionId)}
+                              title="Ajouter un pointage sur ce dossier"
+                              className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[#0f3854] cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onNavigateToMission(group.missionCode)}
+                              title="Ouvrir la fiche du dossier"
+                              className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onNavigateToBilling(group.missionCode)}
+                              className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-[#0f3854] hover:bg-[#16496d] text-white text-[11px] font-bold cursor-pointer"
+                            >
+                              <Receipt className="w-3 h-3" />
+                              <span>Facturer</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+
+                      {isExpanded && (
+                        <tr className="bg-slate-50/70">
+                          <td colSpan={5} className="px-4 py-2.5 sm:px-10">
+                            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                              <table className="w-full text-left border-collapse text-[11px]">
+                                <thead>
+                                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase text-[10px]">
+                                    <th className="py-2 px-3 font-bold">Date</th>
+                                    <th className="py-2 px-3 font-bold">Catégorie</th>
+                                    <th className="py-2 px-3 font-bold">Libellé</th>
+                                    <th className="py-2 px-3 font-bold text-right">Heures</th>
+                                    <th className="py-2 px-3 font-bold text-right">Montant HT</th>
+                                    <th className="py-2 px-3 font-bold text-right">Action</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {group.items.map((act) => (
+                                    <tr key={act.id} className="hover:bg-slate-50">
+                                      <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
+                                        {formatDateFr(act.date)}
+                                      </td>
+                                      <td className="py-2 px-3 whitespace-nowrap">
+                                        <span
+                                          className={`px-2 py-0.5 rounded-md font-semibold text-[10px] ${
+                                            CATEGORY_BADGE_CLASSES[act.category] || 'bg-slate-100 text-slate-700'
+                                          }`}
+                                        >
+                                          {CATEGORY_SHORT_LABELS[act.category] || act.category}
+                                        </span>
+                                      </td>
+                                      <td className="py-2 px-3 text-slate-800">{act.label}</td>
+                                      <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                                        {formatHoursFr(act.hours)} h
+                                      </td>
+                                      <td className="py-2 px-3 text-right font-mono font-semibold text-emerald-800 whitespace-nowrap">
+                                        {formatEurFr(act.total_ht)} €
+                                      </td>
+                                      <td className="py-2 px-3 text-right whitespace-nowrap">
+                                        {act.status === 'facture' ? (
+                                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                            Facturé
+                                          </span>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            disabled={deletingId === act.id}
+                                            onClick={() => handleDeleteActivity(act)}
+                                            title="Supprimer ce pointage"
+                                            className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer disabled:opacity-40"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+              <tfoot>
+                <tr className="bg-slate-100 border-t-2 border-slate-200 font-extrabold text-slate-900">
+                  <td className="py-3 px-4">
+                    Total ({groupedByMission.length} dossier{groupedByMission.length > 1 ? 's' : ''} · {filteredActivities.length} lignes)
+                  </td>
+                  <td className="py-3 px-3 text-slate-500">—</td>
+                  <td className="py-3 px-3 text-right font-mono">{formatHoursFr(filteredTotalHours)} h</td>
+                  <td className="py-3 px-3 text-right font-mono text-emerald-800">{formatEurFr(filteredTotalHT)} € HT</td>
+                  <td className="py-3 px-4" />
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase text-[11px]">
+                  <th className="py-3 px-4 font-bold whitespace-nowrap">Date</th>
+                  <th className="py-3 px-3 font-bold whitespace-nowrap">Dossier</th>
+                  <th className="py-3 px-3 font-bold whitespace-nowrap">Catégorie</th>
+                  <th className="py-3 px-3 font-bold">Libellé</th>
+                  <th className="py-3 px-3 font-bold text-right whitespace-nowrap">Heures</th>
+                  <th className="py-3 px-3 font-bold text-right whitespace-nowrap">Montant HT</th>
+                  <th className="py-3 px-4 font-bold text-right whitespace-nowrap">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredActivities.map((act) => (
+                  <tr key={act.id} className="hover:bg-slate-50">
+                    <td className="py-2.5 px-4 font-mono font-semibold text-slate-700 whitespace-nowrap">
+                      {formatDateFr(act.date)}
+                    </td>
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => onNavigateToMission(act.mission_code)}
+                        className="font-mono font-bold text-[#0f3854] hover:underline cursor-pointer"
+                      >
+                        {act.mission_code}
+                      </button>
+                    </td>
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <span
+                        className={`px-2 py-0.5 rounded-md font-semibold text-[10px] ${
+                          CATEGORY_BADGE_CLASSES[act.category] || 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {CATEGORY_SHORT_LABELS[act.category] || act.category}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-800">{act.label}</td>
+                    <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                      {formatHoursFr(act.hours)} h
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono font-semibold text-emerald-800 whitespace-nowrap">
+                      {formatEurFr(act.total_ht)} €
+                    </td>
+                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                      {act.status === 'facture' ? (
+                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          Facturé
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={deletingId === act.id}
+                          onClick={() => handleDeleteActivity(act)}
+                          title="Supprimer ce pointage"
+                          className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer disabled:opacity-40"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr className="bg-slate-100 border-t-2 border-slate-200 font-extrabold text-slate-900">
+                  <td colSpan={4} className="py-3 px-4">
+                    Total ({filteredActivities.length} pointage{filteredActivities.length > 1 ? 's' : ''})
+                  </td>
+                  <td className="py-3 px-3 text-right font-mono">{formatHoursFr(filteredTotalHours)} h</td>
+                  <td className="py-3 px-3 text-right font-mono text-emerald-800">{formatEurFr(filteredTotalHT)} € HT</td>
+                  <td className="py-3 px-4" />
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

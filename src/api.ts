@@ -65,6 +65,16 @@ export const api = {
   }),
 
   // Activities
+  getActivities: (status?: string) =>
+    fetchJSON<Array<Activity & {
+      mission_title?: string;
+      insurance_client?: string;
+      insured_party?: string;
+      mission_status?: string;
+      billing_threshold?: number;
+      mission_hourly_rate?: number;
+      mission_travel_rate?: number;
+    }>>(status ? `/activities?status=${encodeURIComponent(status)}` : '/activities'),
   addActivity: (data: Partial<Activity>) => fetchJSON<{ id: string; total_ht: number; message: string }>('/activities', {
     method: 'POST',
     body: JSON.stringify(data),

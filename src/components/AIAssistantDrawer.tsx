@@ -62,6 +62,10 @@ interface Message {
   hasKey?: boolean;
   attachedFile?: { name: string; size: number; url?: string };
   actionCard?: ActionCardData;
+  actionCards?: ActionCardData[];
+  batchCommitted?: boolean;
+  batchCommittedMessage?: string;
+  batchCancelled?: boolean;
 }
 
 interface AIAssistantDrawerProps {
@@ -107,7 +111,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     {
       id: 'welcome',
       sender: 'assistant',
-      text: `Bonjour Valentine ! ☀️\n\nJe suis **Rocco**, votre assistant personnel et dévoué pour le cabinet VP Expertise. C'est un réel plaisir de vous accompagner au quotidien !\n\nJe suis là pour vous faciliter la vie en toute sérénité :\n* 🎙️ **Vos notes vocales & dictées de visite** : parlez-moi au micro ou déposez un mémo audio, je m'occupe de transcrire vos constats et de pointer vos vacations.\n* 📷 **Vos photos d'expertise & justificatifs de frais** : déposez un cliché d'avarie (bogies, essieux, rails) ou un reçu (SNCF, hôtel, péage), je l'analyse et l'insère au bon endroit.\n* 🏦 **Votre comptabilité & rapprochement bancaire** : déposez votre relevé de compte et je vérifie pour vous que *tout est bien carré* avec vos factures.\n* 💬 **Toutes vos questions sur vos dossiers** : honoraires, vacations, dates limites de Dires et préparation de courriers.\n\nComment puis-je vous aider aujourd'hui ?`,
+      text: `Bonjour Valentine. Je suis **Rocco**, prêt en direct sur tous vos dossiers.\n* 🎙️ **Dicter vos pointages** (micro ou texte) : un seul ou **plusieurs dossiers d'un coup**, je prépare chaque ligne à valider en 1 clic.\n* 📋 **Suivi immédiat** : demandez vos derniers pointages, votre tableau par dossier ou un chiffre précis.\n* 📷 **Pièces & frais** : glissez un reçu ou une photo pour le rattacher au bon dossier.`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     },
   ]);
@@ -340,13 +344,13 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       const t = text.trim().toLowerCase();
       if (!t || t.includes('?')) return false;
       // Never intercept questions, summaries, lists, or table requests
-      if (/\b(quel|quels|quelle|quelles|combien|tableau|liste|lister|r[eé]cap|r[eé]sum[eé]|dernier|derni[eè]re|derniers|historique|affiche|montre|donne|fais-moi\s+le\s+point|o[uù]\s+en\s+est)\b/i.test(t)) {
+      if (/\b(quel|quels|quelle|quelles|combien|tableau|liste|lister|r[eé]cap|r[eé]sum[eé]|dernier|derni[eè]re|derniers|historique|affiche|montre|donne|fais-moi\s+le\s+point|o[uù]\s+(?:en\s+est|j[' ]?en\s+suis))\b/i.test(t)) {
         return false;
       }
-      // Explicit pointage/vacation creation verbs or hours + dossier intent
-      const hasActionVerb = /\b(pointe|pointer|ajoute|ajouter|enregistre|enregistrer|saisis|saisir|note|noter|mets|mettre|cr[eé]e|cr[eé]er|inscris|inscrire)\b/i.test(t);
-      const hasHoursOrPointage = /\b(\d+(?:[.,]\d+)?\s*h(?:\d{2})?|\d+(?:[.,]\d+)?\s*heures?|pointage|vacation)\b/i.test(t);
-      return hasActionVerb && hasHoursOrPointage;
+      const hasActionVerb = /\b(pointe|pointer|ajoute|ajouter|rajoute|rajouter|enregistre|enregistrer|saisis|saisir|note|noter|mets|mettre|cr[eé]e|cr[eé]er|inscris|inscrire)\b/i.test(t);
+      const hasHoursOrPointage = /\b(\d+(?:[.,]\d+)?\s*(?:h(?:\d{2})?|heures?|min|minutes?|mn)|demi[- ]?heure|quart\s+d[' ]?heure|pointage|vacation)\b/i.test(t);
+      const hasMissionCodeHint = /\b(?:vp|sd)?20\d{2}[a-z0-9-]{2,8}\b/i.test(t) || /\b(?:bf|er|tt)\d{2}\b/i.test(t);
+      return (hasActionVerb && hasHoursOrPointage) || (hasMissionCodeHint && hasHoursOrPointage);
     };
 
     try {
@@ -358,31 +362,47 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         if (selectedMissionId) formData.append('missionId', selectedMissionId);
 
         const res = await api.ingestDocument(formData);
-        const action = res.action;
         if (res.file?.filename && fileToUpload) {
           pendingIngestFilesRef.current.set(res.file.filename, fileToUpload);
         }
 
-        const defaultMissionId = action.matched_mission_id || selectedMissionId || (missions[0] ? missions[0].id : null);
-        const defaultMissionCode = action.matched_mission_code || (missions.find(m => m.id === defaultMissionId)?.code) || null;
+        const rawList: any[] =
+          Array.isArray(res.actions) && res.actions.length > 0
+            ? res.actions
+            : res.action
+            ? [res.action]
+            : [];
+
+        const mapRawToCard = (act: any): ActionCardData => {
+          const defMissionId = act.matched_mission_id || selectedMissionId || (missions[0] ? missions[0].id : null);
+          const defMissionCode = act.matched_mission_code || missions.find(m => m.id === defMissionId)?.code || null;
+          return {
+            action_type: act.action_type,
+            confidence: act.confidence ?? 0.9,
+            matched_mission_id: defMissionId,
+            matched_mission_code: defMissionCode,
+            summary: act.summary || '',
+            filename: res.file?.filename,
+            original_filename: res.file?.original_name,
+            payload: act.payload || {},
+          };
+        };
+
+        const mappedCards = rawList.map(mapRawToCard);
+        const isMulti = mappedCards.length > 1;
+        const primary = mappedCards[0];
 
         const assistantMsg: Message = {
           id: `a-${Date.now()}`,
           sender: 'assistant',
-          text: action.summary || "Action préparée. Vérifiez les champs ci-dessous puis validez l'enregistrement :",
+          text: isMulti
+            ? (res.summary || `${mappedCards.length} pointages préparés — vérifiez puis validez en 1 clic :`)
+            : (primary?.summary || res.summary || "Action préparée — vérifiez puis validez :"),
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           model: res.model,
           hasKey: true,
-          actionCard: {
-            action_type: action.action_type,
-            confidence: action.confidence,
-            matched_mission_id: defaultMissionId,
-            matched_mission_code: defaultMissionCode,
-            summary: action.summary,
-            filename: res.file?.filename,
-            original_filename: res.file?.original_name,
-            payload: action.payload || {},
-          },
+          actionCard: !isMulti ? primary : undefined,
+          actionCards: isMulti ? mappedCards : undefined,
         };
 
         setMessages((prev) => [...prev, assistantMsg]);
@@ -579,6 +599,149 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     );
   };
 
+  const updateBatchCardMission = (msgId: string, cardIdx: number, missionId: string) => {
+    const found = missions.find((m) => m.id === missionId);
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id === msgId && Array.isArray(m.actionCards)) {
+          const next = m.actionCards.map((c, idx) =>
+            idx === cardIdx
+              ? { ...c, matched_mission_id: missionId, matched_mission_code: found ? found.code : null }
+              : c
+          );
+          return { ...m, actionCards: next };
+        }
+        return m;
+      })
+    );
+  };
+
+  const updateBatchCardField = (msgId: string, cardIdx: number, field: string, value: any) => {
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id === msgId && Array.isArray(m.actionCards)) {
+          const next = m.actionCards.map((c, idx) => {
+            if (idx !== cardIdx) return c;
+            const newPayload = { ...c.payload, [field]: value };
+            return { ...c, payload: newPayload };
+          });
+          return { ...m, actionCards: next };
+        }
+        return m;
+      })
+    );
+  };
+
+  const removeBatchCard = (msgId: string, cardIdx: number) => {
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id === msgId && Array.isArray(m.actionCards)) {
+          const next = m.actionCards.filter((_, idx) => idx !== cardIdx);
+          if (next.length === 0) {
+            return { ...m, actionCards: [], batchCancelled: true };
+          }
+          return { ...m, actionCards: next };
+        }
+        return m;
+      })
+    );
+  };
+
+  const handleCancelBatch = (msgId: string) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, batchCancelled: true } : m))
+    );
+  };
+
+  const handleCommitBatch = async (msgId: string, cards: ActionCardData[]) => {
+    if (!cards.length) return;
+    setSubmittingActionId(msgId);
+    let committedCount = 0;
+    let totalHours = 0;
+    let totalHT = 0;
+    const codes = new Set<string>();
+    const succeededIndices = new Set<number>();
+
+    try {
+      for (let i = 0; i < cards.length; i++) {
+        const card = cards[i];
+        const res = await api.commitAssistantAction({
+          action_type: card.action_type,
+          mission_id: card.matched_mission_id,
+          payload: card.payload,
+          filename: card.filename,
+          original_name: card.original_filename,
+        });
+        succeededIndices.add(i);
+        committedCount++;
+        if (card.matched_mission_code || res.mission_code) {
+          codes.add(card.matched_mission_code || res.mission_code || '');
+        }
+        if (card.action_type === 'activity') {
+          const h = Number(card.payload.hours) || 0;
+          const targetMission = missions.find((ms) => ms.id === card.matched_mission_id);
+          const rate = card.payload.category === 'deplacement'
+            ? (targetMission?.custom_travel_rate || 135)
+            : (targetMission?.custom_hourly_rate || 190);
+          totalHours += h;
+          totalHT += Math.round(h * rate * 100) / 100;
+        }
+      }
+
+      let cloudSuffix = '';
+      try {
+        await pushCabinetStateToFirestore();
+        cloudSuffix = ' — Sauvegardé dans le Cloud ✓';
+      } catch {
+        scheduleAutoSyncToFirestore(800);
+        cloudSuffix = ' (sauvegarde Cloud programmée)';
+      }
+
+      const hRounded = Math.round(totalHours * 100) / 100;
+      const htRounded = Math.round(totalHT * 100) / 100;
+      const codeList = Array.from(codes).filter(Boolean).join(', ');
+      const msgText =
+        `${committedCount} pointage${committedCount > 1 ? 's' : ''} enregistré${committedCount > 1 ? 's' : ''}` +
+        (hRounded > 0 ? ` (${hRounded} h — ${htRounded.toFixed(2).replace('.', ',')} € HT)` : '') +
+        (codeList ? ` sur ${codeList}` : '') +
+        cloudSuffix;
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? { ...m, batchCommitted: true, batchCommittedMessage: msgText }
+            : m
+        )
+      );
+      onRefreshData?.();
+    } catch (err: any) {
+      if (committedCount > 0) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msgId && Array.isArray(m.actionCards)
+              ? { ...m, actionCards: m.actionCards.filter((_, idx) => !succeededIndices.has(idx)) }
+              : m
+          )
+        );
+        scheduleAutoSyncToFirestore(800);
+        onRefreshData?.();
+      }
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `err-${Date.now()}`,
+          sender: 'assistant',
+          text: committedCount > 0
+            ? `⚠️ ${committedCount} ligne(s) enregistrée(s), puis erreur sur la suivante : ${err.message}. Les lignes déjà enregistrées ont été retirées, vous pouvez réessayer les restantes.`
+            : `❌ Erreur lors de l'enregistrement groupé : ${err.message}`,
+          timestamp: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
+        },
+      ]);
+    } finally {
+      setSubmittingActionId(null);
+    }
+  };
+
   const handleCopy = (id: string, text: string) => {
     navigator.clipboard.writeText(text);
     setCopiedId(id);
@@ -590,7 +753,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       {
         id: `w-${Date.now()}`,
         sender: 'assistant',
-        text: `Conversation réinitialisée. En quoi puis-je vous aider pour vos dossiers VP Expertise ?`,
+        text: `Conversation réinitialisée. Posez votre question ou dictez vos pointages au micro 🎙️.`,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       },
     ]);
@@ -598,22 +761,18 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
 
   // Quick suggestions tailored to current view
   const quickSuggestions = [
-    { label: '📋 Tableau des pointages', query: 'Fais-moi un tableau récapitulatif de tous mes pointages enregistrés (date, dossier, libellé, heures, montant HT, statut) avec le total.' },
-    { label: '💶 Honoraires à émettre', query: 'Quels dossiers ont atteint leur palier de facturation ?' },
-    { label: '📅 Prochaines échéances', query: 'Quelles sont les prochaines échéances et dires attendus ?' },
-    { label: '📊 Bilan TVA & CA', query: 'Quel est mon chiffre d\'affaires et ma TVA ce mois-ci ?' },
+    { label: '📋 Tableau des pointages', query: 'Fais-moi le tableau de pointage par dossier à facturer (dossier, dernier pointage, heures, montant HT) avec le total.' },
+    { label: '⏱️ Derniers pointages', query: 'Quels sont mes 10 derniers pointages enregistrés ?' },
+    { label: '💶 Prêts à facturer', query: 'Quels dossiers ont atteint leur palier de facturation ?' },
+    { label: '🧾 Factures impayées', query: 'Quelles sont mes factures en attente de règlement ?' },
     ...(currentMission
       ? [
           {
             label: `🔎 Dossier ${currentMission.code}`,
-            query: `Fais-moi le point complet sur le dossier ${currentMission.code} (${currentMission.title}).`,
+            query: `Fais-moi le point synthétique sur le dossier ${currentMission.code} (${currentMission.title}).`,
           },
         ]
       : []),
-    {
-      label: '✉️ Rédiger une relance Dire',
-      query: 'Rédige-moi un mail courtois pour relancer un avocat sur la remise de son Dire n°2.',
-    },
   ];
 
   // Parse inline bold (**...**) and inline code (`...`)
@@ -1478,6 +1637,200 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                           )}
                         </div>
                       )}
+
+                      {/* MULTI-POINTAGE / MULTI-DOSSIERS BATCH VALIDATION CARD */}
+                      {!isUser && Array.isArray(m.actionCards) && m.actionCards.length > 0 && (() => {
+                        const batchCards = m.actionCards;
+                        const totalBatchHours = Math.round(
+                          batchCards.reduce((s, c) => s + (Number(c.payload.hours) || 0), 0) * 100
+                        ) / 100;
+                        const totalBatchHT = Math.round(
+                          batchCards.reduce((s, c) => {
+                            const ms = missions.find((x) => x.id === c.matched_mission_id);
+                            const rate = c.payload.category === 'deplacement'
+                              ? (ms?.custom_travel_rate || 135)
+                              : (ms?.custom_hourly_rate || 190);
+                            return s + (Number(c.payload.hours) || 0) * rate;
+                          }, 0) * 100
+                        ) / 100;
+                        const allValid = batchCards.every(
+                          (c) => Boolean(c.matched_mission_id) && (c.action_type !== 'activity' || Number(c.payload.hours) > 0)
+                        );
+
+                        return (
+                          <div className="mt-3 pt-3 border-t border-slate-200/80">
+                            {m.batchCommitted ? (
+                              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start space-x-2 text-xs text-emerald-900">
+                                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                                <div>
+                                  <p className="font-bold">Pointages enregistrés !</p>
+                                  <p className="text-emerald-800 mt-0.5">{m.batchCommittedMessage}</p>
+                                </div>
+                              </div>
+                            ) : m.batchCancelled ? (
+                              <div className="p-2 bg-slate-100 border border-slate-200 rounded-lg text-xs text-slate-500 italic text-center">
+                                Saisie groupée annulée.
+                              </div>
+                            ) : (
+                              <div className="rounded-xl border border-[#0f3854]/20 bg-slate-50/70 p-3 space-y-2.5 text-xs">
+                                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-200">
+                                  <span className="font-bold text-[#0f3854] flex items-center space-x-1.5">
+                                    <Clock className="w-4 h-4 text-[#0f3854]" />
+                                    <span>Validation groupée ({batchCards.length} lignes)</span>
+                                  </span>
+                                  <span className="font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                                    {totalBatchHours} h · {totalBatchHT.toFixed(2).replace('.', ',')} € HT
+                                  </span>
+                                </div>
+
+                                <div className="space-y-2">
+                                  {batchCards.map((bCard, idx) => {
+                                    const targetMission = missions.find((ms) => ms.id === bCard.matched_mission_id);
+                                    const cat = bCard.payload.category || 'expertise';
+                                    const rate = cat === 'deplacement'
+                                      ? (targetMission?.custom_travel_rate || 135)
+                                      : (targetMission?.custom_hourly_rate || 190);
+                                    const lineHT = Math.round((Number(bCard.payload.hours) || 0) * rate * 100) / 100;
+                                    const searchKey = `${m.id}_${idx}`;
+                                    const q = (cardMissionSearch[searchKey] || '').trim().toLowerCase();
+                                    const filtered = missions.filter((ms) =>
+                                      !q ||
+                                      ms.code.toLowerCase().includes(q) ||
+                                      ms.title.toLowerCase().includes(q) ||
+                                      (ms.insurance_client || '').toLowerCase().includes(q)
+                                    );
+
+                                    return (
+                                      <div key={idx} className="bg-white border border-slate-200 rounded-lg p-2.5 space-y-2">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="text-[11px] font-bold text-slate-700">
+                                            Ligne {idx + 1} · {bCard.matched_mission_code || 'Dossier à choisir'}
+                                          </span>
+                                          <div className="flex items-center gap-2">
+                                            <span className="text-[11px] font-mono font-bold text-emerald-800">
+                                              {lineHT.toFixed(2).replace('.', ',')} € HT
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => removeBatchCard(m.id, idx)}
+                                              title="Retirer cette ligne"
+                                              className="p-0.5 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                                            >
+                                              <X className="w-3.5 h-3.5" />
+                                            </button>
+                                          </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                          <div className="relative">
+                                            <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                            <input
+                                              type="text"
+                                              value={cardMissionSearch[searchKey] || ''}
+                                              onChange={(e) => {
+                                                const val = e.target.value;
+                                                setCardMissionSearch(prev => ({ ...prev, [searchKey]: val }));
+                                                const fq = val.trim().toLowerCase();
+                                                if (fq) {
+                                                  const hit = missions.find(ms =>
+                                                    ms.code.toLowerCase().includes(fq) ||
+                                                    ms.title.toLowerCase().includes(fq)
+                                                  );
+                                                  if (hit) updateBatchCardMission(m.id, idx, hit.id);
+                                                }
+                                              }}
+                                              placeholder="Filtrer dossier..."
+                                              className="w-full text-[11px] pl-6 pr-2 py-1 bg-slate-50 border border-slate-200 rounded"
+                                            />
+                                          </div>
+                                          <select
+                                            value={bCard.matched_mission_id || ''}
+                                            onChange={(e) => updateBatchCardMission(m.id, idx, e.target.value)}
+                                            className="w-full text-[11px] p-1 bg-white border border-slate-300 rounded font-medium text-slate-800"
+                                          >
+                                            <option value="" disabled>Dossier...</option>
+                                            {filtered.map((ms) => (
+                                              <option key={ms.id} value={ms.id}>
+                                                [{ms.code}] {ms.title.slice(0, 32)}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </div>
+
+                                        {bCard.action_type === 'activity' ? (
+                                          <>
+                                            <div className="grid grid-cols-3 gap-1.5">
+                                              <input
+                                                type="date"
+                                                value={bCard.payload.date || ''}
+                                                onChange={(e) => updateBatchCardField(m.id, idx, 'date', e.target.value)}
+                                                className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60"
+                                              />
+                                              <select
+                                                value={cat}
+                                                onChange={(e) => updateBatchCardField(m.id, idx, 'category', e.target.value)}
+                                                className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60 font-medium"
+                                              >
+                                                <option value="expertise">Expertise ({targetMission?.custom_hourly_rate || 190} €)</option>
+                                                <option value="etude_documents">Étude / Gestion ({targetMission?.custom_hourly_rate || 190} €)</option>
+                                                <option value="redaction">Rédaction ({targetMission?.custom_hourly_rate || 190} €)</option>
+                                                <option value="visio">Visio ({targetMission?.custom_hourly_rate || 190} €)</option>
+                                                <option value="deplacement">Trajet ({targetMission?.custom_travel_rate || 135} €)</option>
+                                              </select>
+                                              <input
+                                                type="number"
+                                                step="0.25"
+                                                min="0.25"
+                                                value={bCard.payload.hours ?? 1}
+                                                onChange={(e) => updateBatchCardField(m.id, idx, 'hours', parseFloat(e.target.value) || 0)}
+                                                className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60 font-mono font-bold text-right"
+                                              />
+                                            </div>
+
+                                            <input
+                                              type="text"
+                                              value={bCard.payload.label || ''}
+                                              onChange={(e) => updateBatchCardField(m.id, idx, 'label', e.target.value)}
+                                              placeholder="Libellé du pointage"
+                                              className="w-full text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60"
+                                            />
+                                          </>
+                                        ) : (
+                                          <p className="text-[11px] text-slate-600">{bCard.summary || bCard.payload.label || bCard.action_type}</p>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+
+                                <div className="flex items-center justify-end gap-2 pt-1">
+                                  <button
+                                    type="button"
+                                    disabled={submittingActionId === m.id}
+                                    onClick={() => handleCancelBatch(m.id)}
+                                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-600 font-semibold cursor-pointer"
+                                  >
+                                    Annuler
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={submittingActionId === m.id || !allValid}
+                                    onClick={() => handleCommitBatch(m.id, batchCards)}
+                                    className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold shadow-xs flex items-center space-x-1.5 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                    <span>
+                                      {submittingActionId === m.id
+                                        ? 'Enregistrement...'
+                                        : `Tout valider (${batchCards.length} pointages)`}
+                                    </span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </>
                   )}
                 </div>

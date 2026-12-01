@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Calendar, FolderKanban, Receipt, Calculator, Plus, Camera, Sparkles } from 'lucide-react';
+import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Camera, Sparkles } from 'lucide-react';
 import { Header } from './components/Header.js';
 import { TodayView } from './views/TodayView.js';
 import { MissionsView } from './views/MissionsView.js';
 import { MissionDetailView } from './views/MissionDetailView.js';
+import { PointagesView } from './views/PointagesView.js';
 import { BillingView } from './views/BillingView.js';
 import { ComptaView } from './views/ComptaView.js';
 import { QuickAddModal } from './components/QuickAddModal.js';
@@ -22,15 +23,16 @@ import {
 } from './utils/firestoreSync.js';
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<'today' | 'missions' | 'billing' | 'compta'>('today');
+  const [activeTab, setActiveTab] = useState<'today' | 'missions' | 'pointages' | 'billing' | 'compta'>('today');
   const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
   const [selectedMissionVolet, setSelectedMissionVolet] = useState<DossierVoletKey | undefined>(undefined);
-  const [sourceTab, setSourceTab] = useState<'today' | 'missions' | 'billing'>('missions');
+  const [sourceTab, setSourceTab] = useState<'today' | 'missions' | 'pointages' | 'billing'>('missions');
   const [billingPreselectedCode, setBillingPreselectedCode] = useState<string | undefined>(undefined);
 
   const [missions, setMissions] = useState<Mission[]>([]);
   const [missionsCache, setMissionsCache] = useState<Record<string, any>>({});
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [dataRevision, setDataRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -63,11 +65,11 @@ export function App() {
   // Deep linking via URL query parameters & browser Back button support
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const tab = params.get('tab') as 'today' | 'missions' | 'billing' | 'compta' | null;
+    const tab = params.get('tab') as 'today' | 'missions' | 'pointages' | 'billing' | 'compta' | null;
     const missionId = params.get('mission');
     const volet = params.get('volet') as DossierVoletKey | null;
     const assistant = params.get('assistant');
-    if (tab && ['today', 'missions', 'billing', 'compta'].includes(tab)) {
+    if (tab && ['today', 'missions', 'pointages', 'billing', 'compta'].includes(tab)) {
       setActiveTab(tab);
     }
     if (missionId) {
@@ -109,6 +111,7 @@ export function App() {
       ]);
       setMissions(missionsData);
       setSummary(dashboardData);
+      setDataRevision((r) => r + 1);
       if (clearCache) {
         setMissionsCache({});
       }
@@ -224,7 +227,7 @@ export function App() {
     setIsQuickAddOpen(true);
   };
 
-  const handleNavigateToMission = (codeOrId: string, origin?: 'today' | 'missions' | 'billing', initialVolet?: DossierVoletKey) => {
+  const handleNavigateToMission = (codeOrId: string, origin?: 'today' | 'missions' | 'pointages' | 'billing', initialVolet?: DossierVoletKey) => {
     const target = (codeOrId || '').trim().toLowerCase();
     const found = missions.find(m => 
       m.code.toLowerCase() === target || 
@@ -247,7 +250,7 @@ export function App() {
     updateURL('billing', null);
   };
 
-  const handleTabChange = (tab: 'today' | 'missions' | 'billing' | 'compta') => {
+  const handleTabChange = (tab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta') => {
     setActiveTab(tab);
     if (tab !== 'missions') {
       setSelectedMissionId(null);
@@ -264,6 +267,10 @@ export function App() {
       setActiveTab('today');
       setSelectedMissionId(null);
       updateURL('today', null);
+    } else if (sourceTab === 'pointages') {
+      setActiveTab('pointages');
+      setSelectedMissionId(null);
+      updateURL('pointages', null);
     } else if (sourceTab === 'billing') {
       setActiveTab('billing');
       setSelectedMissionId(null);
@@ -371,6 +378,18 @@ export function App() {
           )
         )}
 
+        {activeTab === 'pointages' && (
+          <PointagesView
+            missions={missions}
+            refreshTrigger={dataRevision}
+            onNavigateToMission={(code) => handleNavigateToMission(code, 'pointages')}
+            onNavigateToBilling={handleNavigateToBilling}
+            onOpenQuickAdd={(mId) => handleOpenQuickAdd(mId, 'activity')}
+            onOpenAssistant={() => setIsAssistantOpen(true)}
+            onDataChanged={() => refreshData(true, true)}
+          />
+        )}
+
         {activeTab === 'billing' && (
           <BillingView
             missions={missions}
@@ -431,8 +450,19 @@ export function App() {
 
         <button
           type="button"
+          onClick={() => handleTabChange('pointages')}
+          className={`flex flex-col items-center justify-center py-1 px-2 rounded-lg text-[10px] font-semibold transition-colors ${
+            activeTab === 'pointages' ? 'text-[#0f3854]' : 'text-slate-500 hover:text-slate-800'
+          }`}
+        >
+          <Clock className="w-5 h-5" />
+          <span className="mt-0.5">Pointages</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => handleTabChange('billing')}
-          className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-lg text-[10px] font-semibold transition-colors ${
+          className={`flex flex-col items-center justify-center py-1 px-2 rounded-lg text-[10px] font-semibold transition-colors ${
             activeTab === 'billing' ? 'text-[#0f3854]' : 'text-slate-500 hover:text-slate-800'
           }`}
         >

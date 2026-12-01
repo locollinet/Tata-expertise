@@ -42,7 +42,7 @@ interface MissionDetailViewProps {
   missions?: Mission[];
   initialMission?: any;
   initialVolet?: DossierVoletKey;
-  sourceTab?: 'today' | 'missions' | 'billing';
+  sourceTab?: 'today' | 'missions' | 'pointages' | 'billing';
   onBack: () => void;
   onSwitchMission?: (newMissionCodeOrId: string, currentVolet?: DossierVoletKey) => void;
   onCacheMission?: (mission: any) => void;
@@ -1488,6 +1488,8 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
               <span className="whitespace-nowrap">
                 {sourceTab === 'today'
                   ? "Aujourd'hui"
+                  : sourceTab === 'pointages'
+                  ? 'Pointages'
                   : sourceTab === 'billing'
                   ? 'Factures'
                   : 'Dossiers'}
