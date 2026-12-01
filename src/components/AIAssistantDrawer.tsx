@@ -10,7 +10,7 @@ import { Mission, DeliverableType } from '@shared/types.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac, getMacSubFolderForEvidence } from '../utils/localFolderSync.js';
 import { CloudFileAnchor, CloudMediaImg } from './CloudFileLink.js';
 import { uploadFileToCloudStorage, fetchUploadBlobWithCloudFallback } from '../utils/storageSync.js';
-import { scheduleAutoSyncToFirestore } from '../utils/firestoreSync.js';
+import { scheduleAutoSyncToFirestore, pushCabinetStateToFirestore } from '../utils/firestoreSync.js';
 
 interface ActionCardData {
   action_type: 'expense' | 'document' | 'new_mission' | 'activity' | 'field_photo' | 'field_note' | 'attendance_sheet' | 'deliverable_draft';
@@ -336,17 +336,30 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     setFilePreview(null);
     setLoading(true);
 
+    const isDirectPointageCommand = (text: string): boolean => {
+      const t = text.trim().toLowerCase();
+      if (!t || t.includes('?')) return false;
+      // Never intercept questions, summaries, lists, or table requests
+      if (/\b(quel|quels|quelle|quelles|combien|tableau|liste|lister|r[eé]cap|r[eé]sum[eé]|dernier|derni[eè]re|derniers|historique|affiche|montre|donne|fais-moi\s+le\s+point|o[uù]\s+en\s+est)\b/i.test(t)) {
+        return false;
+      }
+      // Explicit pointage/vacation creation verbs or hours + dossier intent
+      const hasActionVerb = /\b(pointe|pointer|ajoute|ajouter|enregistre|enregistrer|saisis|saisir|note|noter|mets|mettre|cr[eé]e|cr[eé]er|inscris|inscrire)\b/i.test(t);
+      const hasHoursOrPointage = /\b(\d+(?:[.,]\d+)?\s*h(?:\d{2})?|\d+(?:[.,]\d+)?\s*heures?|pointage|vacation)\b/i.test(t);
+      return hasActionVerb && hasHoursOrPointage;
+    };
+
     try {
-      if (fileToUpload) {
-        // Multi-modal Ingestion via /api/assistant/ingest
+      if (fileToUpload || isDirectPointageCommand(query)) {
+        // Multi-modal or direct text-pointage Ingestion via /api/assistant/ingest
         const formData = new FormData();
-        formData.append('file', fileToUpload);
+        if (fileToUpload) formData.append('file', fileToUpload);
         if (query) formData.append('text', query);
         if (selectedMissionId) formData.append('missionId', selectedMissionId);
 
         const res = await api.ingestDocument(formData);
         const action = res.action;
-        if (res.file?.filename) {
+        if (res.file?.filename && fileToUpload) {
           pendingIngestFilesRef.current.set(res.file.filename, fileToUpload);
         }
 
@@ -356,7 +369,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         const assistantMsg: Message = {
           id: `a-${Date.now()}`,
           sender: 'assistant',
-          text: action.summary || "Document analysé. Voici la proposition d'action à valider :",
+          text: action.summary || "Action préparée. Vérifiez les champs ci-dessous puis validez l'enregistrement :",
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           model: res.model,
           hasKey: true,
@@ -378,8 +391,9 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         const res = await api.askAssistant({
           message: query,
           missionId: selectedMissionId || undefined,
-          history: messages.slice(-4).map((m) => ({
+          history: messages.slice(-6).map((m) => ({
             role: m.sender === 'user' ? 'user' : 'model',
+            sender: m.sender,
             text: m.text,
           })),
         });
@@ -421,24 +435,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         original_name: actionCard.original_filename,
       });
 
-      setMessages((prev) =>
-        prev.map((m) => {
-          if (m.id === msgId && m.actionCard) {
-            return {
-              ...m,
-              actionCard: {
-                ...m.actionCard,
-                committed: true,
-                committedMessage: res.message,
-              },
-            };
-          }
-          return m;
-        })
-      );
-
-      onRefreshData?.();
-
+      let cloudSuffix = '';
       if (actionCard.filename) {
         try {
           const pickedFile = pendingIngestFilesRef.current.get(actionCard.filename);
@@ -450,7 +447,6 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
             });
             pendingIngestFilesRef.current.delete(actionCard.filename);
           }
-          scheduleAutoSyncToFirestore();
           if (blob) {
             const safeName = actionCard.original_filename || actionCard.filename;
             const missionCode = actionCard.matched_mission_code || res.mission_code || 'Cabinet_VP';
@@ -477,11 +473,36 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
             }
           }
         } catch {
-          // Ignore sync failure
+          // Ignore optional local Mac folder sync failure
         }
-      } else {
-        scheduleAutoSyncToFirestore();
       }
+
+      // Immediate, verified Cloud Firestore persistence so a committed pointage/action is never lost on tab close
+      try {
+        await pushCabinetStateToFirestore();
+        cloudSuffix = ' — Sauvegardé dans le Cloud Firebase ✓';
+      } catch {
+        scheduleAutoSyncToFirestore(800);
+        cloudSuffix = ' (sauvegarde Cloud programmée)';
+      }
+
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id === msgId && m.actionCard) {
+            return {
+              ...m,
+              actionCard: {
+                ...m.actionCard,
+                committed: true,
+                committedMessage: `${res.message}${cloudSuffix}`,
+              },
+            };
+          }
+          return m;
+        })
+      );
+
+      onRefreshData?.();
     } catch (err: any) {
       setMessages((prev) => [
         ...prev,
@@ -577,6 +598,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
 
   // Quick suggestions tailored to current view
   const quickSuggestions = [
+    { label: '📋 Tableau des pointages', query: 'Fais-moi un tableau récapitulatif de tous mes pointages enregistrés (date, dossier, libellé, heures, montant HT, statut) avec le total.' },
     { label: '💶 Honoraires à émettre', query: 'Quels dossiers ont atteint leur palier de facturation ?' },
     { label: '📅 Prochaines échéances', query: 'Quelles sont les prochaines échéances et dires attendus ?' },
     { label: '📊 Bilan TVA & CA', query: 'Quel est mon chiffre d\'affaires et ma TVA ce mois-ci ?' },
@@ -594,44 +616,162 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     },
   ];
 
-  // Helper to render basic markdown formatting cleanly
+  // Parse inline bold (**...**) and inline code (`...`)
+  const renderInlineMarkdown = (raw: string) => {
+    const tokens = raw.split(/(\*\*.*?\*\*|`[^`]+`)/g);
+    return tokens.map((part, pIdx) => {
+      if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+        return (
+          <strong key={pIdx} className="font-semibold text-slate-900">
+            {part.slice(2, -2)}
+          </strong>
+        );
+      }
+      if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+        return (
+          <code key={pIdx} className="px-1 py-0.5 rounded bg-slate-100 text-[#0f3854] font-mono text-[12px]">
+            {part.slice(1, -1)}
+          </code>
+        );
+      }
+      return part;
+    });
+  };
+
+  // Helper to render Markdown cleanly including real tables, headings, lists, and bold text
   const renderFormattedText = (text: string) => {
     const lines = text.split('\n');
-    return (
-      <div className="space-y-1 text-sm leading-relaxed">
-        {lines.map((line, idx) => {
-          if (!line.trim()) {
-            return <div key={idx} className="h-1.5" />;
+    const blocks: React.ReactNode[] = [];
+    let i = 0;
+
+    const splitTableRow = (row: string) => {
+      const trimmed = row.trim().replace(/^\|/, '').replace(/\|$/, '');
+      return trimmed.split('|').map((c) => c.trim());
+    };
+    const isTableSeparator = (row: string) =>
+      /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(row.trim());
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // Detect Markdown table: header line with | followed by separator line |---|
+      if (
+        line.includes('|') &&
+        i + 1 < lines.length &&
+        isTableSeparator(lines[i + 1])
+      ) {
+        const headers = splitTableRow(line);
+        const bodyRows: string[][] = [];
+        let j = i + 2;
+        while (j < lines.length && lines[j].trim() && lines[j].includes('|')) {
+          if (!isTableSeparator(lines[j])) {
+            bodyRows.push(splitTableRow(lines[j]));
           }
+          j++;
+        }
 
-          const isBullet = line.startsWith('* ') || line.startsWith('- ');
-          const cleanLine = isBullet ? line.slice(2) : line;
+        blocks.push(
+          <div key={`tbl-${i}`} className="my-2 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+            <table className="min-w-full border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-100/90 border-b border-slate-200">
+                  {headers.map((h, hIdx) => (
+                    <th
+                      key={hIdx}
+                      className="px-2.5 py-2 text-left font-bold text-slate-800 whitespace-nowrap"
+                    >
+                      {renderInlineMarkdown(h)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {bodyRows.map((cells, rIdx) => {
+                  const firstCell = (cells[0] || '').toLowerCase();
+                  const isTotalRow = firstCell.includes('total');
+                  return (
+                    <tr
+                      key={rIdx}
+                      className={
+                        isTotalRow
+                          ? 'bg-sky-50/80 font-semibold text-slate-900 border-t border-slate-300'
+                          : rIdx % 2 === 1
+                          ? 'bg-slate-50/50'
+                          : 'bg-white'
+                      }
+                    >
+                      {headers.map((_, cIdx) => {
+                        const val = cells[cIdx] ?? '';
+                        const isNumeric = /^\s*\*{0,2}[\d\s.,+-]+\s*(?:€|h|%|ht|ttc)?\*{0,2}\s*$/i.test(val);
+                        return (
+                          <td
+                            key={cIdx}
+                            className={`px-2.5 py-1.5 align-top ${
+                              isNumeric ? 'text-right font-mono whitespace-nowrap' : 'text-slate-700'
+                            }`}
+                          >
+                            {renderInlineMarkdown(val)}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        );
 
-          const parts = cleanLine.split(/(\*\*.*?\*\*)/g);
-          const parsedLine = parts.map((part, pIdx) => {
-            if (part.startsWith('**') && part.endsWith('**')) {
-              return (
-                <strong key={pIdx} className="font-semibold text-slate-900">
-                  {part.slice(2, -2)}
-                </strong>
-              );
-            }
-            return part;
-          });
+        i = j;
+        continue;
+      }
 
-          if (isBullet) {
-            return (
-              <div key={idx} className="flex items-start space-x-2 pl-2">
-                <span className="text-slate-400 mt-1 text-xs shrink-0">•</span>
-                <span className="flex-1">{parsedLine}</span>
-              </div>
-            );
-          }
+      if (!line.trim()) {
+        blocks.push(<div key={`sp-${i}`} className="h-1.5" />);
+        i++;
+        continue;
+      }
 
-          return <p key={idx}>{parsedLine}</p>;
-        })}
-      </div>
-    );
+      const headingMatch = line.match(/^(#{1,3})\s+(.*)$/);
+      if (headingMatch) {
+        blocks.push(
+          <p key={`h-${i}`} className="font-bold text-slate-900 pt-1">
+            {renderInlineMarkdown(headingMatch[2])}
+          </p>
+        );
+        i++;
+        continue;
+      }
+
+      const bulletMatch = line.match(/^\s*[-*•]\s+(.*)$/);
+      if (bulletMatch) {
+        blocks.push(
+          <div key={`b-${i}`} className="flex items-start space-x-2 pl-2">
+            <span className="text-slate-400 mt-1 text-xs shrink-0">•</span>
+            <span className="flex-1">{renderInlineMarkdown(bulletMatch[1])}</span>
+          </div>
+        );
+        i++;
+        continue;
+      }
+
+      const orderedMatch = line.match(/^\s*(\d+\.)\s+(.*)$/);
+      if (orderedMatch) {
+        blocks.push(
+          <div key={`o-${i}`} className="flex items-start space-x-2 pl-1">
+            <span className="text-slate-500 font-semibold text-xs mt-0.5 shrink-0">{orderedMatch[1]}</span>
+            <span className="flex-1">{renderInlineMarkdown(orderedMatch[2])}</span>
+          </div>
+        );
+        i++;
+        continue;
+      }
+
+      blocks.push(<p key={`p-${i}`}>{renderInlineMarkdown(line)}</p>);
+      i++;
+    }
+
+    return <div className="space-y-1 text-sm leading-relaxed">{blocks}</div>;
   };
 
   return (
@@ -647,7 +787,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       className="fixed inset-0 z-50 overflow-hidden bg-slate-900/50 backdrop-blur-xs flex justify-end"
     >
       <div
-        className="w-full max-w-lg bg-white h-full shadow-2xl flex flex-col transform transition-transform duration-300 ease-in-out border-l border-slate-200 relative"
+        className="w-full max-w-xl bg-white h-full shadow-2xl flex flex-col transform transition-transform duration-300 ease-in-out border-l border-slate-200 relative"
         role="dialog"
         aria-modal="true"
       >
@@ -1011,41 +1151,72 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                               )}
 
                               {/* Activity Specific Form Fields */}
-                              {card.action_type === 'activity' && (
-                                <div className="space-y-2 bg-white p-3 rounded-lg border border-slate-200">
-                                  <div className="grid grid-cols-2 gap-2">
-                                    <div>
-                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Date</label>
-                                      <input
-                                        type="date"
-                                        value={card.payload.date || ''}
-                                        onChange={(e) => updateCardField(m.id, 'date', e.target.value)}
-                                        className="w-full text-xs p-1 border rounded bg-slate-50/50"
-                                      />
+                              {card.action_type === 'activity' && (() => {
+                                const targetMission = missions.find((ms) => ms.id === card.matched_mission_id);
+                                const cat = card.payload.category || 'expertise';
+                                const hourlyRate = cat === 'deplacement'
+                                  ? (targetMission?.custom_travel_rate || 135)
+                                  : (targetMission?.custom_hourly_rate || 190);
+                                const estimatedHT = Math.round((Number(card.payload.hours) || 0) * hourlyRate * 100) / 100;
+                                return (
+                                  <div className="space-y-2 bg-white p-3 rounded-lg border border-slate-200">
+                                    <div className="grid grid-cols-2 gap-2">
+                                      <div>
+                                        <label className="block text-[10px] text-slate-500 font-semibold uppercase">Date</label>
+                                        <input
+                                          type="date"
+                                          value={card.payload.date || ''}
+                                          onChange={(e) => updateCardField(m.id, 'date', e.target.value)}
+                                          className="w-full text-xs p-1 border rounded bg-slate-50/50"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-[10px] text-slate-500 font-semibold uppercase">Catégorie</label>
+                                        <select
+                                          value={cat}
+                                          onChange={(e) => updateCardField(m.id, 'category', e.target.value)}
+                                          className="w-full text-xs p-1 border rounded bg-slate-50/50 font-medium"
+                                        >
+                                          <option value="expertise">Expertise contradictoire ({targetMission?.custom_hourly_rate || 190} €/h)</option>
+                                          <option value="etude_documents">Étude / Analyse / Gestion ({targetMission?.custom_hourly_rate || 190} €/h)</option>
+                                          <option value="redaction">Rédaction Expert ({targetMission?.custom_hourly_rate || 190} €/h)</option>
+                                          <option value="visio">Visio-conférence ({targetMission?.custom_hourly_rate || 190} €/h)</option>
+                                          <option value="deplacement">Déplacement Expert ({targetMission?.custom_travel_rate || 135} €/h)</option>
+                                        </select>
+                                      </div>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-2">
+                                      <div>
+                                        <label className="block text-[10px] text-slate-500 font-semibold uppercase">Heures (h)</label>
+                                        <input
+                                          type="number"
+                                          step="0.25"
+                                          min="0.25"
+                                          value={card.payload.hours ?? 1}
+                                          onChange={(e) => updateCardField(m.id, 'hours', parseFloat(e.target.value) || 0)}
+                                          className="w-full text-xs p-1 border rounded font-mono bg-slate-50/50 font-bold"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-[10px] text-slate-500 font-semibold uppercase">Montant HT estimé</label>
+                                        <div className="w-full text-xs p-1 border border-emerald-200 rounded font-mono bg-emerald-50/60 font-bold text-emerald-900">
+                                          {estimatedHT.toFixed(2).replace('.', ',')} € HT
+                                        </div>
+                                      </div>
                                     </div>
                                     <div>
-                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Heures (h)</label>
+                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Libellé de la vacation</label>
                                       <input
-                                        type="number"
-                                        step="0.25"
-                                        value={card.payload.hours ?? 1}
-                                        onChange={(e) => updateCardField(m.id, 'hours', parseFloat(e.target.value) || 0)}
-                                        className="w-full text-xs p-1 border rounded font-mono bg-slate-50/50 font-bold"
+                                        type="text"
+                                        value={card.payload.label || ''}
+                                        onChange={(e) => updateCardField(m.id, 'label', e.target.value)}
+                                        placeholder="ex: Réunion contradictoire et examen de pièces"
+                                        className="w-full text-xs p-1 border rounded bg-slate-50/50 font-medium"
                                       />
                                     </div>
                                   </div>
-                                  <div>
-                                    <label className="block text-[10px] text-slate-500 font-semibold uppercase">Libellé de la vacation</label>
-                                    <input
-                                      type="text"
-                                      value={card.payload.label || ''}
-                                      onChange={(e) => updateCardField(m.id, 'label', e.target.value)}
-                                      placeholder="ex: Réunion contradictoire et examen de pièces"
-                                      className="w-full text-xs p-1 border rounded bg-slate-50/50 font-medium"
-                                    />
-                                  </div>
-                                </div>
-                              )}
+                                );
+                              })()}
 
                               {/* Expense Specific Form Fields */}
                               {card.action_type === 'expense' && (
