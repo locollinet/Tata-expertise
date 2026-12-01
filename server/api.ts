@@ -3958,6 +3958,7 @@ ${contextSections.join('\n\n')}`;
     const candidateModels = [
       process.env.GEMINI_MODEL,
       'gemini-3.5-flash-lite',
+      'gemini-3.6-flash',
       'gemini-3.1-flash-lite',
       'gemini-4-hydrogen',
     ].filter(Boolean) as string[];
@@ -4170,6 +4171,9 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENAI_API_KEY || process.env.API_KEY;
     let extractedActions: any[] = [];
     let overallSummary = '';
+    let detectedIntent: 'actions' | 'chat_question' | 'audio_error' = 'actions';
+    let transcriptText = '';
+    let lastModelError = '';
     let modelUsed = 'Règles déterministes locales';
 
     const isAudio = file && (
@@ -4186,6 +4190,7 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
       const candidateModels = [
         process.env.GEMINI_MODEL,
         'gemini-3.5-flash-lite',
+        'gemini-3.6-flash',
         'gemini-3.1-flash-lite',
         'gemini-4-hydrogen',
       ].filter(Boolean) as string[];
@@ -4194,41 +4199,50 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
       const isRealPdf = Boolean(fileBuffer && fileBuffer.length >= 4 && fileBuffer.subarray(0, 4).toString() === '%PDF');
       const isBinaryMedia = Boolean(file && (isAudio || isRealPdf || isImage));
 
-      let mimeType = file?.mimetype || 'text/plain';
+      let mimeType = (file?.mimetype || 'text/plain').split(';')[0].trim().toLowerCase();
       if (file && isAudio) {
-        if (file.originalname.endsWith('.mp3')) mimeType = 'audio/mp3';
-        else if (file.originalname.endsWith('.wav')) mimeType = 'audio/wav';
-        else if (file.originalname.endsWith('.ogg')) mimeType = 'audio/ogg';
-        else if (file.originalname.endsWith('.m4a')) mimeType = 'audio/mp4';
+        const lowerName = file.originalname.toLowerCase();
+        if (lowerName.endsWith('.mp3')) mimeType = 'audio/mp3';
+        else if (lowerName.endsWith('.wav')) mimeType = 'audio/wav';
+        else if (lowerName.endsWith('.ogg')) mimeType = 'audio/ogg';
+        else if (lowerName.endsWith('.m4a')) mimeType = 'audio/m4a';
+        else if (lowerName.endsWith('.webm')) mimeType = 'audio/webm';
         else if (!mimeType || !mimeType.startsWith('audio/')) mimeType = 'audio/webm';
       } else if (isRealPdf) {
         mimeType = 'application/pdf';
       } else if (file && isImage) {
-        mimeType = file.mimetype.startsWith('image/') ? file.mimetype : 'image/jpeg';
+        mimeType = mimeType.startsWith('image/') ? mimeType : 'image/jpeg';
       }
 
       const todayIsoIngest = new Date().toISOString().slice(0, 10);
-      const systemPrompt = `Tu es Rocco, l'assistant d'ingestion de VP EXPERTISE (Valentine Pécheux, Expert de Justice ferroviaire).
+      const systemPrompt = `Tu es Rocco, l'assistant vocal et multimodal de VP EXPERTISE (Valentine Pécheux, Expert de Justice ferroviaire).
 
 Date du jour : ${todayIsoIngest} (résous "aujourd'hui", "hier", "avant-hier", "lundi dernier", etc. en YYYY-MM-DD).
 
 Tous les dossiers actifs (${promptMissions.length}) :
 ${promptMissions.map(m => `- [${m.code}] (${m.id}) ${String(m.title || '').slice(0, 55)} | ${m.insurance_client || ''}${m.insured_party ? ` / ${m.insured_party}` : ''}`).join('\n')}
 
-Consigne de Valentine : "${instruction || 'Analyse cet enregistrement audio, cette photo ou ce document.'}"
+Consigne de Valentine : "${instruction || 'Écoute attentivement cet enregistrement audio ou analyse ce fichier.'}"
 Fichier : "${file ? file.originalname : 'Saisie textuelle directe'}" (${!file ? 'Texte' : (isAudio ? 'Note vocale audio' : (isImage ? 'Image' : 'Document PDF'))})
 
-RÈGLE CRITIQUE MULTI-POINTAGES / MULTI-DOSSIERS :
+RÈGLE N°1 — QUESTION VOCALE vs ACTION À ENREGISTRER (CRITIQUE) :
+- Pour un audio, commence TOUJOURS par transcrire fidèlement mot pour mot ce que Valentine dit dans "transcript".
+- Si Valentine POSE UNE QUESTION ou demande une consultation / un récapitulatif / un tableau / un chiffre / un mail (ex. "Donne-moi mon tableau de pointage", "Quels sont mes derniers pointages ?", "Combien d'heures j'ai sur Fréjus ?", "Où en est le dossier BF50 ?", "Quelles sont mes factures impayées ?"), mets :
+  "intent": "chat_question", "transcript": "<sa demande exacte>", "actions": [] !
+- Ne crée JAMAIS d'action "field_note" ou "activity" lorsqu'elle pose simplement une question !
+- Si Valentine DICTE des heures à pointer, des constatations terrain à enregistrer, un reçu/frais, une photo, une feuille d'émargement ou un document à classer, mets "intent": "actions" et remplis "actions".
+
+RÈGLE N°2 — MULTI-POINTAGES / MULTI-DOSSIERS :
 - Si Valentine dicte ou écrit PLUSIEURS pointages (sur le même dossier avec des catégories distinctes comme Trajet + Expertise, OU sur PLUSIEURS dossiers différents), renvoie UN ÉLÉMENT PAR POINTAGE dans le tableau "actions" !
-- Exemple : "Hier sur BF50 j'ai fait 3h de trajet et 4h d'expertise, et aujourd'hui 1h30 de visio sur Alstom 914" => 3 objets "activity" distincts dans "actions" avec leurs dates, dossiers, catégories et durées exactes.
+- Exemple : "Hier sur BF50 j'ai fait 3h de trajet et 4h d'expertise, et aujourd'hui 1h30 de visio sur Alstom 914" => "intent": "actions" et 3 objets "activity" distincts dans "actions".
 - Si Valentine cite un code raccourci (ex. "BF50", "916", "E19", "914", "443") ou un nom de lieu/client ("Valognes", "Fréjus", "Alstom MP14"), retrouve le vrai code dossier exact dans la liste ci-dessus.
 - Convertis toutes les durées en décimal : 15 min / quart d'heure = 0.25, 30 min / demi-heure = 0.5, 45 min = 0.75, 1h30 = 1.5, 2h15 = 2.25.
 
-Types d'action possibles :
+Types d'action possibles (uniquement si intent = "actions") :
 1. "activity" : pointage d'heures / vacation. Catégorie exacte : "expertise" | "etude_documents" | "redaction" | "visio" | "deplacement".
 2. "field_photo" : photo technique terrain (bogies, essieux, rails...).
 3. "attendance_sheet" : feuille d'émargement -> "attendees": [{"name","role","organization","email"}].
-4. "field_note" : note vocale/texte de constatations techniques factuelles (sans inventer causes/responsabilités).
+4. "field_note" : note vocale/texte de constatations techniques factuelles sur un sinistre (sans inventer causes/responsabilités).
 5. "expense" : justificatif de frais (SNCF/hôtel/repas = TVA 10%, péage/taxi = 20%, km = 0%).
 6. "document" : Dire d'avocat, PV, convocation, NAP.
 7. "new_mission" : nouvelle ordonnance / lettre de mission.
@@ -4236,7 +4250,9 @@ Types d'action possibles :
 
 Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
 {
-  "summary": "Résumé court en 1 phrase (ex: 3 pointages préparés sur 2 dossiers)",
+  "intent": "chat_question" | "actions",
+  "transcript": "Transcription exacte de ce que Valentine a dit (ou sa consigne)",
+  "summary": "Résumé court en 1 phrase",
   "actions": [
     {
       "action_type": "activity" | "expense" | "document" | "new_mission" | "field_photo" | "field_note" | "attendance_sheet" | "deliverable_draft",
@@ -4293,7 +4309,8 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
           cleanupMedia = prepared.cleanup;
           parts = [{ text: systemPrompt }, prepared.part];
         } catch (prepErr: any) {
-          console.warn('[Ingest] Préparation média ignorée :', prepErr?.message || prepErr);
+          lastModelError = prepErr?.message || String(prepErr);
+          console.warn('[Ingest] Préparation média ignorée :', lastModelError);
         }
       } else if (file && fileBuffer) {
         parts = [
@@ -4306,7 +4323,7 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
       }
 
       if (parts.length > 0) {
-        const timeoutMs = file && file.size > INLINE_GEMINI_MEDIA_MAX_BYTES ? 45000 : 20000;
+        const timeoutMs = file && file.size > INLINE_GEMINI_MEDIA_MAX_BYTES ? 45000 : 25000;
         try {
           for (const mName of candidateModels) {
             try {
@@ -4336,22 +4353,31 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
               const rawText = result.text || '';
               const cleaned = rawText.replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
               const parsed = JSON.parse(cleaned);
-              if (parsed && Array.isArray(parsed.actions) && parsed.actions.length > 0) {
-                extractedActions = parsed.actions.filter((a: any) => a && a.action_type);
-                overallSummary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
-                if (extractedActions.length > 0) {
-                  modelUsed = `${mName} (Multimodal & Vocal)`;
-                  break;
-                }
-              } else if (parsed && parsed.action_type) {
-                extractedActions = [parsed];
-                overallSummary = parsed.summary || '';
+              const parsedTranscript = typeof parsed?.transcript === 'string' ? parsed.transcript.trim() : '';
+              const parsedIntent = String(parsed?.intent || '').toLowerCase();
+              const validActions = Array.isArray(parsed?.actions)
+                ? parsed.actions.filter((a: any) => a && a.action_type)
+                : (parsed?.action_type ? [parsed] : []);
+
+              if (parsedIntent === 'chat_question' || (isAudio && validActions.length === 0 && parsedTranscript)) {
+                detectedIntent = 'chat_question';
+                transcriptText = parsedTranscript || instruction || (typeof parsed?.summary === 'string' ? parsed.summary.trim() : '');
+                overallSummary = typeof parsed?.summary === 'string' ? parsed.summary.trim() : '';
+                modelUsed = `${mName} (Vocal)`;
+                break;
+              }
+              if (validActions.length > 0) {
+                detectedIntent = 'actions';
+                extractedActions = validActions;
+                transcriptText = parsedTranscript;
+                overallSummary = typeof parsed?.summary === 'string' ? parsed.summary.trim() : (validActions[0]?.summary || '');
                 modelUsed = `${mName} (Multimodal & Vocal)`;
                 break;
               }
             } catch (modelErr: any) {
-              console.warn(`[Ingest] Modèle ${mName} indisponible :`, modelErr.message);
-              if (modelErr.message && (modelErr.message.includes('API_KEY_INVALID') || modelErr.message.includes('401') || modelErr.message.includes('403'))) {
+              lastModelError = modelErr?.message || String(modelErr);
+              console.warn(`[Ingest] Modèle ${mName} indisponible :`, lastModelError);
+              if (lastModelError.includes('API_KEY_INVALID') || lastModelError.includes('401') || lastModelError.includes('403')) {
                 break;
               }
             }
@@ -4360,6 +4386,44 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
           await cleanupMedia();
         }
       }
+    }
+
+    // 2b. Voice question routed cleanly to conversational chat (never turns a question into a fake field_note!)
+    if (detectedIntent === 'chat_question') {
+      if (file && file.originalname.startsWith('note_vocale_')) {
+        try { fs.unlinkSync(file.path); } catch {}
+      }
+      return res.json({
+        success: true,
+        intent: 'chat_question',
+        transcript: transcriptText,
+        model: modelUsed,
+        file: null,
+        summary: overallSummary,
+        action: null,
+        actions: [],
+      });
+    }
+
+    // 2c. Honest audio error if Gemini could not transcribe (never fabricate a fake 2h field_note on missions[0])
+    if (isAudio && extractedActions.length === 0) {
+      if (file && file.originalname.startsWith('note_vocale_')) {
+        try { fs.unlinkSync(file.path); } catch {}
+      }
+      const reason = !apiKey
+        ? 'Clé API Gemini non configurée'
+        : (lastModelError || 'Audio non reconnu');
+      return res.json({
+        success: true,
+        intent: 'audio_error',
+        transcript: '',
+        model: 'Rocco (Audio)',
+        file: null,
+        summary: `⚠️ Je n'ai pas réussi à écouter cette note vocale (${reason}). Réessayez en parlant bien près du micro ou tapez votre demande.`,
+        error_detail: reason,
+        action: null,
+        actions: [],
+      });
     }
 
     // 3. Fallback déterministe local (si pas de clé API ou modèle échoué ou saisie textuelle)
@@ -4687,6 +4751,8 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
 
     res.json({
       success: true,
+      intent: 'actions',
+      transcript: transcriptText,
       model: modelUsed,
       file: fileInfo,
       summary: overallSummary,

@@ -321,11 +321,17 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     const fileToUpload = selectedFile;
     if ((!query && !fileToUpload) || loading) return;
 
+    const isVoiceUpload = Boolean(
+      fileToUpload &&
+      (fileToUpload.name.startsWith('note_vocale_') ||
+        fileToUpload.type.startsWith('audio/') ||
+        /\.(webm|m4a|mp3|wav|ogg|aac)$/i.test(fileToUpload.name))
+    );
     const userMsgId = `u-${Date.now()}`;
     const userMsg: Message = {
       id: userMsgId,
       sender: 'user',
-      text: query || (fileToUpload ? `Justificatif transmis : ${fileToUpload.name}` : ''),
+      text: query || (isVoiceUpload ? '🎙️ Note vocale envoyée' : (fileToUpload ? `Justificatif transmis : ${fileToUpload.name}` : '')),
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       attachedFile: fileToUpload ? {
         name: fileToUpload.name,
@@ -355,7 +361,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
 
     try {
       if (fileToUpload || isDirectPointageCommand(query)) {
-        // Multi-modal or direct text-pointage Ingestion via /api/assistant/ingest
+        // Multi-modal, voice or direct text-pointage Ingestion via /api/assistant/ingest
         const formData = new FormData();
         if (fileToUpload) formData.append('file', fileToUpload);
         if (query) formData.append('text', query);
@@ -364,6 +370,52 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         const res = await api.ingestDocument(formData);
         if (res.file?.filename && fileToUpload) {
           pendingIngestFilesRef.current.set(res.file.filename, fileToUpload);
+        }
+
+        const spokenTranscript = typeof res.transcript === 'string' ? res.transcript.trim() : '';
+        if (spokenTranscript && isVoiceUpload && !query) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === userMsgId ? { ...m, text: `🎙️ « ${spokenTranscript} »` } : m))
+          );
+        }
+
+        // Voice question -> route seamlessly to conversational chat so Rocco answers directly (e.g. Tableau de pointage)
+        if (res.intent === 'chat_question') {
+          const chatQuery = spokenTranscript || query || res.summary || 'Fais-moi le point.';
+          const chatRes = await api.askAssistant({
+            message: chatQuery,
+            missionId: selectedMissionId || undefined,
+            history: messages.slice(-6).map((m) => ({
+              role: m.sender === 'user' ? 'user' : 'model',
+              sender: m.sender,
+              text: m.text,
+            })),
+          });
+          const assistantMsg: Message = {
+            id: `a-${Date.now()}`,
+            sender: 'assistant',
+            text: chatRes.reply,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            model: chatRes.model,
+            hasKey: chatRes.hasKey,
+          };
+          setMessages((prev) => [...prev, assistantMsg]);
+          return;
+        }
+
+        // Honest audio error (never show a fabricated 2h card when audio could not be transcribed)
+        if (res.intent === 'audio_error') {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `a-${Date.now()}`,
+              sender: 'assistant',
+              text: res.summary || "⚠️ Je n'ai pas réussi à écouter cette note vocale. Réessayez ou tapez votre demande.",
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              model: res.model,
+            },
+          ]);
+          return;
         }
 
         const rawList: any[] =
