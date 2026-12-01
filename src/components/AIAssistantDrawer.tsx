@@ -106,6 +106,8 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<any>(null);
+  const recordingCancelledRef = useRef(false);
+  const handleSendRef = useRef<((textToSend?: string, fileOverride?: File) => Promise<void>) | null>(null);
 
   const [messages, setMessages] = useState<Message[]>([
     {
@@ -142,6 +144,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       const mediaRecorder = options ? new MediaRecorder(stream, options) : new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
       audioChunksRef.current = [];
+      recordingCancelledRef.current = false;
 
       mediaRecorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) {
@@ -151,14 +154,20 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
 
       mediaRecorder.onstop = () => {
         stream.getTracks().forEach((track) => track.stop());
+        if (recordingCancelledRef.current) {
+          recordingCancelledRef.current = false;
+          audioChunksRef.current = [];
+          return;
+        }
         const actualMime = mediaRecorder.mimeType || (audioChunksRef.current[0]?.type) || 'audio/webm';
         const isMp4 = actualMime.includes('mp4') || actualMime.includes('aac');
-        const finalType = isMp4 ? 'audio/mp4' : (actualMime.includes('ogg') ? 'audio/ogg' : 'audio/webm');
+        const finalType = isMp4 ? 'audio/m4a' : (actualMime.includes('ogg') ? 'audio/ogg' : 'audio/webm');
         const ext = isMp4 ? 'm4a' : (actualMime.includes('ogg') ? 'ogg' : 'webm');
         const audioBlob = new Blob(audioChunksRef.current, { type: finalType });
+        audioChunksRef.current = [];
         if (audioBlob.size > 500) {
           const audioFile = new File([audioBlob], `note_vocale_${Date.now()}.${ext}`, { type: finalType });
-          handleFilePicked(audioFile);
+          void handleSendRef.current?.(undefined, audioFile);
         }
       };
 
@@ -194,6 +203,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
   };
 
   const cancelRecording = () => {
+    recordingCancelledRef.current = true;
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     }
@@ -316,9 +326,9 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     }
   };
 
-  const handleSend = async (textToSend?: string) => {
+  const handleSend = async (textToSend?: string, fileOverride?: File) => {
     const query = (textToSend || input).trim();
-    const fileToUpload = selectedFile;
+    const fileToUpload = fileOverride ?? selectedFile;
     if ((!query && !fileToUpload) || loading) return;
 
     const isVoiceUpload = Boolean(
@@ -336,7 +346,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       attachedFile: fileToUpload ? {
         name: fileToUpload.name,
         size: fileToUpload.size,
-        url: filePreview || undefined,
+        url: !fileOverride ? (filePreview || undefined) : undefined,
       } : undefined,
     };
 
@@ -495,6 +505,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       setLoading(false);
     }
   };
+  handleSendRef.current = handleSend;
 
   const handleCommitAction = async (msgId: string, actionCard: ActionCardData) => {
     setSubmittingActionId(msgId);
@@ -2015,7 +2026,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                   className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-lg flex items-center space-x-1.5 cursor-pointer shadow-xs transition-colors"
                 >
                   <Square className="w-3 h-3 fill-current" />
-                  <span>Terminer & Analyser</span>
+                  <span>Terminer & Envoyer</span>
                 </button>
               </div>
             </div>
