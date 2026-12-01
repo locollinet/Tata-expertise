@@ -3605,7 +3605,7 @@ apiRouter.post('/assistant/chat', async (req, res) => {
   const unbilledExpRows = db.prepare(`
     SELECT mission_code, ROUND(SUM(total_ht), 2) as exp_ht
     FROM expenses
-    WHERE status = 'a_facturer' AND billable = 1
+    WHERE status = 'a_facturer' AND is_refacturable = 1
     GROUP BY mission_code
   `).all() as any[];
   for (const er of unbilledExpRows) {
@@ -4637,7 +4637,7 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
         // Saisie textuelle directe d'un ou plusieurs pointages (séparés par retour ligne, point-virgule, virgule ou "et")
         const rawSegments = instruction
           .split(/\n+|;|\s+et\s+(?=(?:sur\s+|pour\s+|\d|un[e]?\s+(?:demi|quart)))|,\s*(?=(?:sur\s+|pour\s+|\d|vp\d|20\d{2}))/i)
-          .map(s => s.trim())
+          .map((s: string) => s.trim())
           .filter(Boolean);
         const globalDate = inferActivityDate(lower);
         const built: any[] = [];
