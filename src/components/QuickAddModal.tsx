@@ -1,10 +1,10 @@
-import React, { useState, useMemo, useEffect } from 'react';
-import { X, Clock, Receipt, Check, AlertCircle, Camera, Users, Search, Archive } from 'lucide-react';
-import { Mission, ACTIVITY_CATEGORY_LABELS, ActivityCategory } from '@shared/types.js';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { X, Clock, Receipt, Check, AlertCircle, Camera, Users, Search, Archive, Pencil } from 'lucide-react';
+import { Mission, Activity, ACTIVITY_CATEGORY_LABELS, ActivityCategory } from '@shared/types.js';
 import { api } from '../api.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac, mirrorEvidenceToFirestore } from '../utils/localFolderSync.js';
 import { uploadFileToCloudStorage } from '../utils/storageSync.js';
-import { scheduleAutoSyncToFirestore } from '../utils/firestoreSync.js';
+import { scheduleAutoSyncToFirestore, flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 
 interface QuickAddModalProps {
   isOpen: boolean;
@@ -13,7 +13,17 @@ interface QuickAddModalProps {
   onSuccess: () => void;
   defaultMissionId?: string;
   defaultTab?: 'activity' | 'expense' | 'photo';
+  editingActivity?: Activity | null;
 }
+
+const ACTIVITY_QUICK_CHIPS: Array<{ value: ActivityCategory; shortLabel: string; hint?: string }> = [
+  { value: 'etude_documents', shortLabel: 'Étude / Gestion' },
+  { value: 'expertise', shortLabel: 'Expertise' },
+  { value: 'redaction', shortLabel: 'Rédaction' },
+  { value: 'reunion_assureurs', shortLabel: 'Réunion assureurs' },
+  { value: 'reunion_assure', shortLabel: 'Réunion assuré' },
+  { value: 'deplacement', shortLabel: 'Déplacement', hint: 'taux trajet' },
+];
 
 export const QuickAddModal: React.FC<QuickAddModalProps> = ({
   isOpen,
@@ -22,34 +32,23 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
   onSuccess,
   defaultMissionId,
   defaultTab,
+  editingActivity = null,
 }) => {
+  const isEditMode = Boolean(editingActivity);
   const [tab, setTab] = useState<'activity' | 'expense' | 'photo'>(defaultTab || 'activity');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successFeedback, setSuccessFeedback] = useState<string | null>(null);
+  const [sessionEntries, setSessionEntries] = useState<
+    Array<{ id: string; missionCode: string; label: string; hours: number; totalHT: number; date: string }>
+  >([]);
 
-  // Mission search & archive filter (demandé par Valentine : loupe pour chercher p.ex. "728" ou "2020" sans dérouler 250 dossiers)
+  // Mission search & archive filter
   const [missionSearch, setMissionSearch] = useState('');
+  const [showMissionResults, setShowMissionResults] = useState(false);
   const [includeClosedMissions, setIncludeClosedMissions] = useState(false);
 
-  const filteredMissions = useMemo(() => {
-    const q = missionSearch.trim().toLowerCase();
-    return missions.filter(m => {
-      if (!includeClosedMissions && m.status === 'cloture' && m.id !== defaultMissionId) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        m.code.toLowerCase().includes(q) ||
-        m.title.toLowerCase().includes(q) ||
-        (m.insurance_client || '').toLowerCase().includes(q) ||
-        (m.insured_party || '').toLowerCase().includes(q) ||
-        (m.case_reference || '').toLowerCase().includes(q)
-      );
-    });
-  }, [missions, missionSearch, includeClosedMissions, defaultMissionId]);
-
-  // Activity fields (Sans le champ redondant "Libellé / Objet" : la Catégorie génère la ligne de facture, et Observations internes sert de mémo perso)
+  // Activity fields
   const [missionId, setMissionId] = useState(defaultMissionId || (missions[0]?.id || ''));
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
   const [category, setCategory] = useState<ActivityCategory>('etude_documents');
@@ -71,18 +70,112 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
   const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string | null>(null);
   const [photoForReport, setPhotoForReport] = useState(true);
 
+  const wasOpenRef = useRef(false);
+  const lastEditIdRef = useRef<string | null>(null);
+
+  // Normalize legacy activity categories to one of the 6 active chips when editing
+  const normalizeCategory = (raw?: string | null): ActivityCategory => {
+    if (!raw) return 'etude_documents';
+    if (raw === 'analyse' || raw === 'echanges_tel') return 'etude_documents';
+    if (raw === 'visio') return 'reunion_assureurs';
+    if (raw === 'reunion') return 'expertise';
+    return raw as ActivityCategory;
+  };
+
+  // Initialize / fully reset state ONLY when opening the modal (false -> true) or switching edited activity.
+  // NEVER reset missionId when missions/filteredMissions refresh during chaining!
   useEffect(() => {
-    if (isOpen && defaultTab) {
-      setTab(defaultTab);
+    const justOpened = isOpen && !wasOpenRef.current;
+    const switchedEditTarget = isOpen && (editingActivity?.id || null) !== lastEditIdRef.current;
+
+    if (justOpened || switchedEditTarget) {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      setError(null);
+      setSuccessFeedback(null);
+      setMissionSearch('');
+      setShowMissionResults(false);
+      setSessionEntries([]);
+
+      if (editingActivity) {
+        setTab('activity');
+        const targetMission = missions.find(
+          (m) => m.id === editingActivity.mission_id || m.code.toLowerCase() === (editingActivity.mission_code || '').toLowerCase()
+        );
+        setMissionId(targetMission?.id || editingActivity.mission_id);
+        setIncludeClosedMissions(Boolean(targetMission?.status === 'cloture'));
+        setDate(editingActivity.date || todayIso);
+        setCategory(normalizeCategory(editingActivity.category));
+        setHours(String(editingActivity.hours ?? 1));
+        setNotes(editingActivity.notes || '');
+      } else {
+        setTab(defaultTab || 'activity');
+        const preferredMission = defaultMissionId
+          ? missions.find(
+              (m) => m.id === defaultMissionId || m.code.toLowerCase() === defaultMissionId.toLowerCase()
+            )
+          : null;
+        const fallbackActive = missions.find((m) => m.status !== 'cloture') || missions[0];
+        const resolvedId = preferredMission?.id || defaultMissionId || fallbackActive?.id || '';
+        setMissionId(resolvedId);
+        setIncludeClosedMissions(Boolean(preferredMission?.status === 'cloture'));
+        setDate(todayIso);
+        setCategory('etude_documents');
+        setHours('1');
+        setNotes('');
+        // Reset expense & photo fields too so nothing leaks across openings
+        setExpCategory('km');
+        setExpLabel('Frais kilométriques');
+        setExpQty('1');
+        setExpUnitPrice(String(preferredMission?.custom_km_rate || 0.95));
+        setExpVatRate(0);
+        setReceiptFile(null);
+        setPhotoType('constat');
+        setPhotoCaption('');
+        setPhotoFile(null);
+        setPhotoPreviewUrl(null);
+        setPhotoForReport(true);
+      }
     }
-    if (defaultMissionId) {
-      setMissionId(defaultMissionId);
-    } else if (filteredMissions.length > 0 && !filteredMissions.some(m => m.id === missionId)) {
-      setMissionId(filteredMissions[0].id);
-    }
-  }, [isOpen, defaultTab, defaultMissionId, filteredMissions]);
+
+    wasOpenRef.current = isOpen;
+    lastEditIdRef.current = isOpen ? (editingActivity?.id || null) : null;
+  }, [isOpen, defaultTab, defaultMissionId, editingActivity, missions]);
+
+  // Liste complète pour le <select> (jamais filtrée par missionSearch pour éviter tout décalage visuel/valeur)
+  const dropdownMissions = useMemo(() => {
+    return missions.filter((m) => {
+      if (m.id === missionId) return true;
+      if (!includeClosedMissions && m.status === 'cloture') return false;
+      return true;
+    });
+  }, [missions, includeClosedMissions, missionId]);
+
+  // Liste filtrée uniquement pour le menu cliquable sous la barre de recherche
+  const filteredMissions = useMemo(() => {
+    const q = missionSearch.trim().toLowerCase();
+    if (!q) return dropdownMissions;
+    return missions.filter((m) => {
+      if (!includeClosedMissions && m.status === 'cloture' && m.id !== missionId) {
+        return false;
+      }
+      return (
+        m.code.toLowerCase().includes(q) ||
+        m.title.toLowerCase().includes(q) ||
+        (m.insurance_client || '').toLowerCase().includes(q) ||
+        (m.insured_party || '').toLowerCase().includes(q) ||
+        (m.case_reference || '').toLowerCase().includes(q)
+      );
+    });
+  }, [missions, dropdownMissions, missionSearch, includeClosedMissions, missionId]);
 
   if (!isOpen) return null;
+
+  const handleCloseModal = () => {
+    if (sessionEntries.length > 0) {
+      void flushPendingSyncToFirestore();
+    }
+    onClose();
+  };
 
   const selectedMission = missions.find(m => m.id === missionId);
   const hourlyRate =
@@ -154,20 +247,48 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
 
         const autoInvoiceLabel = ACTIVITY_CATEGORY_LABELS[category] || 'Expertise contradictoire';
 
-        await api.addActivity({
-          mission_id: missionId,
-          date,
-          category,
-          label: autoInvoiceLabel,
-          hours: parsedHours,
-          hourly_rate: hourlyRate,
-          notes: notes.trim() || undefined,
-          billable: true,
-        });
+        if (editingActivity) {
+          await api.updateActivity(editingActivity.id, {
+            mission_id: missionId,
+            date,
+            category,
+            label: autoInvoiceLabel,
+            hours: parsedHours,
+            hourly_rate: hourlyRate,
+            notes: notes.trim(),
+          });
+        } else {
+          const added = await api.addActivity({
+            mission_id: missionId,
+            date,
+            category,
+            label: autoInvoiceLabel,
+            hours: parsedHours,
+            hourly_rate: hourlyRate,
+            notes: notes.trim() || undefined,
+            billable: true,
+          });
 
-        if (keepOpen) {
-          setNotes('');
-          setSuccessFeedback(`Pointage de ${parsedHours}h (${autoInvoiceLabel}) enregistré sur ${selectedMission?.code || 'le dossier'} ! Vous pouvez enchaîner sur un autre dossier.`);
+          if (keepOpen) {
+            setSessionEntries((prev) => [
+              {
+                id: added.id || `${Date.now()}`,
+                missionCode: selectedMission?.code || 'Dossier',
+                label: ACTIVITY_QUICK_CHIPS.find((c) => c.value === category)?.shortLabel || autoInvoiceLabel,
+                hours: parsedHours,
+                totalHT: added.total_ht ?? calculatedActivityHT,
+                date,
+              },
+              ...prev,
+            ]);
+            setNotes('');
+            setHours('1');
+            setMissionSearch('');
+            setShowMissionResults(false);
+            setSuccessFeedback(
+              `Pointage de ${parsedHours}h enregistré sur ${selectedMission?.code || 'le dossier'} ! Choisissez le dossier suivant ou fermez.`
+            );
+          }
         }
       } else if (tab === 'expense') {
         if (parsedUnitPrice <= 0) throw new Error("Le montant unitaire doit être supérieur à zéro");
@@ -342,7 +463,10 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
 
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       onSuccess();
-      if (!keepOpen) {
+      if (keepOpen) {
+        scheduleAutoSyncToFirestore(200);
+      } else {
+        void flushPendingSyncToFirestore();
         onClose();
       }
     } catch (err: any) {
@@ -361,7 +485,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
     <div
       onClick={(e) => {
         if (e.target === e.currentTarget) {
-          onClose();
+          handleCloseModal();
         }
       }}
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-150 overflow-y-auto"
@@ -370,60 +494,92 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/50">
           <div className="flex items-center space-x-2">
-            <span className="font-semibold text-slate-800 text-base">Pointage rapide & Frais de mission</span>
+            {isEditMode && <Pencil className="w-4 h-4 text-[#0f3854]" />}
+            <span className="font-semibold text-slate-800 text-base">
+              {isEditMode ? 'Modifier le pointage' : 'Pointage rapide & Frais de mission'}
+            </span>
           </div>
           <button
-            onClick={onClose}
-            className="text-slate-400 hover:text-slate-600 p-1 rounded-md hover:bg-slate-100 transition-colors"
+            type="button"
+            onClick={handleCloseModal}
+            className="text-slate-400 hover:text-slate-600 p-1 rounded-md hover:bg-slate-100 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Tab switch */}
-        <div className="flex bg-slate-100 p-1 mx-5 sm:mx-6 my-3 rounded-xl border border-slate-200/80">
-          <button
-            type="button"
-            onClick={() => { setTab('activity'); setSuccessFeedback(null); }}
-            className={`flex-1 py-2 px-2 text-xs font-bold rounded-lg flex items-center justify-center space-x-1.5 transition-all ${
-              tab === 'activity'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Clock className="w-4 h-4 text-[#0f3854] shrink-0" />
-            <span className="sm:hidden">Temps</span>
-            <span className="hidden sm:inline">Pointage temps</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => { setTab('expense'); setSuccessFeedback(null); }}
-            className={`flex-1 py-2 px-2 text-xs font-bold rounded-lg flex items-center justify-center space-x-1.5 transition-all ${
-              tab === 'expense'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Receipt className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>Frais & Km</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => { setTab('photo'); setSuccessFeedback(null); }}
-            className={`flex-1 py-2 px-2 text-xs font-bold rounded-lg flex items-center justify-center space-x-1.5 transition-all ${
-              tab === 'photo'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Camera className="w-4 h-4 text-sky-600 shrink-0" />
-            <span className="sm:hidden">Photos</span>
-            <span className="hidden sm:inline">Photo terrain</span>
-          </button>
-        </div>
+        {/* Tab switch (hidden in edit mode) */}
+        {!isEditMode && (
+          <div className="flex bg-slate-100 p-1 mx-5 sm:mx-6 my-3 rounded-xl border border-slate-200/80">
+            <button
+              type="button"
+              onClick={() => { setTab('activity'); setSuccessFeedback(null); }}
+              className={`flex-1 py-2 px-2 text-xs font-bold rounded-lg flex items-center justify-center space-x-1.5 transition-all cursor-pointer ${
+                tab === 'activity'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Clock className="w-4 h-4 text-[#0f3854] shrink-0" />
+              <span className="sm:hidden">Temps</span>
+              <span className="hidden sm:inline">Pointage temps</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => { setTab('expense'); setSuccessFeedback(null); }}
+              className={`flex-1 py-2 px-2 text-xs font-bold rounded-lg flex items-center justify-center space-x-1.5 transition-all cursor-pointer ${
+                tab === 'expense'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Receipt className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>Frais & Km</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => { setTab('photo'); setSuccessFeedback(null); }}
+              className={`flex-1 py-2 px-2 text-xs font-bold rounded-lg flex items-center justify-center space-x-1.5 transition-all cursor-pointer ${
+                tab === 'photo'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Camera className="w-4 h-4 text-sky-600 shrink-0" />
+              <span className="sm:hidden">Photos</span>
+              <span className="hidden sm:inline">Photo terrain</span>
+            </button>
+          </div>
+        )}
 
-        {/* Success feedback toast */}
-        {successFeedback && (
+        {/* Session chained entries proof strip */}
+        {sessionEntries.length > 0 && (
+          <div className="mx-5 mt-1 mb-2 p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg space-y-1.5 animate-in fade-in">
+            <div className="flex items-center justify-between text-xs text-emerald-900 font-bold">
+              <span className="inline-flex items-center gap-1.5">
+                <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                {sessionEntries.length} pointage{sessionEntries.length > 1 ? 's' : ''} enregistré{sessionEntries.length > 1 ? 's' : ''} dans cette session
+              </span>
+              <span className="font-mono text-[11px] text-emerald-700">
+                {sessionEntries.reduce((s, e) => s + e.hours, 0).toString().replace('.', ',')} h
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {sessionEntries.slice(0, 6).map((e) => (
+                <span
+                  key={e.id}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-emerald-200 text-[10px] font-medium text-emerald-900"
+                >
+                  <strong className="font-mono">{e.missionCode}</strong>
+                  <span>· {e.hours.toString().replace('.', ',')}h ({e.label})</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Success feedback toast (for non-activity tabs or when sessionEntries empty) */}
+        {successFeedback && sessionEntries.length === 0 && (
           <div className="mx-5 mb-2 p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg flex items-center space-x-2 text-xs text-emerald-800 animate-in fade-in">
             <Check className="w-4 h-4 text-emerald-600 shrink-0" />
             <span className="font-medium">{successFeedback}</span>
@@ -442,7 +598,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
           <div className="space-y-1.5 bg-slate-50/80 p-3 rounded-xl border border-slate-200/80">
             <div className="flex items-center justify-between">
               <label className="block text-xs font-semibold text-slate-800">
-                Dossier / Mission * ({filteredMissions.length} affiché{filteredMissions.length > 1 ? 's' : ''})
+                Dossier / Mission * ({dropdownMissions.length} affiché{dropdownMissions.length > 1 ? 's' : ''})
               </label>
               <label className="inline-flex items-center space-x-1.5 text-[11px] text-slate-500 cursor-pointer hover:text-slate-800">
                 <input
@@ -456,46 +612,75 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
               </label>
             </div>
 
-            {/* Loupe de recherche rapide de dossier */}
+            {/* Loupe de recherche rapide de dossier avec sélection directe au clic */}
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={missionSearch}
+                onFocus={() => setShowMissionResults(true)}
+                onBlur={() => setTimeout(() => setShowMissionResults(false), 160)}
                 onChange={(e) => {
                   const val = e.target.value;
                   setMissionSearch(val);
-                  const q = val.trim().toLowerCase();
-                  if (q) {
-                    const firstMatch = missions.find(
-                      m =>
-                        (includeClosedMissions || m.status !== 'cloture') &&
-                        (m.code.toLowerCase().includes(q) ||
-                          m.title.toLowerCase().includes(q) ||
-                          (m.insurance_client || '').toLowerCase().includes(q))
-                    );
-                    if (firstMatch) setMissionId(firstMatch.id);
-                  }
+                  setShowMissionResults(true);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     if (filteredMissions.length > 0) {
                       setMissionId(filteredMissions[0].id);
+                      setMissionSearch('');
+                      setShowMissionResults(false);
                     }
                   }
                 }}
-                placeholder="Rechercher par n° (ex: 728, 2020), client (Helvetia, AXA) ou affaire..."
+                placeholder="Rechercher par n° (ex: 728, 916), client (Helvetia, AXA) ou affaire..."
                 className="w-full text-xs rounded-lg border-slate-300 pl-8 pr-7 py-1.5 bg-white border focus:border-[#0f3854] focus:ring-[#0f3854]"
               />
               {missionSearch && (
                 <button
                   type="button"
-                  onClick={() => setMissionSearch('')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs"
+                  onClick={() => {
+                    setMissionSearch('');
+                    setShowMissionResults(false);
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs cursor-pointer"
                 >
                   ×
                 </button>
+              )}
+
+              {showMissionResults && missionSearch.trim().length > 0 && (
+                <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-slate-200 rounded-xl shadow-lg max-h-48 overflow-y-auto divide-y divide-slate-100">
+                  {filteredMissions.length === 0 ? (
+                    <div className="px-3 py-2 text-xs text-slate-400">
+                      Aucun dossier pour « {missionSearch} »
+                    </div>
+                  ) : (
+                    filteredMissions.slice(0, 12).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setMissionId(m.id);
+                          setMissionSearch('');
+                          setShowMissionResults(false);
+                        }}
+                        className={`w-full text-left px-3 py-2 hover:bg-sky-50 flex items-center justify-between gap-2 text-xs cursor-pointer ${
+                          m.id === missionId ? 'bg-sky-50/70 font-bold text-[#0f3854]' : 'text-slate-800'
+                        }`}
+                      >
+                        <div className="min-w-0 truncate">
+                          <span className="font-mono font-bold text-[#0f3854] mr-1.5">{m.code}</span>
+                          <span className="truncate">{m.title}</span>
+                        </div>
+                        <span className="text-[10px] text-slate-400 shrink-0">{m.insurance_client}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
               )}
             </div>
 
@@ -510,16 +695,12 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                   🏢 Dépense générale de cabinet (Hors dossier d'expertise)
                 </option>
               )}
-              {filteredMissions.length === 0 ? (
-                <option value="">Aucun dossier trouvé pour « {missionSearch} »</option>
-              ) : (
-                filteredMissions.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.code} — {m.title.length > 48 ? `${m.title.slice(0, 48)}...` : m.title} ({m.insurance_client})
-                    {m.status === 'cloture' ? ' [CLOS]' : ''}
-                  </option>
-                ))
-              )}
+              {dropdownMissions.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.code} — {m.title.length > 48 ? `${m.title.slice(0, 48)}...` : m.title} ({m.insurance_client})
+                  {m.status === 'cloture' ? ' [CLOS]' : ''}
+                </option>
+              ))}
             </select>
 
             {/* Pastilles d'accès rapide aux 3 dossiers récents */}
@@ -571,65 +752,76 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
 
           {tab === 'activity' ? (
             <>
-              {/* Activity Category & Hours */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Catégorie (Ligne de facturation) *
-                  </label>
-                  <select
-                    value={category}
-                    onChange={(e: any) => setCategory(e.target.value)}
-                    className="w-full text-xs rounded-lg border-slate-300 shadow-xs focus:border-[#0f3854] focus:ring-[#0f3854] py-2 px-2.5 bg-white border font-medium text-slate-800"
-                  >
-                    <option value="etude_documents">Étude de documents, analyse, gestion du dossier</option>
-                    <option value="expertise">Expertise</option>
-                    <option value="reunion_assureurs">Réunion avec les assureurs</option>
-                    <option value="reunion_assure">Réunion avec l’assuré</option>
-                    <option value="redaction">Rédaction Expert</option>
-                    <option value="deplacement">Déplacement expert (taux trajet)</option>
-                  </select>
+              {/* One-click Activity Category Chips (fewer clicks!) */}
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Catégorie (Ligne de facturation) *
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                  {ACTIVITY_QUICK_CHIPS.map((chip) => {
+                    const active = category === chip.value;
+                    return (
+                      <button
+                        key={chip.value}
+                        type="button"
+                        onClick={() => setCategory(chip.value)}
+                        className={`px-2.5 py-2 rounded-lg border text-left text-xs font-semibold transition-all cursor-pointer ${
+                          active
+                            ? 'bg-[#0f3854] text-white border-[#0f3854] shadow-2xs'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 hover:border-slate-300'
+                        }`}
+                      >
+                        <span className="block truncate">{chip.shortLabel}</span>
+                        {chip.hint && (
+                          <span className={`block text-[10px] font-normal ${active ? 'text-sky-200' : 'text-slate-400'}`}>
+                            {chip.hint}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
+              </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Durée (heures) *</label>
+              {/* Quick Hours Presets + Numeric input */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-medium text-slate-700">Durée (heures) *</label>
                   <input
                     type="text"
                     value={hours}
                     onChange={(e) => setHours(e.target.value)}
-                    placeholder="ex: 1,5 ou 0,25"
+                    placeholder="ex: 1,5"
                     required
-                    className="w-full text-xs rounded-lg border-slate-300 shadow-xs focus:border-[#0f3854] focus:ring-[#0f3854] py-2 px-2.5 bg-white border font-bold text-slate-900"
+                    className="w-24 text-right text-xs rounded-lg border-slate-300 shadow-xs focus:border-[#0f3854] focus:ring-[#0f3854] py-1.5 px-2.5 bg-white border font-bold text-slate-900"
                   />
                 </div>
-              </div>
-
-              {/* Quick Hours Presets */}
-              <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-                <span className="text-[11px] font-medium shrink-0">Durée rapide :</span>
-                {[
-                  { l: '15m (0,25)', val: '0.25' },
-                  { l: '30m (0,5)', val: '0.5' },
-                  { l: '1h', val: '1' },
-                  { l: '1,5h', val: '1.5' },
-                  { l: '2h', val: '2' },
-                  { l: '3,5h', val: '3.5', title: '1/2 journée' },
-                  { l: '7h', val: '7', title: '1 journée' },
-                ].map((item) => (
-                  <button
-                    key={item.val}
-                    type="button"
-                    title={item.title}
-                    onClick={() => setHours(item.val)}
-                    className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors ${
-                      hours === item.val
-                        ? 'bg-[#0f3854] text-white border-[#0f3854]'
-                        : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
-                    }`}
-                  >
-                    {item.l}
-                  </button>
-                ))}
+                <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+                  {[
+                    { l: '15m', val: '0.25' },
+                    { l: '30m', val: '0.5' },
+                    { l: '45m', val: '0.75' },
+                    { l: '1h', val: '1' },
+                    { l: '1,5h', val: '1.5' },
+                    { l: '2h', val: '2' },
+                    { l: '3,5h', val: '3.5', title: '1/2 journée' },
+                    { l: '7h', val: '7', title: '1 journée' },
+                  ].map((item) => (
+                    <button
+                      key={item.val}
+                      type="button"
+                      title={item.title}
+                      onClick={() => setHours(item.val)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                        hours === item.val
+                          ? 'bg-[#0f3854] text-white border-[#0f3854]'
+                          : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      {item.l}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* Observations internes (seul champ texte libre pour mémoire personnelle, non affiché en détail sur la facture) */}
@@ -861,32 +1053,42 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
 
           {/* Action buttons */}
           <div className="pt-3 border-t border-slate-100 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2.5">
-            <button
-              type="button"
-              onClick={() => executeSubmit(true)}
-              disabled={loading}
-              className="w-full sm:w-auto px-3.5 py-2.5 sm:py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition-colors text-center"
-              title="Enregistre la ligne et garde la fenêtre ouverte pour pointer un autre dossier"
-            >
-              + Enregistrer et enchaîner
-            </button>
+            {!isEditMode ? (
+              <button
+                type="button"
+                onClick={() => executeSubmit(true)}
+                disabled={loading}
+                className="w-full sm:w-auto px-3.5 py-2.5 sm:py-2 rounded-lg border border-sky-200 bg-sky-50 hover:bg-sky-100 text-xs font-bold text-[#0f3854] transition-colors text-center cursor-pointer"
+                title="Enregistre la ligne et garde la fenêtre ouverte pour pointer un autre dossier"
+              >
+                + Enregistrer et enchaîner
+              </button>
+            ) : (
+              <div />
+            )}
 
             <div className="flex items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleCloseModal}
                 disabled={loading}
-                className="flex-1 sm:flex-none px-4 py-2.5 sm:py-2 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors text-center"
+                className="flex-1 sm:flex-none px-4 py-2.5 sm:py-2 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors text-center cursor-pointer"
               >
-                Fermer
+                {sessionEntries.length > 0 ? 'Terminer' : 'Fermer'}
               </button>
               <button
                 type="submit"
                 disabled={loading}
-                className="flex-1 sm:flex-none px-5 py-2.5 sm:py-2 rounded-lg bg-[#0f3854] hover:bg-[#16496d] text-white text-xs font-semibold shadow-xs transition-colors flex items-center justify-center space-x-1.5"
+                className="flex-1 sm:flex-none px-5 py-2.5 sm:py-2 rounded-lg bg-[#0f3854] hover:bg-[#16496d] text-white text-xs font-semibold shadow-xs transition-colors flex items-center justify-center space-x-1.5 cursor-pointer"
               >
                 <Check className="w-4 h-4 shrink-0" />
-                <span>{loading ? "Enregistrement..." : "Enregistrer et fermer"}</span>
+                <span>
+                  {loading
+                    ? 'Enregistrement...'
+                    : isEditMode
+                    ? 'Enregistrer la modification'
+                    : 'Enregistrer et fermer'}
+                </span>
               </button>
             </div>
           </div>

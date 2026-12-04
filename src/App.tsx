@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Camera, Sparkles } from 'lucide-react';
+import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Sparkles, Check, Pencil, Undo2, X } from 'lucide-react';
 import { Header } from './components/Header.js';
+import { RecentMissionsBar } from './components/RecentMissionsBar.js';
+import { QuickCommandPalette } from './components/QuickCommandPalette.js';
 import { TodayView } from './views/TodayView.js';
 import { MissionsView } from './views/MissionsView.js';
 import { MissionDetailView } from './views/MissionDetailView.js';
@@ -11,16 +13,39 @@ import { QuickAddModal } from './components/QuickAddModal.js';
 import { CreateMissionModal } from './components/CreateMissionModal.js';
 import { AIAssistantDrawer } from './components/AIAssistantDrawer.js';
 import { CabinetAuthGate } from './components/CabinetAuthGate.js';
-import { Mission, DashboardSummary, DossierVoletKey } from '@shared/types.js';
+import { Mission, Activity, ActivityCategory, ACTIVITY_CATEGORY_LABELS, DashboardSummary, DossierVoletKey } from '@shared/types.js';
 import { api } from './api.js';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { auth } from './firebase.js';
 import {
   hydrateBackendFromFirestore,
   scheduleAutoSyncToFirestore,
+  flushPendingSyncToFirestore,
   isAuthorizedCabinetEmail,
   subscribeToCabinetWorkspace,
 } from './utils/firestoreSync.js';
+
+const RECENT_MISSIONS_KEY = 'vp_recent_mission_ids';
+const PINNED_MISSIONS_KEY = 'vp_pinned_mission_ids';
+
+function loadStoredIdList(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function getTodayLocalIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<'today' | 'missions' | 'pointages' | 'billing' | 'compta'>('today');
@@ -99,9 +124,89 @@ export function App() {
   const [isQuickAddOpen, setIsQuickAddOpen] = useState(false);
   const [quickAddDefaultMissionId, setQuickAddDefaultMissionId] = useState<string | undefined>(undefined);
   const [quickAddDefaultTab, setQuickAddDefaultTab] = useState<'activity' | 'expense' | 'photo' | undefined>(undefined);
+  const [editingActivity, setEditingActivity] = useState<Activity | null>(null);
   const [isCreateMissionOpen, setIsCreateMissionOpen] = useState(false);
   const [createMissionInitialData, setCreateMissionInitialData] = useState<any>(null);
   const [isAssistantOpen, setIsAssistantOpen] = useState(false);
+
+  // Couche vitesse : Dossiers récents & épinglés + Palette universelle + Pointage flash (+30m / +1h)
+  const [recentMissionIds, setRecentMissionIds] = useState<string[]>(() => loadStoredIdList(RECENT_MISSIONS_KEY));
+  const [pinnedMissionIds, setPinnedMissionIds] = useState<string[]>(() => loadStoredIdList(PINNED_MISSIONS_KEY));
+  const [isPaletteOpen, setIsPaletteOpen] = useState(false);
+  const [pointagesInitialMode, setPointagesInitialMode] = useState<'by_mission' | 'chronological' | 'weekly' | undefined>(undefined);
+  const [pointagesWeeklyTrigger, setPointagesWeeklyTrigger] = useState(0);
+  const [flashingKey, setFlashingKey] = useState<string | null>(null);
+  const [flashToast, setFlashToast] = useState<{
+    activity?: Activity;
+    missionCode: string;
+    categoryShort: string;
+    totalHT: number;
+    undone?: boolean;
+    undoing?: boolean;
+    errorMessage?: string;
+  } | null>(null);
+  const flashToastTimerRef = useRef<number | null>(null);
+
+  const scheduleToastDismiss = (ms = 7000) => {
+    if (flashToastTimerRef.current) {
+      window.clearTimeout(flashToastTimerRef.current);
+    }
+    flashToastTimerRef.current = window.setTimeout(() => {
+      setFlashToast(null);
+      flashToastTimerRef.current = null;
+    }, ms);
+  };
+
+  const pauseToastDismiss = () => {
+    if (flashToastTimerRef.current) {
+      window.clearTimeout(flashToastTimerRef.current);
+      flashToastTimerRef.current = null;
+    }
+  };
+
+  const recordRecentMission = (missionIdOrCode?: string | null) => {
+    if (!missionIdOrCode) return;
+    const target = missionIdOrCode.trim().toLowerCase();
+    const found = missions.find(
+      (m) => m.id.toLowerCase() === target || m.code.toLowerCase() === target
+    );
+    const resolvedId = found ? found.id : missionIdOrCode;
+    setRecentMissionIds((prev) => {
+      const next = [resolvedId, ...prev.filter((id) => id !== resolvedId)].slice(0, 12);
+      try {
+        localStorage.setItem(RECENT_MISSIONS_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  const handleTogglePinMission = (missionId: string) => {
+    setPinnedMissionIds((prev) => {
+      const exists = prev.includes(missionId);
+      const next = exists ? prev.filter((id) => id !== missionId) : [missionId, ...prev].slice(0, 6);
+      try {
+        localStorage.setItem(PINNED_MISSIONS_KEY, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+
+  // Bonus discret Cmd+K / Ctrl+K pour ouvrir la palette rapide (jamais obligatoire — bouton visible dans l'en-tête)
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setIsPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onGlobalKeyDown);
+      if (flashToastTimerRef.current) {
+        window.clearTimeout(flashToastTimerRef.current);
+      }
+    };
+  }, []);
 
   const refreshData = async (triggerCloudSync = false, clearCache = false) => {
     try {
@@ -222,8 +327,16 @@ export function App() {
   }, [missions]);
 
   const handleOpenQuickAdd = (missionId?: string, defaultTab?: 'activity' | 'expense' | 'photo') => {
+    setEditingActivity(null);
     setQuickAddDefaultMissionId(missionId);
     setQuickAddDefaultTab(defaultTab);
+    setIsQuickAddOpen(true);
+  };
+
+  const handleOpenEditActivity = (act: Activity) => {
+    setEditingActivity(act);
+    setQuickAddDefaultMissionId(act.mission_id);
+    setQuickAddDefaultTab('activity');
     setIsQuickAddOpen(true);
   };
 
@@ -235,11 +348,120 @@ export function App() {
       (m.case_reference && m.case_reference.toLowerCase() === target)
     );
     const mId = found ? found.id : codeOrId;
+    recordRecentMission(mId);
     setSelectedMissionId(mId);
     setSelectedMissionVolet(initialVolet);
     setSourceTab(origin || (activeTab === 'missions' ? 'missions' : activeTab as any));
     setActiveTab('missions');
     updateURL('missions', found ? found.code : mId, false, initialVolet);
+  };
+
+  const handleOpenWeeklySheet = () => {
+    setPointagesInitialMode('weekly');
+    setPointagesWeeklyTrigger((n) => n + 1);
+    setActiveTab('pointages');
+    setSelectedMissionId(null);
+    setSelectedMissionVolet(undefined);
+    updateURL('pointages', null);
+  };
+
+  const handleFlashLogHours = async (
+    mission: Mission,
+    hours: number,
+    options?: { category?: ActivityCategory; date?: string; notes?: string }
+  ) => {
+    const lockKey = `${mission.id}:${hours}`;
+    if (flashingKey === lockKey) return;
+    setFlashingKey(lockKey);
+    try {
+      const category: ActivityCategory = options?.category || 'etude_documents';
+      const dateIso = options?.date || getTodayLocalIso();
+      const rate =
+        category === 'deplacement'
+          ? mission.custom_travel_rate || 135
+          : mission.custom_hourly_rate || 190;
+      const label =
+        ACTIVITY_CATEGORY_LABELS[category] ||
+        'Étude de documents, analyse, gestion du dossier';
+
+      const res = await api.addActivity({
+        mission_id: mission.id,
+        date: dateIso,
+        category,
+        label,
+        hours,
+        hourly_rate: rate,
+        notes: options?.notes?.trim() || undefined,
+        billable: true,
+      });
+
+      const createdActivity: Activity = {
+        id: res.id,
+        mission_id: mission.id,
+        mission_code: mission.code,
+        date: dateIso,
+        category,
+        label,
+        hours,
+        hourly_rate: rate,
+        total_ht: res.total_ht,
+        billable: true,
+        status: 'a_facturer',
+        notes: options?.notes?.trim() || undefined,
+        created_at: new Date().toISOString(),
+      };
+
+      const shortCatLabels: Record<string, string> = {
+        etude_documents: 'Étude / Gestion',
+        expertise: 'Expertise',
+        redaction: 'Rédaction',
+        visio: 'Visio / Tél.',
+        deplacement: 'Trajet',
+        reunion_assureurs: 'Réunion assureurs',
+        reunion_assure: 'Réunion assuré',
+      };
+
+      recordRecentMission(mission.id);
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      await refreshData(true, true);
+      void flushPendingSyncToFirestore();
+
+      setFlashToast({
+        activity: createdActivity,
+        missionCode: mission.code,
+        categoryShort: shortCatLabels[category] || 'Étude / Gestion',
+        totalHT: res.total_ht,
+      });
+      scheduleToastDismiss(7000);
+    } catch (err: any) {
+      console.error('Erreur pointage flash :', err);
+      setFlashToast({
+        missionCode: mission.code,
+        categoryShort: '',
+        totalHT: 0,
+        errorMessage: err?.message || "Impossible d'enregistrer ce pointage. Réessayez.",
+      });
+      scheduleToastDismiss(5000);
+    } finally {
+      setFlashingKey(null);
+    }
+  };
+
+  const handleUndoFlashToast = async () => {
+    if (!flashToast || !flashToast.activity || flashToast.undoing || flashToast.undone) return;
+    pauseToastDismiss();
+    setFlashToast((prev) => (prev ? { ...prev, undoing: true } : null));
+    try {
+      await api.deleteActivity(flashToast.activity.id);
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      await refreshData(true, true);
+      void flushPendingSyncToFirestore();
+      setFlashToast((prev) => (prev ? { ...prev, undoing: false, undone: true } : null));
+      scheduleToastDismiss(2500);
+    } catch (err) {
+      console.error('Erreur annulation pointage flash :', err);
+      setFlashToast(null);
+    }
   };
 
   const handleNavigateToBilling = (missionCode?: string) => {
@@ -251,6 +473,9 @@ export function App() {
   };
 
   const handleTabChange = (tab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta') => {
+    if (tab !== 'pointages') {
+      setPointagesInitialMode(undefined);
+    }
     setActiveTab(tab);
     if (tab !== 'missions') {
       setSelectedMissionId(null);
@@ -305,11 +530,25 @@ export function App() {
       <Header
         activeTab={activeTab}
         setActiveTab={handleTabChange}
-        onOpenQuickAdd={() => handleOpenQuickAdd()}
+        onOpenQuickAdd={() => handleOpenQuickAdd(activeTab === 'missions' && selectedMissionId ? selectedMissionId : undefined)}
         onOpenAssistant={() => setIsAssistantOpen(true)}
+        onOpenPalette={() => setIsPaletteOpen(true)}
         onCloudDataChanged={() => refreshData(false, true)}
         urgentCount={summary?.urgent_actions?.length || 0}
         unbilledTotal={summary?.total_unbilled_ht || 0}
+      />
+
+      {/* Barre visuelle « Mes dossiers récents & épinglés » (1 clic souris) */}
+      <RecentMissionsBar
+        missions={missions}
+        recentMissionIds={recentMissionIds}
+        pinnedMissionIds={pinnedMissionIds}
+        activeMissionId={selectedMissionId}
+        activeTab={activeTab}
+        onSelectMission={(m) => handleNavigateToMission(m.id)}
+        onTogglePin={handleTogglePinMission}
+        onOpenWeeklySheet={handleOpenWeeklySheet}
+        onOpenPalette={() => setIsPaletteOpen(true)}
       />
 
       <main className="flex-1 p-3 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto pb-28 md:pb-20">
@@ -325,6 +564,8 @@ export function App() {
             onNavigateToCompta={() => handleTabChange('compta')}
             onOpenCreateMission={() => setIsCreateMissionOpen(true)}
             onRefreshData={() => refreshData(true)}
+            onFlashLogHours={handleFlashLogHours}
+            flashingKey={flashingKey}
           />
         )}
 
@@ -340,6 +581,7 @@ export function App() {
                 );
                 const finalId = target ? target.id : newIdOrCode;
                 const finalCode = target ? target.code : newIdOrCode;
+                recordRecentMission(finalId);
                 if (volet) setSelectedMissionVolet(volet);
                 setSelectedMissionId(finalId);
                 updateURL('missions', finalCode, undefined, volet || selectedMissionVolet);
@@ -359,21 +601,27 @@ export function App() {
               }}
               onBack={handleBackFromMission}
               onOpenQuickAdd={(mId, tab) => handleOpenQuickAdd(mId, tab)}
+              onEditActivity={handleOpenEditActivity}
               onPrepareBilling={(mId) => {
                 const m = missions.find(x => x.id === mId) || missionsCache[mId];
                 handleNavigateToBilling(m?.code);
               }}
+              onFlashLogHours={handleFlashLogHours}
+              flashingKey={flashingKey}
             />
           ) : (
             <MissionsView
               missions={missions}
               onSelectMission={(m) => {
+                recordRecentMission(m.id);
                 setSelectedMissionId(m.id);
                 setSelectedMissionVolet(undefined);
                 setSourceTab('missions');
                 updateURL('missions', m.code);
               }}
               onOpenCreateMission={() => setIsCreateMissionOpen(true)}
+              onFlashLogHours={handleFlashLogHours}
+              flashingKey={flashingKey}
             />
           )
         )}
@@ -382,9 +630,13 @@ export function App() {
           <PointagesView
             missions={missions}
             refreshTrigger={dataRevision}
+            initialViewMode={pointagesInitialMode}
+            weeklyTrigger={pointagesWeeklyTrigger}
+            recentMissionIds={[...pinnedMissionIds, ...recentMissionIds]}
             onNavigateToMission={(code) => handleNavigateToMission(code, 'pointages')}
             onNavigateToBilling={handleNavigateToBilling}
             onOpenQuickAdd={(mId) => handleOpenQuickAdd(mId, 'activity')}
+            onEditActivity={handleOpenEditActivity}
             onOpenAssistant={() => setIsAssistantOpen(true)}
             onDataChanged={() => refreshData(true, true)}
           />
@@ -438,7 +690,7 @@ export function App() {
         {/* Central Floating Quick Action Button for Mobile / Field */}
         <button
           type="button"
-          onClick={() => handleOpenQuickAdd()}
+          onClick={() => handleOpenQuickAdd(activeTab === 'missions' && selectedMissionId ? selectedMissionId : undefined)}
           className="flex flex-col items-center justify-center -mt-5"
           title="Pointage flash & Photo terrain"
         >
@@ -517,28 +769,132 @@ export function App() {
       {/* Quick Add Modal */}
       <QuickAddModal
         isOpen={isQuickAddOpen}
-        onClose={() => setIsQuickAddOpen(false)}
+        onClose={() => {
+          setIsQuickAddOpen(false);
+          setEditingActivity(null);
+        }}
         missions={missions}
         defaultMissionId={quickAddDefaultMissionId}
         defaultTab={quickAddDefaultTab}
-        onSuccess={() => refreshData(true)}
+        editingActivity={editingActivity}
+        onSuccess={() => refreshData(true, true)}
       />
 
       {/* Create Mission Modal */}
       <CreateMissionModal
         isOpen={isCreateMissionOpen}
+        missions={missions}
         initialValues={createMissionInitialData}
         onClose={() => {
           setIsCreateMissionOpen(false);
           setCreateMissionInitialData(null);
         }}
         onSuccess={(newId) => {
-          refreshData(true);
+          recordRecentMission(newId);
+          refreshData(true, true);
           setSelectedMissionId(newId);
           setActiveTab('missions');
           setCreateMissionInitialData(null);
         }}
       />
+
+      {/* Palette universelle « Aller à / Pointer vite » (souris-d'abord + ⌘K bonus) */}
+      <QuickCommandPalette
+        isOpen={isPaletteOpen}
+        onClose={() => setIsPaletteOpen(false)}
+        missions={missions}
+        recentMissionIds={recentMissionIds}
+        pinnedMissionIds={pinnedMissionIds}
+        onTogglePin={handleTogglePinMission}
+        onSelectMission={(m) => handleNavigateToMission(m.id)}
+        onOpenQuickAddForMission={(mId) => handleOpenQuickAdd(mId, 'activity')}
+        onFlashLogHours={handleFlashLogHours}
+        onOpenWeeklySheet={handleOpenWeeklySheet}
+        onOpenCreateMission={() => setIsCreateMissionOpen(true)}
+        onNavigateToBilling={() => handleNavigateToBilling()}
+        onNavigateToCompta={() => handleTabChange('compta')}
+      />
+
+      {/* Toast non-bloquant après pointage flash (+30m / +1h / 1 ligne) avec Annuler & Modifier */}
+      {flashToast && (
+        <div
+          onMouseEnter={pauseToastDismiss}
+          onMouseLeave={() => scheduleToastDismiss(4000)}
+          className="fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] max-w-xl"
+        >
+          <div className="bg-slate-900 text-white rounded-2xl shadow-2xl border border-slate-700 px-4 py-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
+            {flashToast.errorMessage ? (
+              <div className="flex items-center justify-between gap-3 w-full text-xs font-semibold text-rose-200">
+                <span>Erreur ({flashToast.missionCode}) : {flashToast.errorMessage}</span>
+                <button
+                  type="button"
+                  onClick={() => setFlashToast(null)}
+                  className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : flashToast.undone ? (
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                <Undo2 className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Pointage annulé et retiré du dossier {flashToast.missionCode}.</span>
+              </div>
+            ) : flashToast.activity ? (
+              <>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-7 h-7 rounded-full bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center shrink-0">
+                    <Check className="w-4 h-4 text-emerald-400" />
+                  </div>
+                  <div className="min-w-0 text-xs">
+                    <div className="font-bold text-white truncate">
+                      +{String(flashToast.activity.hours).replace('.', ',')} h pointées sur{' '}
+                      <span className="font-mono text-sky-300">{flashToast.missionCode}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-300 truncate">
+                      {flashToast.categoryShort} ·{' '}
+                      <span className="font-mono tabular-nums text-emerald-300 font-semibold">
+                        {flashToast.totalHT.toLocaleString('fr-FR', { minimumFractionDigits: 2 })} € HT
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const act = flashToast.activity!;
+                      setFlashToast(null);
+                      handleOpenEditActivity(act);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Modifier</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={flashToast.undoing}
+                    onClick={handleUndoFlashToast}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/30 text-rose-200 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Undo2 className="w-3 h-3" />
+                    <span>{flashToast.undoing ? '…' : 'Annuler'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFlashToast(null)}
+                    className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                    title="Fermer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

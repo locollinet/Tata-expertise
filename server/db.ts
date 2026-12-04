@@ -318,6 +318,15 @@ export function initDatabase() {
       active INTEGER NOT NULL DEFAULT 1,
       comment TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS client_directory (
+      id TEXT PRIMARY KEY,
+      name TEXT UNIQUE NOT NULL,
+      billing_address TEXT DEFAULT '',
+      default_contact TEXT DEFAULT '',
+      insurer_company TEXT DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Safe incremental schema migrations
@@ -359,6 +368,7 @@ export function initDatabase() {
     "ALTER TABLE documents ADD COLUMN source_origin TEXT DEFAULT ''",
     "ALTER TABLE attendees ADD COLUMN meeting_label TEXT DEFAULT ''",
     "ALTER TABLE attendees ADD COLUMN meeting_date TEXT DEFAULT ''",
+    "ALTER TABLE missions ADD COLUMN assigned_to TEXT DEFAULT 'Valentine'",
   ];
 
   for (const stmt of alterStatements) {

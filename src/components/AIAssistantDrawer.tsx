@@ -363,10 +363,12 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       if (/\b(quel|quels|quelle|quelles|combien|tableau|liste|lister|r[eé]cap|r[eé]sum[eé]|dernier|derni[eè]re|derniers|historique|affiche|montre|donne|fais-moi\s+le\s+point|o[uù]\s+(?:en\s+est|j[' ]?en\s+suis))\b/i.test(t)) {
         return false;
       }
-      const hasActionVerb = /\b(pointe|pointer|ajoute|ajouter|rajoute|rajouter|enregistre|enregistrer|saisis|saisir|note|noter|mets|mettre|cr[eé]e|cr[eé]er|inscris|inscrire)\b/i.test(t);
+      const hasActionVerb = /\b(pointe|pointer|ajoute|ajouter|rajoute|rajouter|enregistre|enregistrer|saisis|saisir|note|noter|mets|mettre|cr[eé]e|cr[eé]er|inscris|inscrire)\b/i.test(t)
+        || /\bj[' ]?ai\s+(?:pass[eé]|travaill[eé]|fait|boss[eé]|eu|point[eé])\b/i.test(t);
       const hasHoursOrPointage = /\b(\d+(?:[.,]\d+)?\s*(?:h(?:\d{2})?|heures?|min|minutes?|mn)|demi[- ]?heure|quart\s+d[' ]?heure|pointage|vacation)\b/i.test(t);
       const hasMissionCodeHint = /\b(?:vp|sd)?20\d{2}[a-z0-9-]{2,8}\b/i.test(t) || /\b(?:bf|er|tt)\d{2}\b/i.test(t);
-      return (hasActionVerb && hasHoursOrPointage) || (hasMissionCodeHint && hasHoursOrPointage);
+      const hasSurDossierHint = /\bsur\s+(?:le\s+dossier\s+)?[a-z0-9]/i.test(t);
+      return (hasActionVerb && hasHoursOrPointage) || (hasMissionCodeHint && hasHoursOrPointage) || (hasHoursOrPointage && hasSurDossierHint);
     };
 
     try {

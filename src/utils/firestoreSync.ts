@@ -41,6 +41,7 @@ export interface CabinetStatePayload {
   registered_mails?: Record<string, any>[];
   documents?: Record<string, any>[];
   photos?: Record<string, any>[];
+  client_directory?: Record<string, any>[];
 }
 
 export interface FirestoreCabinetStatus {
@@ -61,6 +62,8 @@ const SCHEMA_VERSION = 2;
 let knownCabinetCloudReady = false;
 let lastHydratedCloudUpdatedAt: string | null = null;
 let isPushingToCloud = false;
+let needsRepushAfterCurrent = false;
+let localMutationSeq = 0;
 
 export type CloudSyncActivityState = 'idle' | 'syncing' | 'synced' | 'error';
 
@@ -159,6 +162,7 @@ async function readChunksFromWorkspace(
     registered_mails: byOpTable('registered_mails'),
     documents: byOpTable('documents'),
     photos: byOpTable('photos'),
+    client_directory: byOpTable('client_directory'),
   };
 }
 
@@ -294,6 +298,7 @@ export async function pushCabinetStateToFirestore(
     ...(payload.registered_mails || []).map((r) => ({ __table: 'registered_mails', ...r })),
     ...(payload.documents || []).map((r) => ({ __table: 'documents', ...r })),
     ...(payload.photos || []).map((r) => ({ __table: 'photos', ...r })),
+    ...(payload.client_directory || []).map((r) => ({ __table: 'client_directory', ...r })),
   ];
 
   const chunkSpecs: Array<{
@@ -342,20 +347,10 @@ export async function pushCabinetStateToFirestore(
       ? existingWs.data().chunkIds
       : [];
 
-    const wsBatch = writeBatch(db);
-    if (existingWs.exists()) {
-      wsBatch.update(wsRef, {
-        cabinetName: 'VP EXPERTISE',
-        totalMissions: missions.length,
-        totalInvoices: invoices.length,
-        totalAccountingEntries: accountingEntries.length,
-        totalReportDrafts: reportDrafts.length,
-        chunkIds,
-        schemaVersion: SCHEMA_VERSION,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      wsBatch.set(wsRef, {
+    // First-time workspace creation must create parent doc before subcollection chunks (firestore.rules exists() check)
+    if (!existingWs.exists()) {
+      const createBatch = writeBatch(db);
+      createBatch.set(wsRef, {
         ownerId: uid,
         cabinetName: 'VP EXPERTISE',
         totalMissions: missions.length,
@@ -367,9 +362,10 @@ export async function pushCabinetStateToFirestore(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      await createBatch.commit();
     }
-    await wsBatch.commit();
 
+    // Write dataset chunks BEFORE bumping workspace updatedAt so listeners never read stale chunks
     const specBatches = chunkArray(chunkSpecs, 8);
     for (const group of specBatches) {
       const batch = writeBatch(db);
@@ -397,6 +393,22 @@ export async function pushCabinetStateToFirestore(
       await delBatch.commit();
     }
 
+    // Bump workspace updatedAt LAST so other devices only hydrate once all chunks are committed
+    if (existingWs.exists()) {
+      const wsBatch = writeBatch(db);
+      wsBatch.update(wsRef, {
+        cabinetName: 'VP EXPERTISE',
+        totalMissions: missions.length,
+        totalInvoices: invoices.length,
+        totalAccountingEntries: accountingEntries.length,
+        totalReportDrafts: reportDrafts.length,
+        chunkIds,
+        schemaVersion: SCHEMA_VERSION,
+        updatedAt: serverTimestamp(),
+      });
+      await wsBatch.commit();
+    }
+
     // Capture exact server timestamp so our real-time onSnapshot listener knows this update came from us
     try {
       const committedSnap = await getDoc(wsRef);
@@ -415,6 +427,10 @@ export async function pushCabinetStateToFirestore(
     handleFirestoreError(err, OperationType.WRITE, wsPath);
   } finally {
     isPushingToCloud = false;
+    if (needsRepushAfterCurrent) {
+      needsRepushAfterCurrent = false;
+      scheduleAutoSyncToFirestore(150);
+    }
   }
 
   knownCabinetCloudReady = true;
@@ -473,14 +489,27 @@ export async function loadCabinetStateFromFirestore(): Promise<{
   return null;
 }
 
-export async function hydrateBackendFromFirestore(force = false): Promise<{
+export async function hydrateBackendFromFirestore(
+  force = false,
+  abortIfLocalMutation = false
+): Promise<{
   hydrated: boolean;
   missionsCount: number;
   invoicesCount: number;
 }> {
+  const startMutationSeq = localMutationSeq;
   const cloud = await loadCabinetStateFromFirestore();
   if (!cloud || cloud.payload.missions.length === 0) {
     return { hydrated: false, missionsCount: 0, invoicesCount: 0 };
+  }
+
+  // CRITICAL: If Valentine saved anything locally while chunks were downloading, abort remote overwrite!
+  if (abortIfLocalMutation && (hasPendingLocalPush() || localMutationSeq !== startMutationSeq)) {
+    return {
+      hydrated: false,
+      missionsCount: cloud.payload.missions.length,
+      invoicesCount: cloud.payload.invoices.length,
+    };
   }
 
   if (!force && lastHydratedCloudUpdatedAt && cloud.updatedAt && lastHydratedCloudUpdatedAt === cloud.updatedAt) {
@@ -513,36 +542,66 @@ export async function hydrateBackendFromFirestore(force = false): Promise<{
 
 let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
-export function scheduleAutoSyncToFirestore(delayMs = 2000): void {
+function hasPendingLocalPush(): boolean {
+  return autoSyncTimer !== null || isPushingToCloud || needsRepushAfterCurrent;
+}
+
+async function runAutoSyncPush(): Promise<void> {
+  if (isPushingToCloud) {
+    needsRepushAfterCurrent = true;
+    return;
+  }
+  try {
+    if (!knownCabinetCloudReady) {
+      const status = await getFirestoreCabinetStatus();
+      if (!status.authorized || !status.hasCloudData) {
+        emitCloudSyncActivity('idle');
+        return;
+      }
+    }
+    await pushCabinetStateToFirestore();
+  } catch (err: any) {
+    console.warn('[Firestore AutoSync] Synchronisation différée ignorée :', err);
+    if (String(err?.message || '').includes('Protection anti-écrasement')) {
+      try {
+        const recovered = await hydrateBackendFromFirestore(true);
+        emitCloudSyncActivity('synced');
+        if (recovered.hydrated && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('vp-cloud-rehydrated'));
+        }
+      } catch {
+        emitCloudSyncActivity('error');
+      }
+    }
+  }
+}
+
+export function scheduleAutoSyncToFirestore(delayMs = 600): void {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) return;
+  localMutationSeq += 1;
+  if (isPushingToCloud) {
+    needsRepushAfterCurrent = true;
+    emitCloudSyncActivity('syncing');
+    return;
+  }
   if (autoSyncTimer) clearTimeout(autoSyncTimer);
   emitCloudSyncActivity('syncing');
   autoSyncTimer = setTimeout(async () => {
-    try {
-      if (!knownCabinetCloudReady) {
-        const status = await getFirestoreCabinetStatus();
-        if (!status.authorized || !status.hasCloudData) {
-          emitCloudSyncActivity('idle');
-          return;
-        }
-      }
-      await pushCabinetStateToFirestore();
-    } catch (err: any) {
-      console.warn('[Firestore AutoSync] Synchronisation différée ignorée :', err);
-      if (String(err?.message || '').includes('Protection anti-écrasement')) {
-        try {
-          const recovered = await hydrateBackendFromFirestore(true);
-          emitCloudSyncActivity('synced');
-          if (recovered.hydrated && typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('vp-cloud-rehydrated'));
-          }
-        } catch {
-          emitCloudSyncActivity('error');
-        }
-      }
-    }
+    autoSyncTimer = null;
+    await runAutoSyncPush();
   }, delayMs);
+}
+
+export async function flushPendingSyncToFirestore(): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) return;
+  localMutationSeq += 1;
+  if (autoSyncTimer) {
+    clearTimeout(autoSyncTimer);
+    autoSyncTimer = null;
+  }
+  await runAutoSyncPush();
 }
 
 /**
@@ -560,10 +619,20 @@ export function subscribeToCabinetWorkspace(onRemoteHydrated: () => void): () =>
   const wsRef = doc(db, 'workspaces', CABINET_WORKSPACE_ID);
   let hydratingFromSnapshot = false;
 
-  return onSnapshot(
+  const handleVisibilityFlush = () => {
+    if (document.visibilityState === 'hidden' && autoSyncTimer) {
+      void flushPendingSyncToFirestore();
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityFlush);
+  }
+
+  const unsubSnapshot = onSnapshot(
     wsRef,
     async (snap) => {
-      if (!snap.exists() || isPushingToCloud || hydratingFromSnapshot) return;
+      // CRITICAL: Never overwrite local SQLite with a remote snapshot while local changes are pending/pushing
+      if (!snap.exists() || hasPendingLocalPush() || hydratingFromSnapshot) return;
       if (snap.metadata.hasPendingWrites) return;
 
       const remoteUpdatedAt = formatUpdatedAt(snap.data()?.updatedAt);
@@ -577,7 +646,9 @@ export function subscribeToCabinetWorkspace(onRemoteHydrated: () => void): () =>
       hydratingFromSnapshot = true;
       emitCloudSyncActivity('syncing');
       try {
-        const res = await hydrateBackendFromFirestore(true);
+        // Re-check before applying remote state in case a local write started while awaiting
+        if (hasPendingLocalPush()) return;
+        const res = await hydrateBackendFromFirestore(true, true);
         if (res.hydrated) {
           onRemoteHydrated();
         }
@@ -615,4 +686,11 @@ export function subscribeToCabinetWorkspace(onRemoteHydrated: () => void): () =>
       }
     }
   );
+
+  return () => {
+    unsubSnapshot();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityFlush);
+    }
+  };
 }

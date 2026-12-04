@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Cloud, CloudOff, LogOut, CheckCircle2, Sparkles, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2 } from 'lucide-react';
+import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Cloud, CloudOff, LogOut, CheckCircle2, Sparkles, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2, Search } from 'lucide-react';
 import {
   auth,
   logOut,
@@ -27,6 +27,7 @@ interface HeaderProps {
   setActiveTab: (tab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta') => void;
   onOpenQuickAdd: () => void;
   onOpenAssistant: () => void;
+  onOpenPalette?: () => void;
   onCloudDataChanged?: () => void;
   urgentCount?: number;
   unbilledTotal?: number;
@@ -37,6 +38,7 @@ export const Header: React.FC<HeaderProps> = ({
   setActiveTab,
   onOpenQuickAdd,
   onOpenAssistant,
+  onOpenPalette,
   onCloudDataChanged,
   urgentCount = 0,
 }) => {
@@ -273,8 +275,19 @@ export const Header: React.FC<HeaderProps> = ({
             })}
           </nav>
 
-          {/* Right Actions: Mac Sync Status + Auth + Quick Add */}
+          {/* Right Actions: Quick Jump/Search + Mac Sync Status + Auth + Quick Add */}
           <div className="flex items-center gap-1.5 lg:gap-2 shrink-0">
+            {onOpenPalette && (
+              <button
+                type="button"
+                onClick={onOpenPalette}
+                className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200/80 text-slate-700 border border-slate-200 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                title="Rechercher un dossier ou pointer rapidement en 1 ligne (raccourci bonus ⌘K)"
+              >
+                <Search className="w-3.5 h-3.5 text-[#0f3854] shrink-0" />
+                <span className="hidden sm:inline">Aller à…</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleToggleMacSync}

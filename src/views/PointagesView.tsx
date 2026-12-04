@@ -8,14 +8,20 @@ import {
   Receipt,
   FolderOpen,
   Trash2,
+  Pencil,
   Mic,
   Calendar,
   List,
   Layers,
   AlertCircle,
+  Check,
+  Zap,
+  CalendarRange,
 } from 'lucide-react';
-import { Activity, Mission } from '@shared/types.js';
+import { Activity, ActivityCategory, ACTIVITY_CATEGORY_LABELS, Mission } from '@shared/types.js';
 import { api } from '../api.js';
+import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
+import { WeeklyTimesheetGrid } from '../components/WeeklyTimesheetGrid.js';
 
 interface EnrichedActivity extends Activity {
   mission_title?: string;
@@ -30,9 +36,13 @@ interface EnrichedActivity extends Activity {
 interface PointagesViewProps {
   missions: Mission[];
   refreshTrigger?: number;
+  initialViewMode?: 'by_mission' | 'chronological' | 'weekly';
+  weeklyTrigger?: number;
+  recentMissionIds?: string[];
   onNavigateToMission: (codeOrId: string) => void;
   onNavigateToBilling: (missionCode: string) => void;
   onOpenQuickAdd: (missionId?: string) => void;
+  onEditActivity: (act: Activity) => void;
   onOpenAssistant: () => void;
   onDataChanged: () => void;
 }
@@ -80,9 +90,13 @@ function formatEurFr(v: number): string {
 export const PointagesView: React.FC<PointagesViewProps> = ({
   missions,
   refreshTrigger = 0,
+  initialViewMode,
+  weeklyTrigger = 0,
+  recentMissionIds = [],
   onNavigateToMission,
   onNavigateToBilling,
   onOpenQuickAdd,
+  onEditActivity,
   onOpenAssistant,
   onDataChanged,
 }) => {
@@ -90,13 +104,100 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [viewMode, setViewMode] = useState<'by_mission' | 'chronological'>('by_mission');
+  const [viewMode, setViewMode] = useState<'by_mission' | 'chronological' | 'weekly'>(initialViewMode || 'by_mission');
+
+  useEffect(() => {
+    if (weeklyTrigger > 0) {
+      setViewMode('weekly');
+    } else if (initialViewMode) {
+      setViewMode(initialViewMode);
+    }
+  }, [initialViewMode, weeklyTrigger]);
   const [statusFilter, setStatusFilter] = useState<'a_facturer' | 'all'>('a_facturer');
   const [periodFilter, setPeriodFilter] = useState<'all' | '30d' | '2026' | 'reste2025'>('all');
   const [sortBy, setSortBy] = useState<'last_date' | 'total_ht' | 'hours' | 'code'>('last_date');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedCodes, setExpandedCodes] = useState<Record<string, boolean>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Barre "Pointage express" (enchaîner des pointages en 2-3 clics sans ouvrir de fenêtre)
+  const [expressMissionId, setExpressMissionId] = useState<string>('');
+  const [expressMissionQuery, setExpressMissionQuery] = useState<string>('');
+  const [showExpressDropdown, setShowExpressDropdown] = useState(false);
+  const [expressCategory, setExpressCategory] = useState<ActivityCategory>('etude_documents');
+  const [expressHours, setExpressHours] = useState<string>('1');
+  const [expressDate, setExpressDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [expressNotes, setExpressNotes] = useState<string>('');
+  const [expressSaving, setExpressSaving] = useState(false);
+  const [expressToast, setExpressToast] = useState<string | null>(null);
+
+  const activeMissions = useMemo(
+    () => missions.filter((m) => m.status !== 'cloture'),
+    [missions]
+  );
+
+  const expressFilteredMissions = useMemo(() => {
+    const q = expressMissionQuery.trim().toLowerCase();
+    const pool = q ? missions : activeMissions;
+    if (!q) return pool.slice(0, 15);
+    return pool
+      .filter(
+        (m) =>
+          m.code.toLowerCase().includes(q) ||
+          m.title.toLowerCase().includes(q) ||
+          (m.insurance_client || '').toLowerCase().includes(q) ||
+          (m.insured_party || '').toLowerCase().includes(q)
+      )
+      .slice(0, 15);
+  }, [missions, activeMissions, expressMissionQuery]);
+
+  const expressSelectedMission = useMemo(
+    () => missions.find((m) => m.id === expressMissionId) || null,
+    [missions, expressMissionId]
+  );
+
+  const handleExpressSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const parsedH = parseFloat(expressHours.replace(',', '.')) || 0;
+    if (!expressMissionId) {
+      setError('Choisissez un dossier dans la barre de pointage express.');
+      return;
+    }
+    if (parsedH <= 0) {
+      setError("La durée doit être supérieure à 0.");
+      return;
+    }
+    setExpressSaving(true);
+    try {
+      const target = missions.find((m) => m.id === expressMissionId);
+      const rate =
+        expressCategory === 'deplacement'
+          ? target?.custom_travel_rate || 135
+          : target?.custom_hourly_rate || 190;
+      await api.addActivity({
+        mission_id: expressMissionId,
+        date: expressDate,
+        category: expressCategory,
+        label: ACTIVITY_CATEGORY_LABELS[expressCategory] || 'Étude de documents, analyse, gestion du dossier',
+        hours: parsedH,
+        hourly_rate: rate,
+        notes: expressNotes.trim() || undefined,
+        billable: true,
+      });
+      setExpressNotes('');
+      setExpressToast(`✓ ${formatHoursFr(parsedH)} h pointées sur ${target?.code || 'le dossier'}`);
+      setTimeout(() => setExpressToast(null), 3500);
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      await loadActivities();
+      onDataChanged();
+      void flushPendingSyncToFirestore();
+    } catch (err: any) {
+      setError(err?.message || "Erreur lors de l'enregistrement du pointage.");
+    } finally {
+      setExpressSaving(false);
+    }
+  };
 
   const loadActivities = async () => {
     try {
@@ -375,11 +476,164 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
         </div>
       </div>
 
+      {/* Barre de Pointage Express (enchaînement ultra-rapide sans ouvrir de fenêtre) */}
+      <form
+        onSubmit={handleExpressSubmit}
+        className="bg-white rounded-2xl border border-[#0f3854]/20 p-3.5 shadow-2xs space-y-2.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#0f3854]">
+            <Zap className="w-3.5 h-3.5 text-amber-500" />
+            <span>Pointage express — enchaîner en 2 clics</span>
+          </div>
+          {expressToast && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold animate-in fade-in">
+              <Check className="w-3 h-3" />
+              {expressToast}
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+          {/* Searchable Dossier Picker */}
+          <div className="relative md:col-span-4">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={
+                showExpressDropdown
+                  ? expressMissionQuery
+                  : expressSelectedMission
+                  ? `${expressSelectedMission.code} — ${expressSelectedMission.title}`
+                  : expressMissionQuery
+              }
+              onFocus={() => {
+                setShowExpressDropdown(true);
+                setExpressMissionQuery('');
+              }}
+              onBlur={() => setTimeout(() => setShowExpressDropdown(false), 160)}
+              onChange={(e) => {
+                setExpressMissionQuery(e.target.value);
+                setShowExpressDropdown(true);
+              }}
+              placeholder="Choisir un dossier (tapez n° ou client)..."
+              className="w-full pl-8 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:bg-white focus:border-[#0f3854] font-semibold text-slate-900"
+            />
+            {showExpressDropdown && (
+              <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-slate-200 rounded-xl shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-100">
+                {expressFilteredMissions.length === 0 ? (
+                  <div className="px-3 py-2 text-xs text-slate-400">Aucun dossier trouvé</div>
+                ) : (
+                  expressFilteredMissions.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        setExpressMissionId(m.id);
+                        setExpressMissionQuery('');
+                        setShowExpressDropdown(false);
+                      }}
+                      className={`w-full text-left px-3 py-2 hover:bg-sky-50 flex items-center justify-between gap-2 text-xs cursor-pointer ${
+                        m.id === expressMissionId ? 'bg-sky-50 font-bold text-[#0f3854]' : 'text-slate-800'
+                      }`}
+                    >
+                      <span className="truncate">
+                        <strong className="font-mono text-[#0f3854] mr-1.5">{m.code}</strong>
+                        {m.title}
+                      </span>
+                      <span className="text-[10px] text-slate-400 shrink-0">{m.insurance_client}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Catégorie */}
+          <div className="md:col-span-2">
+            <select
+              value={expressCategory}
+              onChange={(e) => setExpressCategory(e.target.value as ActivityCategory)}
+              className="w-full py-2 px-2.5 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl text-slate-800 focus:bg-white focus:border-[#0f3854]"
+            >
+              <option value="etude_documents">Étude / Gestion</option>
+              <option value="expertise">Expertise</option>
+              <option value="redaction">Rédaction</option>
+              <option value="reunion_assureurs">Réunion assureurs</option>
+              <option value="reunion_assure">Réunion assuré</option>
+              <option value="deplacement">Déplacement (trajet)</option>
+            </select>
+          </div>
+
+          {/* Heures rapides + champ */}
+          <div className="md:col-span-2 flex items-center gap-1">
+            {['0.5', '1', '1.5', '2'].map((h) => (
+              <button
+                key={h}
+                type="button"
+                onClick={() => setExpressHours(h)}
+                className={`px-1.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                  expressHours === h
+                    ? 'bg-[#0f3854] text-white border-[#0f3854]'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {h.replace('.', ',')}h
+              </button>
+            ))}
+            <input
+              type="text"
+              value={expressHours}
+              onChange={(e) => setExpressHours(e.target.value)}
+              title="Durée en heures"
+              className="w-12 text-center py-1.5 px-1 text-xs font-bold bg-white border border-slate-200 rounded-lg text-slate-900"
+            />
+          </div>
+
+          {/* Date + Mémo + Submit */}
+          <div className="md:col-span-4 flex items-center gap-1.5">
+            <input
+              type="date"
+              value={expressDate}
+              onChange={(e) => setExpressDate(e.target.value)}
+              className="py-2 px-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-700 w-32 shrink-0"
+            />
+            <input
+              type="text"
+              value={expressNotes}
+              onChange={(e) => setExpressNotes(e.target.value)}
+              placeholder="Mémo (facultatif)"
+              className="flex-1 min-w-0 py-2 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-800 focus:bg-white focus:border-[#0f3854]"
+            />
+            <button
+              type="submit"
+              disabled={expressSaving}
+              className="px-3.5 py-2 rounded-xl bg-[#0f3854] hover:bg-[#16496d] text-white text-xs font-bold shadow-xs transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              {expressSaving ? '...' : '+ Pointer'}
+            </button>
+          </div>
+        </div>
+      </form>
+
       {/* Filters & View Switch */}
       <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           {/* View mode */}
           <div className="inline-flex rounded-xl bg-slate-100 p-0.5 border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setViewMode('weekly')}
+              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                viewMode === 'weekly'
+                  ? 'bg-[#0f3854] text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <CalendarRange className="w-3.5 h-3.5" />
+              <span>Feuille hebdo</span>
+            </button>
             <button
               type="button"
               onClick={() => setViewMode('by_mission')}
@@ -406,53 +660,59 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
             </button>
           </div>
 
-          {/* Status filter */}
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as 'a_facturer' | 'all')}
-            className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
-          >
-            <option value="a_facturer">À facturer uniquement</option>
-            <option value="all">Tous les statuts</option>
-          </select>
+          {viewMode !== 'weekly' && (
+            <>
+              {/* Status filter */}
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as 'a_facturer' | 'all')}
+                className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
+              >
+                <option value="a_facturer">À facturer uniquement</option>
+                <option value="all">Tous les statuts</option>
+              </select>
 
-          {/* Period filter */}
-          <select
-            value={periodFilter}
-            onChange={(e) => setPeriodFilter(e.target.value as 'all' | '30d' | '2026' | 'reste2025')}
-            className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
-          >
-            <option value="all">Toutes périodes</option>
-            <option value="30d">30 derniers jours</option>
-            <option value="2026">2026 uniquement</option>
-            <option value="reste2025">Report Reste 2025</option>
-          </select>
+              {/* Period filter */}
+              <select
+                value={periodFilter}
+                onChange={(e) => setPeriodFilter(e.target.value as 'all' | '30d' | '2026' | 'reste2025')}
+                className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
+              >
+                <option value="all">Toutes périodes</option>
+                <option value="30d">30 derniers jours</option>
+                <option value="2026">2026 uniquement</option>
+                <option value="reste2025">Report Reste 2025</option>
+              </select>
 
-          {viewMode === 'by_mission' && (
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as 'last_date' | 'total_ht' | 'hours' | 'code')}
-              className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
-            >
-              <option value="last_date">Trier : Dernier pointage</option>
-              <option value="total_ht">Trier : Montant HT</option>
-              <option value="hours">Trier : Heures</option>
-              <option value="code">Trier : Code dossier</option>
-            </select>
+              {viewMode === 'by_mission' && (
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as 'last_date' | 'total_ht' | 'hours' | 'code')}
+                  className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
+                >
+                  <option value="last_date">Trier : Dernier pointage</option>
+                  <option value="total_ht">Trier : Montant HT</option>
+                  <option value="hours">Trier : Heures</option>
+                  <option value="code">Trier : Code dossier</option>
+                </select>
+              )}
+            </>
           )}
         </div>
 
-        {/* Search */}
-        <div className="relative w-full lg:w-72">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Rechercher dossier, client, motif..."
-            className="w-full pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:bg-white focus:border-[#0f3854]"
-          />
-        </div>
+        {/* Search (hidden in weekly mode where the grid has its own dossier picker) */}
+        {viewMode !== 'weekly' && (
+          <div className="relative w-full lg:w-72">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Rechercher dossier, client, motif..."
+              className="w-full pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-none focus:bg-white focus:border-[#0f3854]"
+            />
+          </div>
+        )}
       </div>
 
       {error && (
@@ -462,7 +722,20 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
         </div>
       )}
 
-      {/* Table Container */}
+      {/* Weekly Harvest-style Grid OR Classic Table Container */}
+      {viewMode === 'weekly' ? (
+        <WeeklyTimesheetGrid
+          missions={missions}
+          activities={activities}
+          loading={loading}
+          recentMissionIds={recentMissionIds}
+          onNavigateToMission={onNavigateToMission}
+          onActivitiesMutated={async () => {
+            await loadActivities();
+            onDataChanged();
+          }}
+        />
+      ) : (
       <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
         {loading ? (
           <div className="p-10 text-center text-sm text-slate-400">Chargement du tableau de pointage…</div>
@@ -632,7 +905,14 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                                           {CATEGORY_SHORT_LABELS[act.category] || act.category}
                                         </span>
                                       </td>
-                                      <td className="py-2 px-3 text-slate-800">{act.label}</td>
+                                      <td className="py-2 px-3 text-slate-800">
+                                        <div>{act.label}</div>
+                                        {act.notes && (
+                                          <div className="text-[10px] text-slate-400 italic truncate max-w-xs">
+                                            {act.notes}
+                                          </div>
+                                        )}
+                                      </td>
                                       <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
                                         {formatHoursFr(act.hours)} h
                                       </td>
@@ -645,15 +925,25 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                                             Facturé
                                           </span>
                                         ) : (
-                                          <button
-                                            type="button"
-                                            disabled={deletingId === act.id}
-                                            onClick={() => handleDeleteActivity(act)}
-                                            title="Supprimer ce pointage"
-                                            className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer disabled:opacity-40"
-                                          >
-                                            <Trash2 className="w-3.5 h-3.5" />
-                                          </button>
+                                          <div className="inline-flex items-center gap-1">
+                                            <button
+                                              type="button"
+                                              onClick={() => onEditActivity(act)}
+                                              title="Modifier ce pointage"
+                                              className="p-1 text-slate-400 hover:text-[#0f3854] hover:bg-slate-100 rounded cursor-pointer"
+                                            >
+                                              <Pencil className="w-3.5 h-3.5" />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              disabled={deletingId === act.id}
+                                              onClick={() => handleDeleteActivity(act)}
+                                              title="Supprimer ce pointage"
+                                              className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer disabled:opacity-40"
+                                            >
+                                              <Trash2 className="w-3.5 h-3.5" />
+                                            </button>
+                                          </div>
                                         )}
                                       </td>
                                     </tr>
@@ -720,7 +1010,14 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                         {CATEGORY_SHORT_LABELS[act.category] || act.category}
                       </span>
                     </td>
-                    <td className="py-2.5 px-3 text-slate-800">{act.label}</td>
+                    <td className="py-2.5 px-3 text-slate-800">
+                      <div>{act.label}</div>
+                      {act.notes && (
+                        <div className="text-[10px] text-slate-400 italic truncate max-w-xs">
+                          {act.notes}
+                        </div>
+                      )}
+                    </td>
                     <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
                       {formatHoursFr(act.hours)} h
                     </td>
@@ -733,15 +1030,25 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                           Facturé
                         </span>
                       ) : (
-                        <button
-                          type="button"
-                          disabled={deletingId === act.id}
-                          onClick={() => handleDeleteActivity(act)}
-                          title="Supprimer ce pointage"
-                          className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer disabled:opacity-40"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onEditActivity(act)}
+                            title="Modifier ce pointage"
+                            className="p-1 text-slate-400 hover:text-[#0f3854] hover:bg-slate-100 rounded cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingId === act.id}
+                            onClick={() => handleDeleteActivity(act)}
+                            title="Supprimer ce pointage"
+                            className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer disabled:opacity-40"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -761,6 +1068,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 };

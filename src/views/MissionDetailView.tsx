@@ -3,7 +3,7 @@ import {
   ArrowLeft, Clock, Receipt, FileText, Mail, Train, Plus, Trash2, Download,
   CheckCircle2, AlertCircle, Save, ExternalLink, Calendar, Copy, Check,
   FolderOpen, UploadCloud, Paperclip, FileSpreadsheet, Eye, ShieldCheck, Sliders, Camera,
-  ChevronDown, Edit3, Archive, RotateCcw, Users, Scale, Calculator, Send, Sparkles, Package, Building2, TrendingUp, Shield, X, Search
+  ChevronDown, Edit3, Archive, RotateCcw, Users, Scale, Calculator, Send, Sparkles, Package, Building2, TrendingUp, Shield, X, Search, Pencil, UserCheck
 } from 'lucide-react';
 import { api } from '../api.js';
 import {
@@ -15,7 +15,12 @@ import {
   IssuedReport,
   MissionDocument,
   Mission,
+  Activity,
+  ClientDirectoryEntry,
   GuaranteeType,
+  GUARANTEE_TYPE_OPTIONS,
+  parseGuaranteeTypes,
+  formatGuaranteeTypes,
   ExpertiseOperationRow,
   DeliverableType,
 } from '@shared/types.js';
@@ -47,7 +52,10 @@ interface MissionDetailViewProps {
   onSwitchMission?: (newMissionCodeOrId: string, currentVolet?: DossierVoletKey) => void;
   onCacheMission?: (mission: any) => void;
   onOpenQuickAdd: (missionId: string, defaultTab?: 'activity' | 'expense' | 'photo') => void;
+  onEditActivity?: (act: Activity) => void;
   onPrepareBilling: (missionId: string) => void;
+  onFlashLogHours?: (mission: Mission, hours: number) => void;
+  flashingKey?: string | null;
 }
 
 const VOLETS_CONFIG: Array<{
@@ -74,15 +82,23 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
   onSwitchMission,
   onCacheMission,
   onOpenQuickAdd,
+  onEditActivity,
   onPrepareBilling,
+  onFlashLogHours,
+  flashingKey,
 }) => {
   const [mission, setMission] = useState<any>(initialMission || null);
   const [loading, setLoading] = useState(!initialMission || !initialMission.activities);
 
-  // Switcher de dossier (adapté pour 150 dossiers avec loupe et menu déroulant)
+  // Switcher de dossier (adapté pour 150 dossiers avec loupe + liste cliquable + menu déroulant fiable)
   const [allMissionsList, setAllMissionsList] = useState<Mission[]>(missions);
   const [switcherSearch, setSwitcherSearch] = useState('');
+  const [showSwitcherResults, setShowSwitcherResults] = useState(false);
   const [includeClosedInSwitcher, setIncludeClosedInSwitcher] = useState(false);
+
+  // Mémoire des clients et adresses de facturation
+  const [clientDirectory, setClientDirectory] = useState<ClientDirectoryEntry[]>([]);
+  const [showEditClientSuggestions, setShowEditClientSuggestions] = useState(false);
 
   useEffect(() => {
     if (missions && missions.length > 0) {
@@ -94,24 +110,74 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
     }
   }, [missions]);
 
-  const filteredMissionsForSwitcher = useMemo(() => {
-    const q = switcherSearch.trim().toLowerCase();
+  useEffect(() => {
+    api.getClients()
+      .then((res) => {
+        if (Array.isArray(res)) setClientDirectory(res);
+      })
+      .catch(() => {});
+  }, [missionId]);
+
+  const mergedClients = useMemo(() => {
+    const map = new Map<string, ClientDirectoryEntry>();
+    for (const c of clientDirectory) {
+      const name = (c.name || '').trim();
+      if (!name) continue;
+      map.set(name.toLowerCase(), c);
+    }
+    for (const m of allMissionsList || []) {
+      const name = (m.insurance_client || '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          id: `mission-${m.id}`,
+          name,
+          billing_address: (m.billing_address || '').trim(),
+          default_contact: (m.client_contact || m.insurer_contact || '').trim() || undefined,
+          insurer_company: (m.insurer_company || '').trim() || undefined,
+        });
+      } else if (!existing.billing_address && m.billing_address?.trim()) {
+        existing.billing_address = m.billing_address.trim();
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  }, [clientDirectory, allMissionsList]);
+
+  // Menu déroulant complet (jamais filtré par switcherSearch pour que le select déclenche toujours onChange)
+  const switcherDropdownMissions = useMemo(() => {
     return (allMissionsList || []).filter((m: any) => {
       if (!includeClosedInSwitcher && m.status === 'cloture' && m.id !== mission?.id && m.code !== mission?.code) {
         return false;
       }
-      if (!q) return true;
-      const adv = (m.adverse_parties || [])
-        .map((p: any) => `${p.party_name || ''} ${p.expert_firm || ''} ${p.expert_name || ''}`)
-        .join(' ')
-        .toLowerCase();
-      const hay = `${m.code || ''} ${m.title || ''} ${m.case_reference || ''} ${m.insurance_client || ''} ${m.insured_party || ''} ${adv}`.toLowerCase();
-      return hay.includes(q);
+      return true;
     });
-  }, [allMissionsList, switcherSearch, includeClosedInSwitcher, mission]);
+  }, [allMissionsList, includeClosedInSwitcher, mission]);
+
+  // Liste cliquable filtrée par la barre de recherche rapide
+  const switcherSearchMatches = useMemo(() => {
+    const q = switcherSearch.trim().toLowerCase();
+    if (!q) return switcherDropdownMissions.slice(0, 15);
+    return (allMissionsList || [])
+      .filter((m: any) => {
+        if (!includeClosedInSwitcher && m.status === 'cloture' && m.id !== mission?.id && m.code !== mission?.code) {
+          return false;
+        }
+        const adv = (m.adverse_parties || [])
+          .map((p: any) => `${p.party_name || ''} ${p.expert_firm || ''} ${p.expert_name || ''}`)
+          .join(' ')
+          .toLowerCase();
+        const hay = `${m.code || ''} ${m.title || ''} ${m.case_reference || ''} ${m.insurance_client || ''} ${m.insured_party || ''} ${m.assigned_to || ''} ${adv}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .slice(0, 20);
+  }, [allMissionsList, switcherDropdownMissions, switcherSearch, includeClosedInSwitcher, mission]);
 
   const handleSelectOtherMission = (targetIdOrCode: string) => {
     if (!targetIdOrCode) return;
+    setSwitcherSearch('');
+    setShowSwitcherResults(false);
     if (targetIdOrCode === mission?.id || targetIdOrCode === mission?.code) return;
     if (onSwitchMission) {
       onSwitchMission(targetIdOrCode, activeVolet);
@@ -127,10 +193,14 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
   const handleSwitcherKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') {
       e.preventDefault();
-      if (filteredMissionsForSwitcher.length > 0) {
-        const first = filteredMissionsForSwitcher[0];
-        handleSelectOtherMission(first.code || first.id);
+      if (switcherSearchMatches.length > 0) {
+        const preferred =
+          switcherSearchMatches.find((m) => m.id !== mission?.id && m.code !== mission?.code) ||
+          switcherSearchMatches[0];
+        handleSelectOtherMission(preferred.code || preferred.id);
       }
+    } else if (e.key === 'Escape') {
+      setShowSwitcherResults(false);
     }
   };
 
@@ -173,7 +243,9 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
 
   // Volet 1 (Page de garde — Synthesis Table)
   const [editingParties, setEditingParties] = useState(false);
-  const [guaranteeTypeEdit, setGuaranteeTypeEdit] = useState<string>('RC');
+  const [selectedGuaranteesEdit, setSelectedGuaranteesEdit] = useState<string[]>(['RC']);
+  const [assignedModeEdit, setAssignedModeEdit] = useState<'Valentine' | 'Collaborateur'>('Valentine');
+  const [collabNameEdit, setCollabNameEdit] = useState('');
   const [isJudicialEdit, setIsJudicialEdit] = useState(false);
   const [coSignerEdit, setCoSignerEdit] = useState('');
   const [clientName, setClientName] = useState('');
@@ -314,7 +386,15 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
   };
 
   const syncFormStateFromMission = (data: any) => {
-    setGuaranteeTypeEdit(data.guarantee_type || 'RC');
+    setSelectedGuaranteesEdit(parseGuaranteeTypes(data.guarantee_type));
+    const assigned = (data.assigned_to || 'Valentine').trim();
+    if (assigned && assigned.toLowerCase() !== 'valentine') {
+      setAssignedModeEdit('Collaborateur');
+      setCollabNameEdit(assigned === 'Collaborateur' ? '' : assigned);
+    } else {
+      setAssignedModeEdit('Valentine');
+      setCollabNameEdit('');
+    }
     setClientName(data.insurance_client || '');
     setClientRef(data.case_reference || '');
     setClientContact(data.client_contact || data.insurer_contact || '');
@@ -663,7 +743,8 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
       await api.updateMission(mission.id, {
         code: missionCodeEdit.trim(),
         title: missionTitleEdit.trim(),
-        guarantee_type: guaranteeTypeEdit || 'RC',
+        guarantee_type: formatGuaranteeTypes(selectedGuaranteesEdit),
+        assigned_to: assignedModeEdit === 'Valentine' ? 'Valentine' : collabNameEdit.trim() || 'Collaborateur',
         insurance_client: clientName.trim(),
         case_reference: clientRef.trim(),
         client_contact: clientContact.trim(),
@@ -1512,15 +1593,20 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
 
           <div className="h-5 w-px bg-slate-200 hidden md:block shrink-0" />
 
-          {/* Module de bascule de dossier : Loupe + Menu Déroulant */}
+          {/* Module de bascule de dossier : Loupe (résultats cliquables) + Menu Déroulant fiable */}
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1 min-w-0">
-            {/* Barre de recherche avec loupe */}
-            <div className="relative shrink-0 w-full sm:w-56 lg:w-64">
+            {/* Barre de recherche avec loupe et menu cliquable immédiat */}
+            <div className="relative shrink-0 w-full sm:w-64 lg:w-72">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={switcherSearch}
-                onChange={(e) => setSwitcherSearch(e.target.value)}
+                onFocus={() => setShowSwitcherResults(true)}
+                onBlur={() => setTimeout(() => setShowSwitcherResults(false), 160)}
+                onChange={(e) => {
+                  setSwitcherSearch(e.target.value);
+                  setShowSwitcherResults(true);
+                }}
                 onKeyDown={handleSwitcherKeyDown}
                 placeholder="Changer de dossier (ex: 728, Alstom)..."
                 className="w-full text-xs rounded-xl border-slate-200 pl-8 pr-7 py-2 bg-slate-50/80 border focus:bg-white focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] shadow-2xs transition-all placeholder:text-slate-400"
@@ -1528,16 +1614,66 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
               {switcherSearch && (
                 <button
                   type="button"
-                  onClick={() => setSwitcherSearch('')}
+                  onClick={() => {
+                    setSwitcherSearch('');
+                    setShowSwitcherResults(false);
+                  }}
                   className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs font-bold p-0.5 cursor-pointer"
                   title="Effacer la recherche"
                 >
                   ×
                 </button>
               )}
+
+              {showSwitcherResults && switcherSearch.trim().length > 0 && (
+                <div className="absolute left-0 right-0 sm:w-96 top-full mt-1.5 bg-white border border-slate-200 rounded-xl shadow-xl z-40 max-h-72 overflow-y-auto divide-y divide-slate-100">
+                  {switcherSearchMatches.length === 0 ? (
+                    <div className="p-3 text-xs text-slate-500 text-center">
+                      Aucun dossier ne correspond à « {switcherSearch} »
+                    </div>
+                  ) : (
+                    switcherSearchMatches.map((m) => {
+                      const isCurrent = m.id === mission?.id || m.code === mission?.code;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            handleSelectOtherMission(m.code || m.id);
+                          }}
+                          className={`w-full text-left px-3 py-2 text-xs hover:bg-sky-50 transition-colors cursor-pointer flex items-start justify-between gap-2 ${
+                            isCurrent ? 'bg-slate-50 text-slate-500' : 'text-slate-800'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center space-x-1.5">
+                              <span className="font-mono font-extrabold text-[#0f3854]">{m.code}</span>
+                              {m.status === 'cloture' && (
+                                <span className="text-[10px] font-bold px-1 py-0.5 rounded bg-slate-200 text-slate-600">
+                                  CLOS
+                                </span>
+                              )}
+                              {isCurrent && (
+                                <span className="text-[10px] font-bold px-1 py-0.5 rounded bg-sky-100 text-sky-800">
+                                  Actuel
+                                </span>
+                              )}
+                            </div>
+                            <span className="block truncate font-medium text-slate-700">{m.title}</span>
+                          </div>
+                          <span className="text-[11px] font-semibold text-slate-500 shrink-0">
+                            {m.insurance_client}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
             </div>
 
-            {/* Menu déroulant de sélection immédiate */}
+            {/* Menu déroulant de sélection immédiate (liste complète active/clos) */}
             <div className="relative flex-1 min-w-[200px]">
               <select
                 value={mission?.code || mission?.id || missionId}
@@ -1545,15 +1681,11 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                 className="w-full text-xs rounded-xl border-slate-200 shadow-2xs focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] py-2 pl-3 pr-8 bg-white border font-bold text-slate-900 truncate cursor-pointer hover:bg-slate-50/80 transition-colors"
                 title="Sélectionner directement un autre dossier"
               >
-                {filteredMissionsForSwitcher.length === 0 ? (
-                  <option value="" disabled>Aucun dossier ne correspond à « {switcherSearch} »</option>
-                ) : (
-                  filteredMissionsForSwitcher.map((m: any) => (
-                    <option key={m.id} value={m.code || m.id}>
-                      {m.code} — {m.title.length > 48 ? `${m.title.slice(0, 48)}…` : m.title} ({m.insurance_client}){m.status === 'cloture' ? ' [CLOS]' : ''}
-                    </option>
-                  ))
-                )}
+                {switcherDropdownMissions.map((m: any) => (
+                  <option key={m.id} value={m.code || m.id}>
+                    {m.code} — {m.title.length > 48 ? `${m.title.slice(0, 48)}…` : m.title} ({m.insurance_client}){m.status === 'cloture' ? ' [CLOS]' : ''}
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -1739,8 +1871,23 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
               <span className="px-2.5 py-0.5 rounded-md text-xs font-extrabold bg-[#0f3854] text-white font-mono">
                 {mission.code}
               </span>
-              <span className="px-2.5 py-0.5 rounded-md text-xs font-extrabold bg-amber-100 text-amber-900 border border-amber-300">
-                Garantie : {mission.guarantee_type || 'RC'}
+              {parseGuaranteeTypes(mission.guarantee_type).map((g) => (
+                <span
+                  key={g}
+                  className="px-2.5 py-0.5 rounded-md text-xs font-extrabold bg-amber-100 text-amber-900 border border-amber-300"
+                >
+                  {g}
+                </span>
+              ))}
+              <span
+                className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-xs font-bold border ${
+                  (mission.assigned_to || 'Valentine').toLowerCase() === 'valentine'
+                    ? 'bg-sky-50 text-[#0f3854] border-sky-200'
+                    : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                }`}
+              >
+                <UserCheck className="w-3 h-3" />
+                <span>Suivi : {mission.assigned_to || 'Valentine'}</span>
               </span>
               {(mission.is_judicial || mission.court_reference || mission.judicial_expert) && (
                 <span className="px-2 py-0.5 rounded-md text-xs font-extrabold bg-purple-100 text-purple-900 border border-purple-300">
@@ -1777,14 +1924,39 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
               <span>Préparer un Word</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => onOpenQuickAdd(mission.id, 'activity')}
-              className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-semibold flex items-center space-x-1.5 transition-colors cursor-pointer"
-            >
-              <Clock className="w-4 h-4 text-[#0f3854]" />
-              <span>Pointer du temps</span>
-            </button>
+            <div className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-100/80 p-0.5 gap-0.5">
+              <button
+                type="button"
+                onClick={() => onOpenQuickAdd(mission.id, 'activity')}
+                className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-800 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition-colors cursor-pointer shadow-2xs"
+                title="Ouvrir la fiche complète de pointage sur ce dossier"
+              >
+                <Clock className="w-3.5 h-3.5 text-[#0f3854]" />
+                <span>Pointer</span>
+              </button>
+              {onFlashLogHours && mission.status !== 'cloture' && (
+                <>
+                  <button
+                    type="button"
+                    disabled={flashingKey === `${mission.id}:0.5`}
+                    onClick={() => onFlashLogHours(mission, 0.5)}
+                    className="px-2 py-1.5 rounded-lg text-xs font-bold font-mono tabular-nums text-[#0f3854] hover:bg-[#0f3854] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                    title="Pointer +30 min en 1 clic aujourd'hui (Étude / Gestion)"
+                  >
+                    {flashingKey === `${mission.id}:0.5` ? '…' : '+30m'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={flashingKey === `${mission.id}:1`}
+                    onClick={() => onFlashLogHours(mission, 1)}
+                    className="px-2 py-1.5 rounded-lg text-xs font-bold font-mono tabular-nums text-[#0f3854] hover:bg-[#0f3854] hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                    title="Pointer +1 h en 1 clic aujourd'hui (Étude / Gestion)"
+                  >
+                    {flashingKey === `${mission.id}:1` ? '…' : '+1h'}
+                  </button>
+                </>
+              )}
+            </div>
 
             <button
               type="button"
@@ -2007,8 +2179,8 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
 
                 {editingParties ? (
                   <form onSubmit={handleSavePartiesAndRefs} className="space-y-4 text-xs bg-slate-50/60 p-4 rounded-xl border border-slate-200">
-                    {/* Ligne 1 : Référence Interne, Référence Compagnie, Garantie, Réception, Date sinistre */}
-                    <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
+                    {/* Ligne 1 : Référence Interne, Référence Compagnie, Réception, Date sinistre */}
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                       <div>
                         <label className="block font-bold text-slate-700 mb-1">Réf. Interne (Code VP) *</label>
                         <input
@@ -2030,20 +2202,6 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                         />
                       </div>
                       <div>
-                        <label className="block font-bold text-amber-900 mb-1">Garantie / Nature *</label>
-                        <select
-                          value={guaranteeTypeEdit}
-                          onChange={(e) => setGuaranteeTypeEdit(e.target.value as GuaranteeType)}
-                          className="w-full rounded-lg border-amber-300 p-2 border bg-amber-50/60 font-bold text-amber-950"
-                        >
-                          <option value="RC">RC (Responsabilité Civile)</option>
-                          <option value="Dommages">Dommages (Doma)</option>
-                          <option value="TRME">TRME (Tous Risques Montage Essais)</option>
-                          <option value="EAD">EAD (Expertise Amiable / Judiciaire)</option>
-                          <option value="Autre">Autre garantie</option>
-                        </select>
-                      </div>
-                      <div>
                         <label className="block font-bold text-slate-700 mb-1">Réception mission</label>
                         <input
                           type="date"
@@ -2060,6 +2218,82 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                           onChange={(e) => setIncidentDateEdit(e.target.value)}
                           className="w-full rounded-lg border-slate-300 p-2 border bg-white"
                         />
+                      </div>
+                    </div>
+
+                    {/* Ligne 1 bis : Garanties (multi-sélection) + Suivi du dossier (Moi / Collaborateur) */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+                      <div>
+                        <label className="block font-bold text-amber-900 mb-1">
+                          Garantie(s) / Nature * <span className="font-normal text-slate-500">(multi-choix possible)</span>
+                        </label>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {GUARANTEE_TYPE_OPTIONS.map((g) => {
+                            const active = selectedGuaranteesEdit.includes(g);
+                            return (
+                              <button
+                                key={g}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedGuaranteesEdit((prev) => {
+                                    if (prev.includes(g)) {
+                                      return prev.length === 1 ? prev : prev.filter((item) => item !== g);
+                                    }
+                                    const next = [...prev, g];
+                                    return GUARANTEE_TYPE_OPTIONS.filter((opt) => next.includes(opt));
+                                  });
+                                }}
+                                className={`inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                                  active
+                                    ? 'bg-[#0f3854] text-white shadow-2xs'
+                                    : 'bg-white text-slate-600 border border-slate-300 hover:bg-slate-100'
+                                }`}
+                              >
+                                {active && <Check className="w-3 h-3" />}
+                                <span>{g}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">Dossier suivi par</label>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setAssignedModeEdit('Valentine')}
+                              className={`px-3 py-1 rounded-md text-xs font-bold transition-colors cursor-pointer ${
+                                assignedModeEdit === 'Valentine'
+                                  ? 'bg-[#0f3854] text-white'
+                                  : 'text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              Moi (Valentine)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAssignedModeEdit('Collaborateur')}
+                              className={`px-3 py-1 rounded-md text-xs font-bold transition-colors cursor-pointer ${
+                                assignedModeEdit === 'Collaborateur'
+                                  ? 'bg-indigo-700 text-white'
+                                  : 'text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              Mon collaborateur
+                            </button>
+                          </div>
+                          {assignedModeEdit === 'Collaborateur' && (
+                            <input
+                              type="text"
+                              value={collabNameEdit}
+                              onChange={(e) => setCollabNameEdit(e.target.value)}
+                              placeholder="Nom du collaborateur (opt.)"
+                              className="flex-1 min-w-[160px] rounded-lg border-indigo-300 p-1.5 border bg-white text-xs font-medium"
+                            />
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -2108,16 +2342,61 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
 
                     {/* Ligne 3 : Donneur d'ordre, Interlocuteur, Compagnie, Courtier */}
                     <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-200">
-                      <div>
+                      <div className="relative">
                         <label className="block font-bold text-[#0f3854] mb-1">Donneur d'ordre (Facturé) *</label>
                         <input
                           type="text"
                           value={clientName}
-                          onChange={(e) => setClientName(e.target.value)}
+                          onFocus={() => setShowEditClientSuggestions(true)}
+                          onBlur={() => setTimeout(() => setShowEditClientSuggestions(false), 160)}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setClientName(val);
+                            setShowEditClientSuggestions(true);
+                            const exact = mergedClients.find((c) => c.name.toLowerCase() === val.trim().toLowerCase());
+                            if (exact?.billing_address && !billingAddress.trim()) {
+                              setBillingAddress(exact.billing_address);
+                            }
+                          }}
                           required
+                          autoComplete="off"
                           placeholder="ex: AXA XL"
                           className="w-full rounded-lg border-slate-300 p-2 border bg-white font-bold"
                         />
+                        {showEditClientSuggestions && mergedClients.length > 0 && (
+                          <div className="absolute left-0 right-0 top-full mt-1 bg-white border border-slate-200 rounded-xl shadow-lg z-30 max-h-48 overflow-y-auto divide-y divide-slate-100">
+                            {mergedClients
+                              .filter(
+                                (c) =>
+                                  !clientName.trim() ||
+                                  c.name.toLowerCase().includes(clientName.trim().toLowerCase()) ||
+                                  (c.billing_address || '').toLowerCase().includes(clientName.trim().toLowerCase())
+                              )
+                              .slice(0, 8)
+                              .map((entry) => (
+                                <button
+                                  key={entry.id || entry.name}
+                                  type="button"
+                                  onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    setClientName(entry.name);
+                                    if (entry.billing_address) setBillingAddress(entry.billing_address);
+                                    if (!clientContact.trim() && entry.default_contact) setClientContact(entry.default_contact);
+                                    if (!insurerCompany.trim() && entry.insurer_company) setInsurerCompany(entry.insurer_company);
+                                    setShowEditClientSuggestions(false);
+                                  }}
+                                  className="w-full text-left px-2.5 py-1.5 hover:bg-sky-50 cursor-pointer"
+                                >
+                                  <span className="font-bold text-slate-900 block">{entry.name}</span>
+                                  {entry.billing_address && (
+                                    <span className="text-[10px] text-slate-500 block truncate">
+                                      {entry.billing_address}
+                                    </span>
+                                  )}
+                                </button>
+                              ))}
+                          </div>
+                        )}
                       </div>
                       <div>
                         <label className="block font-medium text-slate-700 mb-1">Interlocuteur Donneur d'ordre</label>
@@ -2383,10 +2662,17 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                         <span className="font-mono font-bold text-slate-800">{mission.case_reference || '—'}</span>
                       </div>
                       <div>
-                        <span className="text-[10px] font-bold uppercase text-amber-700 block">Garantie</span>
-                        <span className="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-950 font-extrabold text-[11px] border border-amber-300">
-                          {mission.guarantee_type || 'RC'}
-                        </span>
+                        <span className="text-[10px] font-bold uppercase text-amber-700 block">Garantie(s)</span>
+                        <div className="flex flex-wrap gap-1 mt-0.5">
+                          {parseGuaranteeTypes(mission.guarantee_type).map((g) => (
+                            <span
+                              key={g}
+                              className="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-950 font-extrabold text-[11px] border border-amber-300"
+                            >
+                              {g}
+                            </span>
+                          ))}
+                        </div>
                       </div>
                       <div>
                         <span className="text-[10px] font-bold uppercase text-slate-400 block">Réception mission</span>
@@ -2864,14 +3150,26 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                   </span>
                                 </button>
                                 {act.status !== 'facture' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteActivity(act.id, act.description || act.category || 'vacation')}
-                                    className="text-slate-300 hover:text-rose-600 p-1"
-                                    title="Supprimer ce pointage"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
+                                  <div className="flex items-center space-x-0.5">
+                                    {onEditActivity && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onEditActivity(act)}
+                                        className="text-slate-400 hover:text-[#0f3854] p-1 cursor-pointer"
+                                        title="Modifier ce pointage (dossier, date, prestation, durée, notes)"
+                                      >
+                                        <Pencil className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteActivity(act.id, act.description || act.category || 'vacation')}
+                                      className="text-slate-300 hover:text-rose-600 p-1 cursor-pointer"
+                                      title="Supprimer ce pointage"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
                                 )}
                               </>
                             )}

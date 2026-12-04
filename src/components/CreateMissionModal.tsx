@@ -1,19 +1,30 @@
-import React, { useState, useEffect } from 'react';
-import { X, FolderPlus, AlertCircle, Check, Sparkles, Plus, Trash2, Users, TrendingUp, Shield } from 'lucide-react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { X, FolderPlus, AlertCircle, Check, Sparkles, Plus, Trash2, Users, TrendingUp, Shield, UserCheck, Building2 } from 'lucide-react';
 import { api } from '../api.js';
-import { AdverseParty, GuaranteeType } from '@shared/types.js';
+import {
+  AdverseParty,
+  ClientDirectoryEntry,
+  GuaranteeType,
+  Mission,
+  GUARANTEE_TYPE_OPTIONS,
+  parseGuaranteeTypes,
+  formatGuaranteeTypes,
+} from '@shared/types.js';
 import { ensureMissionFolderOnMac } from '../utils/localFolderSync.js';
 
 interface CreateMissionModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSuccess: (newMissionId: string) => void;
+  missions?: Mission[];
   initialValues?: Partial<{
     code: string;
     title: string;
     case_reference: string;
     guarantee_type: GuaranteeType | string;
+    assigned_to: string;
     insurance_client: string;
+    billing_address: string;
     client_contact: string;
     insurer_company: string;
     insured_party: string;
@@ -45,13 +56,16 @@ export const CreateMissionModal: React.FC<CreateMissionModalProps> = ({
   isOpen,
   onClose,
   onSuccess,
+  missions = [],
   initialValues,
 }) => {
   const currentYear = new Date().getFullYear();
   const [code, setCode] = useState(`VP${currentYear}105`);
   const [title, setTitle] = useState('');
-  const [guaranteeType, setGuaranteeType] = useState<string>('RC');
-  const [insuranceClient, setInsuranceClient] = useState('AXA XL');
+  const [selectedGuarantees, setSelectedGuarantees] = useState<string[]>(['RC']);
+  const [assignedMode, setAssignedMode] = useState<'Valentine' | 'Collaborateur'>('Valentine');
+  const [collabName, setCollabName] = useState('');
+  const [insuranceClient, setInsuranceClient] = useState('');
   const [caseReference, setCaseReference] = useState('');
   const [clientContact, setClientContact] = useState('');
   const [insurerCompany, setInsurerCompany] = useState('');
@@ -72,48 +86,174 @@ export const CreateMissionModal: React.FC<CreateMissionModalProps> = ({
   const [description, setDescription] = useState('');
   const [preliminaryAnalysis, setPreliminaryAnalysis] = useState('');
   const [billingAddress, setBillingAddress] = useState('');
+  const [billingAutoFilled, setBillingAutoFilled] = useState(false);
+  const [clientDirectory, setClientDirectory] = useState<ClientDirectoryEntry[]>([]);
+  const [showClientSuggestions, setShowClientSuggestions] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+
+  // Fusion mémoire clients (API + dossiers déjà chargés)
+  const mergedClients = useMemo(() => {
+    const map = new Map<string, ClientDirectoryEntry>();
+    for (const c of clientDirectory) {
+      const name = (c.name || '').trim();
+      if (!name) continue;
+      map.set(name.toLowerCase(), c);
+    }
+    for (const m of missions || []) {
+      const name = (m.insurance_client || '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          id: `mission-${m.id}`,
+          name,
+          billing_address: (m.billing_address || '').trim(),
+          default_contact: (m.client_contact || m.insurer_contact || '').trim() || undefined,
+          insurer_company: (m.insurer_company || '').trim() || undefined,
+        });
+      } else {
+        if (!existing.billing_address && m.billing_address?.trim()) {
+          existing.billing_address = m.billing_address.trim();
+        }
+        if (!existing.default_contact && (m.client_contact || m.insurer_contact)?.trim()) {
+          existing.default_contact = (m.client_contact || m.insurer_contact || '').trim();
+        }
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  }, [clientDirectory, missions]);
+
+  const filteredClientSuggestions = useMemo(() => {
+    const q = insuranceClient.trim().toLowerCase();
+    if (!q) return mergedClients.slice(0, 10);
+    return mergedClients
+      .filter(
+        (c) =>
+          c.name.toLowerCase().includes(q) ||
+          (c.billing_address || '').toLowerCase().includes(q) ||
+          (c.default_contact || '').toLowerCase().includes(q)
+      )
+      .slice(0, 10);
+  }, [mergedClients, insuranceClient]);
 
   useEffect(() => {
-    if (initialValues && isOpen) {
-      if (initialValues.title) setTitle(initialValues.title);
-      if (initialValues.case_reference) setCaseReference(initialValues.case_reference);
-      if (initialValues.guarantee_type) setGuaranteeType(initialValues.guarantee_type);
-      if (initialValues.insurance_client) setInsuranceClient(initialValues.insurance_client);
-      if (initialValues.client_contact) setClientContact(initialValues.client_contact);
-      if (initialValues.insurer_company) setInsurerCompany(initialValues.insurer_company);
-      if (initialValues.insured_party) setInsuredParty(initialValues.insured_party);
-      if (initialValues.insured_contact) setInsuredContact(initialValues.insured_contact);
-      if (initialValues.insured_reference) setInsuredReference(initialValues.insured_reference);
-      if (initialValues.broker_name) setBrokerName(initialValues.broker_name);
-      if (initialValues.broker_reference) setBrokerReference(initialValues.broker_reference);
-      if (initialValues.client_lawyer) setClientLawyer(initialValues.client_lawyer);
-      if (initialValues.stake_amount !== undefined) setStakeAmount(String(initialValues.stake_amount));
-      if (initialValues.third_parties) {
-        setAdverseParties([
-          {
-            id: 'adv-init',
-            party_name: initialValues.third_parties,
-            insurer_name: '',
-            expert_firm: '',
-            expert_name: '',
-            lawyer_name: '',
-            reference: '',
-          },
-        ]);
-      }
-      if (initialValues.court_reference) setCourtReference(initialValues.court_reference);
-      if (initialValues.judicial_expert) setJudicialExpert(initialValues.judicial_expert);
-      if (initialValues.incident_date) setIncidentDate(initialValues.incident_date);
-      if (initialValues.reception_date) setReceptionDate(initialValues.reception_date);
-      if (initialValues.description) setDescription(initialValues.description);
-      if (initialValues.preliminary_analysis) setPreliminaryAnalysis(initialValues.preliminary_analysis);
-      if (initialValues.code) setCode(initialValues.code);
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      setShowClientSuggestions(false);
+      return;
     }
-  }, [initialValues, isOpen]);
+
+    // Charger le répertoire clients mémorisés
+    api.getClients()
+      .then((res) => {
+        if (Array.isArray(res)) setClientDirectory(res);
+      })
+      .catch(() => {});
+
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      const today = new Date().toISOString().slice(0, 10);
+      setCode(initialValues?.code || `VP${currentYear}105`);
+      setTitle(initialValues?.title || '');
+      setCaseReference(initialValues?.case_reference || '');
+      setSelectedGuarantees(
+        initialValues?.guarantee_type ? parseGuaranteeTypes(initialValues.guarantee_type) : ['RC']
+      );
+      const initAssigned = (initialValues?.assigned_to || 'Valentine').trim();
+      if (initAssigned && initAssigned.toLowerCase() !== 'valentine') {
+        setAssignedMode('Collaborateur');
+        setCollabName(initAssigned === 'Collaborateur' ? '' : initAssigned);
+      } else {
+        setAssignedMode('Valentine');
+        setCollabName('');
+      }
+      setInsuranceClient(initialValues?.insurance_client || '');
+      setClientContact(initialValues?.client_contact || '');
+      setInsurerCompany(initialValues?.insurer_company || '');
+      setInsuredParty(initialValues?.insured_party || '');
+      setInsuredContact(initialValues?.insured_contact || '');
+      setInsuredReference(initialValues?.insured_reference || '');
+      setBrokerName(initialValues?.broker_name || '');
+      setBrokerReference(initialValues?.broker_reference || '');
+      setClientLawyer(initialValues?.client_lawyer || '');
+      setStakeAmount(initialValues?.stake_amount !== undefined ? String(initialValues.stake_amount) : '');
+      setAdverseParties(
+        initialValues?.third_parties
+          ? [
+              {
+                id: 'adv-init',
+                party_name: initialValues.third_parties,
+                insurer_name: '',
+                expert_firm: '',
+                expert_name: '',
+                lawyer_name: '',
+                reference: '',
+              },
+            ]
+          : [{ id: 'adv-1', party_name: '', insurer_name: '', expert_firm: '', expert_name: '', lawyer_name: '', reference: '' }]
+      );
+      setCourtReference(initialValues?.court_reference || '');
+      setJudicialExpert(initialValues?.judicial_expert || '');
+      setIncidentDate(initialValues?.incident_date || '');
+      setReceptionDate(initialValues?.reception_date || today);
+      setDescription(initialValues?.description || '');
+      setPreliminaryAnalysis(initialValues?.preliminary_analysis || '');
+      setBillingAddress(initialValues?.billing_address || '');
+      setBillingAutoFilled(false);
+      setError(null);
+    }
+  }, [isOpen, initialValues, currentYear]);
+
+  // Si un client pré-rempli par Rocco correspond à un client mémorisé et que l'adresse est vide, la remplir automatiquement
+  useEffect(() => {
+    if (!isOpen || !insuranceClient.trim() || billingAddress.trim()) return;
+    const match = mergedClients.find((c) => c.name.toLowerCase() === insuranceClient.trim().toLowerCase());
+    if (match?.billing_address) {
+      setBillingAddress(match.billing_address);
+      setBillingAutoFilled(true);
+    }
+  }, [isOpen, insuranceClient, billingAddress, mergedClients]);
 
   if (!isOpen) return null;
+
+  const toggleGuarantee = (val: GuaranteeType) => {
+    setSelectedGuarantees((prev) => {
+      if (prev.includes(val)) {
+        if (prev.length === 1) return prev; // Toujours au moins 1 garantie
+        return prev.filter((g) => g !== val);
+      }
+      const next = [...prev, val];
+      return GUARANTEE_TYPE_OPTIONS.filter((opt) => next.includes(opt));
+    });
+  };
+
+  const handleSelectRememberedClient = (entry: ClientDirectoryEntry) => {
+    setInsuranceClient(entry.name);
+    if (entry.billing_address) {
+      setBillingAddress(entry.billing_address);
+      setBillingAutoFilled(true);
+    }
+    if (!clientContact.trim() && entry.default_contact) {
+      setClientContact(entry.default_contact);
+    }
+    if (!insurerCompany.trim() && entry.insurer_company) {
+      setInsurerCompany(entry.insurer_company);
+    }
+    setShowClientSuggestions(false);
+  };
+
+  const handleClientInputChange = (val: string) => {
+    setInsuranceClient(val);
+    setShowClientSuggestions(true);
+    const exact = mergedClients.find((c) => c.name.toLowerCase() === val.trim().toLowerCase());
+    if (exact?.billing_address && (!billingAddress.trim() || billingAutoFilled)) {
+      setBillingAddress(exact.billing_address);
+      setBillingAutoFilled(true);
+    }
+  };
 
   const handleAddAdverseParty = () => {
     setAdverseParties((prev) => [
@@ -150,6 +290,8 @@ export const CreateMissionModal: React.FC<CreateMissionModalProps> = ({
         (p.expert_name && p.expert_name.trim())
     );
     const parsedStake = stakeAmount.trim() ? Number(stakeAmount.replace(/\s+/g, '').replace(',', '.')) : null;
+    const assignedToValue =
+      assignedMode === 'Valentine' ? 'Valentine' : collabName.trim() || 'Collaborateur';
 
     setLoading(true);
     try {
@@ -157,7 +299,8 @@ export const CreateMissionModal: React.FC<CreateMissionModalProps> = ({
         code: code.trim(),
         title: title.trim(),
         case_reference: caseReference.trim(),
-        guarantee_type: guaranteeType || 'RC',
+        guarantee_type: formatGuaranteeTypes(selectedGuarantees),
+        assigned_to: assignedToValue,
         insurance_client: insuranceClient.trim(),
         client_contact: clientContact.trim() || undefined,
         insurer_company: insurerCompany.trim() || undefined,
@@ -183,7 +326,11 @@ export const CreateMissionModal: React.FC<CreateMissionModalProps> = ({
         custom_travel_rate: 135,
         custom_km_rate: 0.95,
       });
-      await ensureMissionFolderOnMac(code.trim(), Boolean(courtReference.trim() || judicialExpert.trim()));
+      try {
+        await ensureMissionFolderOnMac(code.trim(), Boolean(courtReference.trim() || judicialExpert.trim()));
+      } catch (folderErr) {
+        console.warn('Création dossier Finder Mac ignorée (permission refusée ou non connecté):', folderErr);
+      }
       onSuccess(res.id);
       onClose();
     } catch (err: any) {
@@ -204,7 +351,7 @@ export const CreateMissionModal: React.FC<CreateMissionModalProps> = ({
     >
       <div className="bg-white rounded-2xl shadow-xl w-full max-w-4xl max-h-[92vh] overflow-y-auto border border-slate-200 text-xs">
         {/* Header */}
-        <div className="sticky top-0 bg-white px-6 py-4 border-b border-slate-100 flex items-center justify-between z-10">
+        <div className="sticky top-0 bg-white px-6 py-4 border-b border-slate-100 flex items-center justify-between z-20">
           <div className="flex items-center space-x-2.5">
             <div className="w-8 h-8 rounded-lg bg-[#0f3854]/10 text-[#0f3854] flex items-center justify-center">
               <FolderPlus className="w-4 h-4" />
@@ -234,31 +381,81 @@ export const CreateMissionModal: React.FC<CreateMissionModalProps> = ({
         )}
 
         <form onSubmit={handleSubmit} className="p-6 space-y-5">
-          {/* 1. Références & Garantie (Ligne du haut de la Synthesis Table) */}
+          {/* 1. Références, Garanties (multi-choix) & Suivi du dossier */}
           <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11px] font-bold uppercase tracking-wider text-[#0f3854] flex items-center space-x-1.5">
                 <Shield className="w-3.5 h-3.5 text-cyan-600" />
-                <span>1. Références, Garantie & Juridiction</span>
+                <span>1. Références, Garanties & Juridiction</span>
               </span>
-              <div className="flex items-center space-x-1">
-                <span className="text-[11px] font-semibold text-slate-600 mr-1">Garantie * :</span>
-                {GUARANTEE_OPTIONS.map((g) => (
-                  <button
-                    key={g.value}
-                    type="button"
-                    onClick={() => setGuaranteeType(g.value)}
-                    title={g.desc}
-                    className={`px-2.5 py-1 rounded-md text-xs font-bold transition-all ${
-                      guaranteeType === g.value
-                        ? 'bg-[#0f3854] text-white shadow-xs'
-                        : 'bg-white text-slate-600 border border-slate-200 hover:border-slate-300'
-                    }`}
-                  >
-                    {g.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="text-[11px] font-semibold text-slate-600 mr-1" title="Cliquez sur plusieurs garanties si besoin (ex: RC + Dommages)">
+                  Garantie(s) * :
+                </span>
+                {GUARANTEE_OPTIONS.map((g) => {
+                  const isSelected = selectedGuarantees.includes(g.value);
+                  return (
+                    <button
+                      key={g.value}
+                      type="button"
+                      onClick={() => toggleGuarantee(g.value)}
+                      title={`${g.desc} — cliquer pour sélectionner ou désélectionner`}
+                      className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-md text-xs font-bold transition-all cursor-pointer ${
+                        isSelected
+                          ? 'bg-[#0f3854] text-white shadow-xs'
+                          : 'bg-white text-slate-600 border border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      {isSelected && <Check className="w-3 h-3" />}
+                      <span>{g.label}</span>
+                    </button>
+                  );
+                })}
+                <span className="text-[10px] text-slate-400 ml-1 hidden sm:inline">
+                  (multi-choix : ex. RC + Dommages)
+                </span>
               </div>
+            </div>
+
+            {/* Suivi du dossier : Moi (Valentine) ou Mon collaborateur */}
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/80">
+              <span className="text-[11px] font-semibold text-slate-600 flex items-center space-x-1">
+                <UserCheck className="w-3.5 h-3.5 text-[#0f3854]" />
+                <span>Dossier suivi par :</span>
+              </span>
+              <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setAssignedMode('Valentine')}
+                  className={`px-3 py-1 rounded-md text-xs font-bold transition-colors cursor-pointer ${
+                    assignedMode === 'Valentine'
+                      ? 'bg-[#0f3854] text-white shadow-2xs'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Moi (Valentine)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAssignedMode('Collaborateur')}
+                  className={`px-3 py-1 rounded-md text-xs font-bold transition-colors cursor-pointer ${
+                    assignedMode === 'Collaborateur'
+                      ? 'bg-indigo-700 text-white shadow-2xs'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Mon collaborateur
+                </button>
+              </div>
+              {assignedMode === 'Collaborateur' && (
+                <input
+                  type="text"
+                  value={collabName}
+                  onChange={(e) => setCollabName(e.target.value)}
+                  placeholder="Prénom / Nom du collaborateur (optionnel)"
+                  className="flex-1 min-w-[200px] max-w-xs rounded-lg border-indigo-300 p-1.5 border bg-white text-xs font-medium text-indigo-950"
+                />
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-6 gap-3">
@@ -330,26 +527,66 @@ export const CreateMissionModal: React.FC<CreateMissionModalProps> = ({
             </div>
           </div>
 
-          {/* 2. Donneur d'ordre, Compagnie, Courtier, Assuré, Avocat */}
+          {/* 2. Donneur d'ordre (avec mémoire clients), Compagnie, Courtier, Assuré, Avocat */}
           <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[11px] font-bold uppercase tracking-wider text-[#0f3854]">
                 2. Donneur d'ordre, Compagnie, Courtier, Assuré & Avocat
               </span>
-              <span className="text-[11px] text-slate-500">Le Donneur d'ordre et la Réf. Compagnie servent à la facturation</span>
+              <span className="text-[11px] text-slate-500">
+                {mergedClients.length > 0
+                  ? `${mergedClients.length} client(s) mémorisé(s) avec adresse de facturation`
+                  : "Le Donneur d'ordre et la Réf. Compagnie servent à la facturation"}
+              </span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
+              <div className="relative">
                 <label className="block text-slate-700 font-semibold mb-1">Donneur d'ordre (Client facturé) *</label>
                 <input
                   type="text"
                   value={insuranceClient}
-                  onChange={(e) => setInsuranceClient(e.target.value)}
+                  onFocus={() => setShowClientSuggestions(true)}
+                  onBlur={() => setTimeout(() => setShowClientSuggestions(false), 160)}
+                  onChange={(e) => handleClientInputChange(e.target.value)}
                   placeholder="ex: AXA XL, HELVETIA, ALSTOM..."
                   required
+                  autoComplete="off"
                   className="w-full rounded-lg border-slate-300 p-2 border bg-white font-semibold"
                 />
+                {showClientSuggestions && filteredClientSuggestions.length > 0 && (
+                  <div className="absolute left-0 right-0 top-full mt-1 bg-white border border-slate-200 rounded-xl shadow-lg z-30 max-h-52 overflow-y-auto divide-y divide-slate-100">
+                    <div className="px-2.5 py-1 bg-slate-50 text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center space-x-1">
+                      <Building2 className="w-3 h-3 text-[#0f3854]" />
+                      <span>Clients mémorisés (clic pour pré-remplir)</span>
+                    </div>
+                    {filteredClientSuggestions.map((entry) => (
+                      <button
+                        key={entry.id || entry.name}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectRememberedClient(entry);
+                        }}
+                        className="w-full text-left px-3 py-2 hover:bg-sky-50 transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">{entry.name}</span>
+                          {entry.billing_address && (
+                            <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded shrink-0">
+                              Adresse mémorisée
+                            </span>
+                          )}
+                        </div>
+                        {entry.billing_address && (
+                          <span className="text-[11px] text-slate-500 block truncate mt-0.5">
+                            {entry.billing_address}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <div>
                 <label className="block text-slate-600 font-medium mb-1">Interlocuteur Donneur d'ordre</label>
@@ -449,11 +686,24 @@ export const CreateMissionModal: React.FC<CreateMissionModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-slate-600 font-medium mb-1">Adresse de facturation du client (pour la note d'honoraires Word)</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-slate-600 font-medium">
+                  Adresse de facturation du client (mémorisée automatiquement pour les prochains dossiers)
+                </label>
+                {billingAutoFilled && billingAddress.trim() && (
+                  <span className="inline-flex items-center space-x-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                    <Check className="w-3 h-3" />
+                    <span>Adresse pré-remplie depuis la mémoire client</span>
+                  </span>
+                )}
+              </div>
               <textarea
                 rows={2}
                 value={billingAddress}
-                onChange={(e) => setBillingAddress(e.target.value)}
+                onChange={(e) => {
+                  setBillingAddress(e.target.value);
+                  setBillingAutoFilled(false);
+                }}
                 placeholder="ex: AXA XL — Tour Majunga, La Défense 9, 6 Place de la Pyramide, 92800 PUTEAUX"
                 className="w-full rounded-lg border-slate-300 p-2 border bg-white"
               />

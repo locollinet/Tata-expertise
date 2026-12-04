@@ -23,6 +23,50 @@ export type GuaranteeType =
   | 'EAD'
   | 'Autre';
 
+export const GUARANTEE_TYPE_OPTIONS: GuaranteeType[] = [
+  'RC',
+  'Dommages',
+  'TRME',
+  'EAD',
+  'Autre',
+];
+
+export function parseGuaranteeTypes(raw?: string | null): string[] {
+  if (!raw || !String(raw).trim()) return ['RC'];
+  const tokens = String(raw)
+    .split(/\s*(?:\+|,|\/|;|\bet\b)\s*/i)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const normalized: string[] = [];
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    let canonical = tok;
+    if (low === 'rc') canonical = 'RC';
+    else if (low === 'dommage' || low === 'dommages') canonical = 'Dommages';
+    else if (low === 'trme') canonical = 'TRME';
+    else if (low === 'ead') canonical = 'EAD';
+    else if (low === 'autre') canonical = 'Autre';
+    if (!normalized.includes(canonical)) normalized.push(canonical);
+  }
+  return normalized.length > 0 ? normalized : ['RC'];
+}
+
+export function formatGuaranteeTypes(types: string[]): string {
+  const cleaned = Array.from(
+    new Set(types.map((t) => String(t || '').trim()).filter(Boolean))
+  );
+  return cleaned.length > 0 ? cleaned.join(' + ') : 'RC';
+}
+
+export interface ClientDirectoryEntry {
+  id: string;
+  name: string;
+  billing_address: string;
+  default_contact?: string;
+  insurer_company?: string;
+  updated_at?: string;
+}
+
 export interface AdverseParty {
   id?: string;
   party_name: string;    // Ex: SGP, VINCI...
@@ -110,6 +154,7 @@ export interface Mission {
   judicial_expert?: string; // Expert judiciaire désigné (si expertise judiciaire)
   is_judicial?: boolean; // Mode dossier judiciaire (débloque NAP, Pré-rapport, Dires de partie 1..N)
   co_signer?: string; // Co-signataire éventuel (ex: Alexandre Popineau)
+  assigned_to?: string; // Qui suit le dossier : 'Valentine' | 'Collaborateur' | nom personnalisé
   incident_date?: string;
   reception_date: string;
   description: string; // Briève description

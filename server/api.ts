@@ -9,6 +9,7 @@ import { GoogleGenAI, ThinkingLevel, createPartFromUri } from '@google/genai';
 import { generateInvoiceDocx, generateReportDocx, generateDeliverableDocx, buildDeliverableDefaults, getDeliverableTypeLabel } from './docx.ts';
 import { generateMonthlyComptaWorkbook } from './excel.ts';
 import type { Invoice, InvoiceLine, ReportDraft, Attendee, Photo, DamageLine, DeliverableType, DeliverableRequestPayload } from '../shared/types.ts';
+import { parseGuaranteeTypes } from '../shared/types.ts';
 import { BASE_VALENTINE_FOLDERS, JUDICIAL_VALENTINE_FOLDERS, VALENTINE_FOLDERS, resolveValentineExportFolder } from '../shared/folderMapping.ts';
 import JSZip from 'jszip';
 
@@ -279,6 +280,149 @@ apiRouter.get('/dashboard', (_req, res) => {
   });
 });
 
+// ---------------- MÉMOIRE CLIENTS & ADRESSES DE FACTURATION ----------------
+function upsertClientDirectory(
+  name?: string | null,
+  billingAddress?: string | null,
+  defaultContact?: string | null,
+  insurerCompany?: string | null
+) {
+  const cleanName = String(name || '').trim();
+  if (!cleanName || cleanName.toLowerCase() === 'client' || cleanName === '-') return;
+  const cleanAddr = String(billingAddress || '').trim();
+  const cleanContact = String(defaultContact || '').trim();
+  const cleanInsurer = String(insurerCompany || '').trim();
+  try {
+    const existing = db
+      .prepare('SELECT id, name, billing_address, default_contact, insurer_company FROM client_directory WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))')
+      .get(cleanName) as any;
+    if (existing) {
+      db.prepare(`
+        UPDATE client_directory
+        SET billing_address = ?, default_contact = ?, insurer_company = ?, updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        cleanAddr || existing.billing_address || '',
+        cleanContact || existing.default_contact || '',
+        cleanInsurer || existing.insurer_company || '',
+        existing.id
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO client_directory (id, name, billing_address, default_contact, insurer_company, updated_at)
+        VALUES (?, ?, ?, ?, ?, datetime('now'))
+      `).run(`cli-${uuidv4().slice(0, 8)}`, cleanName, cleanAddr, cleanContact, cleanInsurer);
+    }
+  } catch (err) {
+    console.warn('[ClientDirectory] Upsert ignoré:', err);
+  }
+}
+
+apiRouter.get('/clients', (_req, res) => {
+  seedData();
+  const byKey = new Map<string, {
+    id: string;
+    name: string;
+    billing_address: string;
+    default_contact: string;
+    insurer_company: string;
+    updated_at: string;
+  }>();
+
+  const isUsefulAddr = (v?: string | null) => {
+    const s = String(v || '').trim();
+    return Boolean(s && s !== '-' && s.toLowerCase() !== 'n/a');
+  };
+
+  // 1. Explicit directory entries (highest priority)
+  const dirRows = db.prepare('SELECT * FROM client_directory ORDER BY updated_at DESC').all() as any[];
+  for (const r of dirRows) {
+    const name = String(r.name || '').trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    byKey.set(key, {
+      id: r.id,
+      name,
+      billing_address: isUsefulAddr(r.billing_address) ? String(r.billing_address).trim() : '',
+      default_contact: String(r.default_contact || '').trim(),
+      insurer_company: String(r.insurer_company || '').trim(),
+      updated_at: r.updated_at || '',
+    });
+  }
+
+  // 2. Existing missions (most recently updated / received first)
+  const missionRows = db.prepare(`
+    SELECT insurance_client, billing_address, client_contact, insurer_company, updated_at, reception_date
+    FROM missions
+    WHERE insurance_client IS NOT NULL AND TRIM(insurance_client) != ''
+    ORDER BY updated_at DESC, reception_date DESC
+  `).all() as any[];
+  for (const m of missionRows) {
+    const name = String(m.insurance_client || '').trim();
+    if (!name || name.toLowerCase() === 'client' || name === '-') continue;
+    const key = name.toLowerCase();
+    const addr = isUsefulAddr(m.billing_address) ? String(m.billing_address).trim() : '';
+    const contact = String(m.client_contact || '').trim();
+    const insurer = String(m.insurer_company || '').trim();
+    const cur = byKey.get(key);
+    if (!cur) {
+      byKey.set(key, {
+        id: `mcli-${key}`,
+        name,
+        billing_address: addr,
+        default_contact: contact,
+        insurer_company: insurer,
+        updated_at: m.updated_at || m.reception_date || '',
+      });
+    } else {
+      if (!cur.billing_address && addr) cur.billing_address = addr;
+      if (!cur.default_contact && contact) cur.default_contact = contact;
+      if (!cur.insurer_company && insurer) cur.insurer_company = insurer;
+    }
+  }
+
+  // 3. Historical invoices (fills missing billing addresses for legacy clients)
+  const invoiceRows = db.prepare(`
+    SELECT client_name, client_address, date
+    FROM invoices
+    WHERE client_name IS NOT NULL AND TRIM(client_name) != '' AND status != 'annule'
+    ORDER BY date DESC, invoice_number DESC
+  `).all() as any[];
+  for (const inv of invoiceRows) {
+    const name = String(inv.client_name || '').trim();
+    if (!name || name.toLowerCase() === 'client' || name === '-') continue;
+    const key = name.toLowerCase();
+    const addr = isUsefulAddr(inv.client_address) ? String(inv.client_address).trim() : '';
+    const cur = byKey.get(key);
+    if (!cur) {
+      byKey.set(key, {
+        id: `icli-${key}`,
+        name,
+        billing_address: addr,
+        default_contact: '',
+        insurer_company: '',
+        updated_at: inv.date || '',
+      });
+    } else if (!cur.billing_address && addr) {
+      cur.billing_address = addr;
+    }
+  }
+
+  const list = Array.from(byKey.values()).sort((a, b) =>
+    a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' })
+  );
+  res.json(list);
+});
+
+apiRouter.post('/clients', (req, res) => {
+  const { name, billing_address = '', default_contact = '', insurer_company = '' } = req.body || {};
+  if (!name || !String(name).trim()) {
+    return res.status(400).json({ error: 'Le nom du client est obligatoire' });
+  }
+  upsertClientDirectory(name, billing_address, default_contact, insurer_company);
+  res.json({ message: 'Client mémorisé' });
+});
+
 // ---------------- MISSIONS / DOSSIERS ----------------
 apiRouter.get('/missions', (req, res) => {
   seedData();
@@ -292,10 +436,6 @@ apiRouter.get('/missions', (req, res) => {
   if (statusFilter && statusFilter !== 'all') {
     sql += ' AND status = ?';
     params.push(statusFilter);
-  }
-  if (guaranteeFilter && guaranteeFilter !== 'all') {
-    sql += ' AND guarantee_type = ?';
-    params.push(guaranteeFilter);
   }
 
   sql += " ORDER BY CASE WHEN status = 'cloture' THEN 1 ELSE 0 END ASC, reception_date DESC, code DESC";
@@ -367,6 +507,7 @@ apiRouter.get('/missions', (req, res) => {
       return {
         ...m,
         guarantee_type: m.guarantee_type || 'RC',
+        assigned_to: m.assigned_to || 'Valentine',
         is_judicial: Boolean(m.is_judicial || m.court_reference || m.judicial_expert),
         adverse_parties,
         stake_history,
@@ -383,13 +524,17 @@ apiRouter.get('/missions', (req, res) => {
       };
     })
     .filter(m => {
+      if (guaranteeFilter && guaranteeFilter !== 'all') {
+        const guarantees = parseGuaranteeTypes(m.guarantee_type);
+        if (!guarantees.includes(guaranteeFilter)) return false;
+      }
       if (!query) return true;
       if (m.matched_pieces && m.matched_pieces.length > 0) return true;
       const advStr = (m.adverse_parties || [])
         .map((p: any) => `${p.party_name || ''} ${p.insurer_name || ''} ${p.expert_firm || ''} ${p.expert_name || ''} ${p.lawyer_name || ''} ${p.reference || ''}`)
         .join(' ')
         .toLowerCase();
-      const hay = `${m.code || ''} ${m.title || ''} ${m.case_reference || ''} ${m.guarantee_type || ''} ${m.insurance_client || ''} ${m.client_contact || ''} ${m.insurer_company || ''} ${m.insured_party || ''} ${m.insured_contact || ''} ${m.insured_reference || ''} ${m.broker_name || ''} ${m.broker_reference || ''} ${m.client_lawyer || ''} ${m.judicial_expert || ''} ${m.third_parties || ''} ${advStr}`.toLowerCase();
+      const hay = `${m.code || ''} ${m.title || ''} ${m.case_reference || ''} ${m.guarantee_type || ''} ${m.assigned_to || ''} ${m.insurance_client || ''} ${m.client_contact || ''} ${m.insurer_company || ''} ${m.insured_party || ''} ${m.insured_contact || ''} ${m.insured_reference || ''} ${m.broker_name || ''} ${m.broker_reference || ''} ${m.client_lawyer || ''} ${m.judicial_expert || ''} ${m.third_parties || ''} ${advStr}`.toLowerCase();
       return hay.includes(query);
     });
 
@@ -401,7 +546,7 @@ apiRouter.post('/missions', (req, res) => {
     code, title, case_reference, guarantee_type = 'RC', status = 'en_cours', insurance_client, client_contact,
     insurer_company, insured_party, insured_contact, insured_reference, broker_name, broker_reference,
     client_lawyer, third_parties, adverse_parties, stake_amount,
-    court_reference, judicial_expert, is_judicial, co_signer = '', incident_date, reception_date = new Date().toISOString().slice(0, 10),
+    court_reference, judicial_expert, is_judicial, co_signer = '', assigned_to = 'Valentine', incident_date, reception_date = new Date().toISOString().slice(0, 10),
     description = '', preliminary_analysis = '', pv_dommages_date = '', expertise_operations,
     current_step = '', next_action = '', next_deadline, billing_contact_name,
     billing_address, custom_hourly_rate = 190, custom_travel_rate = 135, custom_km_rate = 0.95
@@ -440,6 +585,8 @@ apiRouter.post('/missions', (req, res) => {
       ];
 
   const isJudicialFlag = Boolean(is_judicial || court_reference || judicial_expert) ? 1 : 0;
+  const resolvedAssignedTo = String(assigned_to || 'Valentine').trim() || 'Valentine';
+  const nowIso = new Date().toISOString();
   const id = `m-${uuidv4().slice(0, 8)}`;
   try {
     db.prepare(`
@@ -447,28 +594,31 @@ apiRouter.post('/missions', (req, res) => {
         id, code, title, case_reference, guarantee_type, status, insurance_client, client_contact,
         insurer_company, insured_party, insured_contact, insured_reference, broker_name, broker_reference,
         client_lawyer, third_parties, adverse_parties, stake_amount, initial_stake_amount, stake_history,
-        court_reference, judicial_expert, is_judicial, co_signer, incident_date, reception_date,
+        court_reference, judicial_expert, is_judicial, co_signer, assigned_to, incident_date, reception_date,
         description, preliminary_analysis, pv_dommages_date, expertise_operations,
         current_step, next_action, next_deadline, billing_contact_name,
-        billing_address, custom_hourly_rate, custom_travel_rate, custom_km_rate
+        billing_address, custom_hourly_rate, custom_travel_rate, custom_km_rate, created_at, updated_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?
       )
     `).run(
       id, code, title, case_reference, guarantee_type || 'RC', status, insurance_client, client_contact || null,
       insurer_company || null, insured_party || null, insured_contact || null, insured_reference || null, broker_name || null, broker_reference || null,
       client_lawyer || null, derivedThirdParties || null, JSON.stringify(parsedAdverse), numericStake, numericStake, JSON.stringify(initialHistory),
-      court_reference || null, judicial_expert || null, isJudicialFlag, co_signer || '', incident_date || null, reception_date,
+      court_reference || null, judicial_expert || null, isJudicialFlag, co_signer || '', resolvedAssignedTo, incident_date || null, reception_date,
       description, preliminary_analysis || '', pv_dommages_date || '', JSON.stringify(defaultOps),
       current_step || '', next_action || '', next_deadline || null, billing_contact_name || null,
-      billing_address || null, custom_hourly_rate, custom_travel_rate, custom_km_rate
+      billing_address || null, custom_hourly_rate, custom_travel_rate, custom_km_rate, nowIso, nowIso
     );
+
+    // Mémoriser le client et son adresse de facturation pour les prochaines fiches
+    upsertClientDirectory(insurance_client, billing_address, client_contact, insurer_company);
 
     // Create default report draft
     db.prepare(`
@@ -518,6 +668,7 @@ apiRouter.get('/missions/:id', (req, res) => {
   res.json({
     ...mission,
     guarantee_type: mission.guarantee_type || 'RC',
+    assigned_to: mission.assigned_to || 'Valentine',
     is_judicial: Boolean(mission.is_judicial || mission.court_reference || mission.judicial_expert),
     adverse_parties: parseJsonSafe<any[]>(mission.adverse_parties, []),
     stake_history: parseJsonSafe<any[]>(mission.stake_history, []),
@@ -594,13 +745,21 @@ apiRouter.put('/missions/:id', (req, res) => {
       }
     }
 
+    const resolvedClient = m.insurance_client ?? existing.insurance_client;
+    const resolvedBillingAddr = m.billing_address !== undefined ? m.billing_address : existing.billing_address;
+    const resolvedClientContact = m.client_contact !== undefined ? m.client_contact : existing.client_contact;
+    const resolvedInsurer = m.insurer_company !== undefined ? m.insurer_company : existing.insurer_company;
+    const resolvedAssignedTo = m.assigned_to !== undefined
+      ? (String(m.assigned_to || 'Valentine').trim() || 'Valentine')
+      : (existing.assigned_to || 'Valentine');
+
     db.prepare(`
       UPDATE missions SET
         title = ?, case_reference = ?, guarantee_type = ?, status = ?, insurance_client = ?, client_contact = ?,
         insurer_company = ?, insured_party = ?, insured_contact = ?, insured_reference = ?, broker_name = ?, broker_reference = ?,
         client_lawyer = ?, third_parties = ?, adverse_parties = ?,
         stake_amount = ?, initial_stake_amount = ?, stake_history = ?,
-        court_reference = ?, judicial_expert = ?, is_judicial = ?, co_signer = ?, incident_date = ?, reception_date = ?,
+        court_reference = ?, judicial_expert = ?, is_judicial = ?, co_signer = ?, assigned_to = ?, incident_date = ?, reception_date = ?,
         description = ?, preliminary_analysis = ?, pv_dommages_date = ?, expertise_operations = ?,
         current_step = ?, next_action = ?, next_deadline = ?, billing_contact_name = ?,
         billing_address = ?, custom_hourly_rate = ?, custom_travel_rate = ?, custom_km_rate = ?,
@@ -611,9 +770,9 @@ apiRouter.put('/missions/:id', (req, res) => {
       m.case_reference ?? existing.case_reference,
       m.guarantee_type !== undefined ? m.guarantee_type : (existing.guarantee_type || 'RC'),
       m.status ?? existing.status,
-      m.insurance_client ?? existing.insurance_client,
-      m.client_contact !== undefined ? m.client_contact : existing.client_contact,
-      m.insurer_company !== undefined ? m.insurer_company : existing.insurer_company,
+      resolvedClient,
+      resolvedClientContact,
+      resolvedInsurer,
       m.insured_party !== undefined ? m.insured_party : existing.insured_party,
       m.insured_contact !== undefined ? m.insured_contact : existing.insured_contact,
       m.insured_reference !== undefined ? m.insured_reference : existing.insured_reference,
@@ -629,6 +788,7 @@ apiRouter.put('/missions/:id', (req, res) => {
       m.judicial_expert !== undefined ? m.judicial_expert : existing.judicial_expert,
       m.is_judicial !== undefined ? (m.is_judicial ? 1 : 0) : (existing.is_judicial ? 1 : 0),
       m.co_signer !== undefined ? m.co_signer : (existing.co_signer || ''),
+      resolvedAssignedTo,
       m.incident_date !== undefined ? m.incident_date : existing.incident_date,
       m.reception_date ?? existing.reception_date,
       m.description !== undefined ? m.description : existing.description,
@@ -639,7 +799,7 @@ apiRouter.put('/missions/:id', (req, res) => {
       m.next_action !== undefined ? m.next_action : existing.next_action,
       m.next_deadline !== undefined ? m.next_deadline : existing.next_deadline,
       m.billing_contact_name !== undefined ? m.billing_contact_name : existing.billing_contact_name,
-      m.billing_address !== undefined ? m.billing_address : existing.billing_address,
+      resolvedBillingAddr,
       m.custom_hourly_rate ?? existing.custom_hourly_rate,
       m.custom_travel_rate ?? existing.custom_travel_rate,
       m.custom_km_rate ?? existing.custom_km_rate,
@@ -647,6 +807,9 @@ apiRouter.put('/missions/:id', (req, res) => {
       m.custom_vat_rate ?? existing.custom_vat_rate,
       req.params.id
     );
+
+    upsertClientDirectory(resolvedClient, resolvedBillingAddr, resolvedClientContact, resolvedInsurer);
+
     res.json({
       message: "Dossier mis à jour avec succès",
       stake_history: stakeHistory,
@@ -720,23 +883,47 @@ apiRouter.put('/activities/:id', (req, res) => {
   if (!act) return res.status(404).json({ error: "Activité introuvable" });
   if (act.status === 'facture') return res.status(400).json({ error: "Impossible de modifier une activité déjà facturée" });
 
+  let targetMissionId = act.mission_id;
+  let targetMissionCode = act.mission_code;
+  let targetMissionRow: any = null;
+  if (req.body.mission_id && req.body.mission_id !== act.mission_id) {
+    targetMissionRow = db.prepare('SELECT id, code, custom_hourly_rate, custom_travel_rate FROM missions WHERE id = ?').get(req.body.mission_id) as any;
+    if (!targetMissionRow) return res.status(404).json({ error: "Dossier cible introuvable" });
+    targetMissionId = targetMissionRow.id;
+    targetMissionCode = targetMissionRow.code;
+  } else {
+    targetMissionRow = db.prepare('SELECT id, code, custom_hourly_rate, custom_travel_rate FROM missions WHERE id = ?').get(targetMissionId) as any;
+  }
+
   const newCategory = req.body.category ?? act.category;
   const newDate = req.body.date ?? act.date;
   const newHours = req.body.hours !== undefined ? Number(req.body.hours) : Number(act.hours);
-  const newRate = req.body.hourly_rate !== undefined ? Number(req.body.hourly_rate) : Number(act.hourly_rate);
+
+  let newRate = Number(act.hourly_rate);
+  if (req.body.hourly_rate !== undefined) {
+    newRate = Number(req.body.hourly_rate);
+  } else if (
+    (req.body.category !== undefined && (newCategory === 'deplacement') !== (act.category === 'deplacement')) ||
+    (req.body.mission_id && req.body.mission_id !== act.mission_id)
+  ) {
+    newRate = newCategory === 'deplacement'
+      ? Number(targetMissionRow?.custom_travel_rate || 135)
+      : Number(targetMissionRow?.custom_hourly_rate || 190);
+  }
+
   const newLabel = req.body.label !== undefined
     ? (String(req.body.label).trim() || DEFAULT_ACTIVITY_LABELS[newCategory] || act.label)
-    : (req.body.category ? (DEFAULT_ACTIVITY_LABELS[newCategory] || act.label) : act.label);
+    : (req.body.category && req.body.category !== act.category ? (DEFAULT_ACTIVITY_LABELS[newCategory] || act.label) : act.label);
   const newNotes = req.body.notes !== undefined ? req.body.notes : act.notes;
   const newTotalHT = Math.round(newHours * newRate * 100) / 100;
 
   db.prepare(`
     UPDATE activities
-    SET date = ?, category = ?, label = ?, hours = ?, hourly_rate = ?, total_ht = ?, notes = ?
+    SET mission_id = ?, mission_code = ?, date = ?, category = ?, label = ?, hours = ?, hourly_rate = ?, total_ht = ?, notes = ?
     WHERE id = ?
-  `).run(newDate, newCategory, newLabel, newHours, newRate, newTotalHT, newNotes, req.params.id);
+  `).run(targetMissionId, targetMissionCode, newDate, newCategory, newLabel, newHours, newRate, newTotalHT, newNotes, req.params.id);
 
-  res.json({ id: req.params.id, hours: newHours, total_ht: newTotalHT, message: "Pointage mis à jour" });
+  res.json({ id: req.params.id, mission_id: targetMissionId, mission_code: targetMissionCode, hours: newHours, total_ht: newTotalHT, message: "Pointage mis à jour" });
 });
 
 apiRouter.delete('/activities/:id', (req, res) => {
@@ -3733,7 +3920,10 @@ apiRouter.post('/assistant/chat', async (req, res) => {
     'phrases', 'phrase', 'gros', 'grand', 'meilleur', 'liste', 'lister', 'montre', 'affiche', 'chercher', 'trouve',
     'impaye', 'impayes', 'impayee', 'impayees', 'regle', 'regles', 'emis', 'emises', 'attente', 'facturer',
     'pointage', 'pointages', 'vacation', 'vacations', 'heure', 'heures', 'tableau', 'recap', 'recapitulatif',
-    'dernier', 'derniers', 'derniere', 'dernieres', 'recent', 'recents', 'semaine', 'aujourdhui', 'hier',
+    'dernier', 'derniers', 'derniere', 'dernieres', 'dernierement', 'recent', 'recents', 'recente', 'recentes',
+    'ouvert', 'ouverte', 'ouverts', 'ouvertes', 'ouvrir', 'cree', 'creee', 'crees', 'creees', 'creer',
+    'ajoute', 'ajoutee', 'ajoutes', 'nouveau', 'nouveaux', 'nouvelle', 'nouvelles', 'aije',
+    'semaine', 'aujourdhui', 'hier',
     'enregistre', 'enregistres', 'enregistree', 'enregistrees', 'date', 'dates', 'libelle', 'montant',
     'janvier', 'fevrier', 'mars', 'avril', 'mai', 'juin', 'juillet', 'aout', 'septembre', 'octobre', 'novembre', 'decembre',
   ]);
@@ -3867,13 +4057,42 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
     /\b(chiffre|ca\b|factur|impay|tva|compta|recette|depense|bilan|client|top|avoir|regl|encaisse|frais|palier|seuil)\b/i.test(normalizedQuery) ||
     mentionedYears.length > 0 ||
     mentionedInvoiceNums.length > 0;
-  const wantsDeadlinesOrMissions = /\b(echeance|delai|dire|deplacement|voyage|clotur|actif|judiciaire|combien)\b/i.test(normalizedQuery);
+  const wantsDeadlinesOrMissions = /\b(echeance|delai|dire|deplacement|voyage|clotur|actif|judiciaire|combien|dossier|dossiers|mission|missions|ouvert|ouverte|cree|creee|recent|recents|recente|nouveau|nouvelle|dernier|derniere|garantie|collab)\b/i.test(normalizedQuery);
   const wantsGeneral = !wantsPointages && !wantsBillingOrCompta && !wantsDeadlinesOrMissions && !focusMissionDetails;
+
+  // Distinguish actual creation timestamp (created_at) vs reception_date (<= today) vs future/typo reception dates
+  const isValidNonFutureReception = (m: any) => Boolean(m.reception_date && String(m.reception_date) <= todayIso);
+  const latestCreatedMissions = [...allMissionsBasic]
+    .sort((a, b) => {
+      const ca = String(a.created_at || '');
+      const cb = String(b.created_at || '');
+      if (ca !== cb) return cb.localeCompare(ca);
+      // Tie-breaker when imported missions share the same created_at: never let a future typo date beat a valid date <= today
+      const aValid = isValidNonFutureReception(a) ? 1 : 0;
+      const bValid = isValidNonFutureReception(b) ? 1 : 0;
+      if (aValid !== bValid) return bValid - aValid;
+      return (
+        String(b.reception_date || '').localeCompare(String(a.reception_date || '')) ||
+        String(b.code || '').localeCompare(String(a.code || ''))
+      );
+    })
+    .slice(0, 10);
+  const latestReceivedUpToToday = allMissionsBasic
+    .filter(m => m.reception_date && String(m.reception_date) <= todayIso)
+    .sort((a, b) => String(b.reception_date || '').localeCompare(String(a.reception_date || '')) || String(b.created_at || '').localeCompare(String(a.created_at || '')))
+    .slice(0, 10);
+  const futureReceptionMissions = allMissionsBasic
+    .filter(m => m.reception_date && String(m.reception_date) > todayIso)
+    .slice(0, 5);
+  const newestCreated = latestCreatedMissions[0] || null;
+  const newestReceived = latestReceivedUpToToday[0] || null;
 
   const contextSections: string[] = [];
   contextSections.push(
-    `=== REPÈRES CABINET VP EXPERTISE (${todayIso}) ===\n` +
+    `=== REPÈRES CABINET VP EXPERTISE (Date du jour : ${todayIso}) ===\n` +
     `- Dossiers : ${totalMissionsCount} total (${activeMissionsCount} actifs, ${closedMissionsCount} clôturés, ${judicialCount} judiciaires)\n` +
+    `- Dernier dossier créé dans l'app (par created_at) : ${newestCreated ? `[${newestCreated.code}] ${newestCreated.title} (${newestCreated.insurance_client || 'N/A'}) — Créé le ${newestCreated.created_at} | Date de réception : ${newestCreated.reception_date || 'N/A'}` : 'Aucun'}\n` +
+    `- Dernier dossier ouvert/reçu (reception_date <= ${todayIso}) : ${newestReceived ? `[${newestReceived.code}] ${newestReceived.title} (${newestReceived.insurance_client || 'N/A'}) — Réception : ${newestReceived.reception_date} | Créé le : ${newestReceived.created_at || 'N/A'}` : 'Aucun'}\n` +
     `- Factures (2017–2026) : ${totalInvoicesAll} factures (${formatEurFr(cumulativeHT)} € HT) | Impayés : ${unpaidSummary.c} fact. (${formatEurFr(unpaidSummary.total_ttc)} € TTC)\n` +
     `- Pointages à facturer : ${unbilledActivitiesTotalHours} h (${globalNatureSummary}) sur ${unbilledActivitiesByMission.length} dossiers (${formatEurFr(unbilledActivitiesTotalHT)} € HT honoraires, ${formatEurFr(totalUnbilledHT)} € HT avec frais) | ${unbilledActivitiesLinesCount} lignes à facturer (${totalActivitiesCount} au total)\n` +
     `- Dernier pointage en base : ${latestActivityRow ? `${latestActivityRow.date} [${latestActivityRow.mission_code}] ${latestActivityRow.label} (${latestActivityRow.hours}h)` : 'Aucun'}`
@@ -3921,13 +4140,19 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
   }
 
   if (wantsDeadlinesOrMissions || wantsGeneral) {
-    const recentActiveSample = allMissionsBasic.filter(m => m.status !== 'cloture').slice(0, 15);
     contextSections.push(
-      `=== ÉCHÉANCES & DOSSIERS RÉCENTS ===\n` +
-      `- Répartition par année : ${missionsByYear.map(r => `${r.year}:${r.total}(${r.active_count}act/${r.closed_count}clos)`).join(' | ')}\n` +
+      `=== DERNIERS DOSSIERS CRÉÉS & OUVERTS ===\n` +
+      `- 10 derniers dossiers créés dans l'app (triés par date de création created_at DESC) :\n` +
+      latestCreatedMissions.map(m => `  * [${m.code}] ${String(m.title || '').slice(0, 50)} (${m.insurance_client || 'N/A'}) | Réception: ${m.reception_date || 'N/A'} | Créé le: ${m.created_at || 'N/A'} | Suivi: ${m.assigned_to || 'Valentine'} | Garantie: ${m.guarantee_type || 'RC'} | Statut: ${m.status}`).join('\n') +
+      `\n- 10 derniers dossiers par date de réception <= ${todayIso} :\n` +
+      latestReceivedUpToToday.map(m => `  * [${m.code}] ${String(m.title || '').slice(0, 50)} (${m.insurance_client || 'N/A'}) | Réception: ${m.reception_date} | Créé le: ${m.created_at || 'N/A'} | Statut: ${m.status}`).join('\n') +
+      (futureReceptionMissions.length > 0
+        ? `\n- Note : dossier(s) avec une date de réception future (> ${todayIso}, probable erreur de saisie de date) : ` +
+          futureReceptionMissions.map(m => `[${m.code}] ${String(m.title || '').slice(0, 40)} (réception saisie: ${m.reception_date}, créé le: ${m.created_at || 'N/A'})`).join(' | ')
+        : '') +
+      `\n- Répartition par année : ${missionsByYear.map(r => `${r.year}:${r.total}(${r.active_count}act/${r.closed_count}clos)`).join(' | ')}\n` +
       `- Échéances (${deadlinesMissions.length}) : ${deadlinesMissions.map(d => `${d.next_deadline} [${d.code}] ${d.next_action}`).join(' | ') || 'Aucune'}\n` +
-      `- Déplacements prévus (${upcomingTravels.length}) : ${upcomingTravels.map(t => `${t.start_date} [${t.mission_code}] ${t.destination}`).join(' | ') || 'Aucun'}\n` +
-      `- 15 dossiers actifs récents : ${recentActiveSample.map(m => `[${m.code}] ${String(m.title || '').slice(0, 35)} (${m.insurance_client || 'N/A'})`).join(' | ')}`
+      `- Déplacements prévus (${upcomingTravels.length}) : ${upcomingTravels.map(t => `${t.start_date} [${t.mission_code}] ${t.destination}`).join(' | ') || 'Aucun'}`
     );
   }
 
@@ -3938,7 +4163,7 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
     contextSections.push(
       `=== DOSSIERS CORRESPONDANT À LA RECHERCHE ===\n` +
       matchedMissionsList
-        .map(m => `* [${m.code}] (${m.status}) ${m.title} — ${m.insurance_client || 'N/A'} | Facturé: ${formatEurFr(m.total_billed_ht)} € HT | À facturer: ${formatEurFr(m.total_unbilled_ht)} € HT (${m.unbilled_hours}h)`)
+        .map(m => `* [${m.code}] (${m.status}) ${m.title} — ${m.insurance_client || 'N/A'} | Réception: ${m.reception_date || 'N/A'} | Créé: ${m.created_at || 'N/A'} | Suivi: ${m.assigned_to || 'Valentine'} | Facturé: ${formatEurFr(m.total_billed_ht)} € HT | À facturer: ${formatEurFr(m.total_unbilled_ht)} € HT (${m.unbilled_hours}h)`)
         .join('\n')
     );
   }
@@ -3955,6 +4180,7 @@ STYLE DE RÉPONSE OBLIGATOIRE :
 - **Court, direct, précis, facile à lire en 5 secondes.**
 - **Zéro bavardage** : pas de formule d'introduction longue (*"Avec grand plaisir..."*, *"Je suis ravi..."*) ni de paragraphe de conclusion inutile.
 - Utilise un **tableau Markdown** propre pour les listes/tableaux, ou **3 à 5 puces courtes** avec les chiffres en gras.
+- Si elle demande son **dernier dossier ouvert / créé / le plus récent** : réponds d'abord avec le dossier le plus récent à la date du jour (${todayIso}) en distinguant clairement la **date de réception/ouverture** (\`reception_date\`, <= ${todayIso}) et la **date de création dans l'app** (\`created_at\`). Ne cite PAS un dossier dont la \`reception_date\` est dans le futur (> ${todayIso}) comme « le plus récent » (signale-le au maximum en 1 ligne comme date future à vérifier).
 - Si elle demande son **tableau de pointage global** (sans viser un seul dossier), donne un **tableau par dossier** des 15 à 20 dossiers les plus récents ou prioritaires avec les colonnes exactes : \`| Dossier | Dernier pointage | Heures | Détail par nature | Montant HT |\` (en recopiant fidèlement le détail par nature : Expertise, Trajet, Visio, Rédac, Étude et éventuels frais) + la ligne **Total général exact** des ${unbilledActivitiesByMission.length} dossiers, et mentionne en 1 ligne l'onglet **Pointages** pour le détail complet.
 - Si elle vise **un dossier précis** ou **une période précise** (ex. novembre, cette semaine), affiche toutes les lignes exactes datées avec leur nature (\`| Date | Dossier | Nature | Libellé | Heures | Montant HT |\`) + total.
 - Ne confonds jamais la date de réception d'un dossier avec une date de pointage. N'invente jamais un chiffre.
@@ -3999,10 +4225,8 @@ ${contextSections.join('\n\n')}`;
   if (apiKey) {
     const candidateModels = [
       process.env.GEMINI_MODEL,
-      'gemini-3.5-flash-lite',
-      'gemini-3.6-flash',
-      'gemini-3.1-flash-lite',
       'gemini-4-hydrogen',
+      'gemini-3.1-flash-lite',
     ].filter(Boolean) as string[];
 
     const ai = new GoogleGenAI({
@@ -4093,7 +4317,21 @@ ${contextSections.join('\n\n')}`;
     );
   }
 
-  if (!focusMissionDetails && /\b(pointage|pointages|vacation|vacations|heures?|dernier|activite|tableau)\b/i.test(normalizedQuery)) {
+  if (!focusMissionDetails && /\b(dossier|dossiers|mission|missions)\b/i.test(normalizedQuery) && /\b(dernier|derniere|recent|recente|ouvert|ouverte|cree|creee|nouveau|nouvelle)\b/i.test(normalizedQuery)) {
+    const topRecentMissions = latestReceivedUpToToday.slice(0, 5);
+    parts.push(
+      `📁 **Derniers dossiers ouverts / créés** (au ${todayIso}) :\n` +
+      (newestCreated ? `* **Dernier créé dans l'app :** **[${newestCreated.code}] ${newestCreated.title}** (${newestCreated.insurance_client || 'N/A'}) — Créé le **${String(newestCreated.created_at || '').slice(0, 10)}**, réception le **${newestCreated.reception_date || 'N/A'}**\n` : '') +
+      (newestReceived && newestReceived.id !== newestCreated?.id ? `* **Dernier par date de réception :** **[${newestReceived.code}] ${newestReceived.title}** (${newestReceived.insurance_client || 'N/A'}) — Réception le **${newestReceived.reception_date}**\n` : '') +
+      (topRecentMissions.length > 0
+        ? `\n| Code | Dossier | Client | Réception |\n| --- | --- | --- | --- |\n` +
+          topRecentMissions.map(m => `| ${m.code} | ${String(m.title || '').slice(0, 40).replace(/\|/g, ' ')} | ${m.insurance_client || 'N/A'} | ${m.reception_date || '—'} |`).join('\n')
+        : '') +
+      (futureReceptionMissions.length > 0
+        ? `\n\n*(Note : ${futureReceptionMissions.map(m => `[${m.code}]`).join(', ')} a une date de réception future saisie : ${futureReceptionMissions[0].reception_date})*`
+        : '')
+    );
+  } else if (!focusMissionDetails && /\b(pointage|pointages|vacation|vacations|heures?|dernier|activite|tableau)\b/i.test(normalizedQuery)) {
     const catLabelMap: Record<string, string> = {
       expertise: 'Expertise',
       deplacement: 'Trajet',
@@ -4238,10 +4476,8 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
     if (apiKey && (file || instruction)) {
       const candidateModels = [
         process.env.GEMINI_MODEL,
-        'gemini-3.5-flash-lite',
-        'gemini-3.6-flash',
-        'gemini-3.1-flash-lite',
         'gemini-4-hydrogen',
+        'gemini-3.1-flash-lite',
       ].filter(Boolean) as string[];
 
       const fileBuffer = file ? fs.readFileSync(file.path) : null;
@@ -5283,6 +5519,7 @@ apiRouter.get('/sync/export-state', (_req, res) => {
       registered_mails: db.prepare('SELECT * FROM registered_mails').all(),
       documents: db.prepare('SELECT * FROM documents').all(),
       photos: db.prepare('SELECT * FROM photos').all(),
+      client_directory: db.prepare('SELECT * FROM client_directory ORDER BY name ASC').all(),
     });
   } catch (err: any) {
     console.error('[Export State Error]:', err);
@@ -5302,18 +5539,20 @@ apiRouter.post('/sync/import-state', (req, res) => {
         id, code, title, case_reference, guarantee_type, status, insurance_client, client_contact,
         insurer_company, insured_party, insured_contact, insured_reference, broker_name, broker_reference,
         client_lawyer, third_parties, adverse_parties, stake_amount, initial_stake_amount, stake_history,
-        court_reference, judicial_expert, is_judicial, co_signer, incident_date, reception_date,
+        court_reference, judicial_expert, is_judicial, co_signer, assigned_to, incident_date, reception_date,
         description, preliminary_analysis, pv_dommages_date, expertise_operations,
         current_step, next_action, next_deadline, billing_contact_name, billing_address,
-        custom_hourly_rate, custom_travel_rate, custom_km_rate, custom_billing_threshold, custom_vat_rate
+        custom_hourly_rate, custom_travel_rate, custom_km_rate, custom_billing_threshold, custom_vat_rate,
+        created_at, updated_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?,
+        COALESCE(?, datetime('now')), COALESCE(?, datetime('now'))
       )
     `);
 
@@ -5431,6 +5670,12 @@ apiRouter.post('/sync/import-state', (req, res) => {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
+    const insertClientDirectory = db.prepare(`
+      INSERT OR REPLACE INTO client_directory (
+        id, name, billing_address, default_contact, insurer_company, updated_at
+      ) VALUES (?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
+    `);
+
     const tx = db.transaction(() => {
       const clearTables = [
         'invoice_lines', 'credit_notes', 'activities', 'expenses', 'invoices',
@@ -5443,6 +5688,9 @@ apiRouter.post('/sync/import-state', (req, res) => {
       }
       if (Array.isArray(payload.recurring_expenses) && payload.recurring_expenses.length > 0) {
         db.prepare('DELETE FROM recurring_expenses').run();
+      }
+      if (Array.isArray(payload.client_directory)) {
+        db.prepare('DELETE FROM client_directory').run();
       }
 
       const validMissionIds = new Set<string>();
@@ -5458,13 +5706,14 @@ apiRouter.post('/sync/import-state', (req, res) => {
           m.stake_amount ?? null, m.initial_stake_amount ?? null,
           typeof m.stake_history === 'string' ? m.stake_history : JSON.stringify(m.stake_history || []),
           m.court_reference || '', m.judicial_expert || '', m.is_judicial ? 1 : 0,
-          m.co_signer || '', m.incident_date || '', m.reception_date || '2026-01-15',
+          m.co_signer || '', m.assigned_to || 'Valentine', m.incident_date || '', m.reception_date || '2026-01-15',
           m.description || m.title || '', m.preliminary_analysis || '', m.pv_dommages_date || '',
           typeof m.expertise_operations === 'string' ? m.expertise_operations : JSON.stringify(m.expertise_operations || []),
           m.current_step || '', m.next_action || '', m.next_deadline ?? null,
           m.billing_contact_name || '', m.billing_address || '',
           m.custom_hourly_rate ?? 190, m.custom_travel_rate ?? 135, m.custom_km_rate ?? 0.95,
-          m.custom_billing_threshold ?? 3500, m.custom_vat_rate ?? 0.20
+          m.custom_billing_threshold ?? 3500, m.custom_vat_rate ?? 0.20,
+          m.created_at || null, m.updated_at || null
         );
       }
 
@@ -5650,6 +5899,18 @@ apiRouter.post('/sync/import-state', (req, res) => {
           ph.caption || '', ph.taken_at ?? null, ph.order_index ?? 0,
           ph.piece_number ?? null, ph.sub_section || 'terrain',
           ph.is_selected_for_report ? 1 : 0
+        );
+      }
+
+      for (const cli of payload.client_directory || []) {
+        if (!cli || !cli.name) continue;
+        insertClientDirectory.run(
+          cli.id || `cli-${uuidv4().slice(0, 8)}`,
+          cli.name,
+          cli.billing_address || '',
+          cli.default_contact || '',
+          cli.insurer_company || '',
+          cli.updated_at || null
         );
       }
     });

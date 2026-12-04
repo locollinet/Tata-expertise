@@ -1,21 +1,26 @@
 import React, { useState } from 'react';
-import { Search, Plus, FolderKanban, ChevronRight, Clock, TrendingUp, Users, Receipt, Paperclip } from 'lucide-react';
-import { Mission } from '@shared/types.js';
+import { Search, Plus, FolderKanban, ChevronRight, Clock, TrendingUp, Users, Receipt, Paperclip, UserCheck } from 'lucide-react';
+import { Mission, parseGuaranteeTypes } from '@shared/types.js';
 
 interface MissionsViewProps {
   missions: Mission[];
   onSelectMission: (mission: Mission) => void;
   onOpenCreateMission: () => void;
+  onFlashLogHours?: (mission: Mission, hours: number) => void;
+  flashingKey?: string | null;
 }
 
 export const MissionsView: React.FC<MissionsViewProps> = ({
   missions,
   onSelectMission,
   onOpenCreateMission,
+  onFlashLogHours,
+  flashingKey,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [guaranteeFilter, setGuaranteeFilter] = useState<string>('all');
+  const [assignedFilter, setAssignedFilter] = useState<'all' | 'Valentine' | 'collab'>('all');
   const [includeClosed, setIncludeClosed] = useState<boolean>(false);
   const [visibleLimit, setVisibleLimit] = useState<number>(60);
 
@@ -39,8 +44,13 @@ export const MissionsView: React.FC<MissionsViewProps> = ({
     }
     const matchesStatus = statusFilter === 'all' || m.status === statusFilter;
     if (!matchesStatus) return false;
-    const matchesGuarantee = guaranteeFilter === 'all' || (m.guarantee_type || 'RC') === guaranteeFilter;
+    const matchesGuarantee =
+      guaranteeFilter === 'all' || parseGuaranteeTypes(m.guarantee_type).includes(guaranteeFilter);
     if (!matchesGuarantee) return false;
+    const assigned = (m.assigned_to || 'Valentine').trim();
+    const isValentine = assigned.toLowerCase() === 'valentine';
+    if (assignedFilter === 'Valentine' && !isValentine) return false;
+    if (assignedFilter === 'collab' && isValentine) return false;
     if (!q) return true;
 
     const advStr = (m.adverse_parties || [])
@@ -48,7 +58,7 @@ export const MissionsView: React.FC<MissionsViewProps> = ({
       .join(' ')
       .toLowerCase();
 
-    const hay = `${m.code} ${m.title} ${m.case_reference} ${m.guarantee_type || ''} ${m.insurance_client} ${m.client_contact || ''} ${m.insured_party || ''} ${m.insured_contact || ''} ${m.insured_reference || ''} ${m.broker_name || ''} ${m.broker_reference || ''} ${m.third_parties || ''} ${advStr}`.toLowerCase();
+    const hay = `${m.code} ${m.title} ${m.case_reference} ${m.guarantee_type || ''} ${m.assigned_to || ''} ${m.insurance_client} ${m.client_contact || ''} ${m.insured_party || ''} ${m.insured_contact || ''} ${m.insured_reference || ''} ${m.broker_name || ''} ${m.broker_reference || ''} ${m.third_parties || ''} ${advStr}`.toLowerCase();
 
     if (hay.includes(q)) return true;
     if (searchedPieceNum !== null) return true; // Let user open dossier or see matched pieces
@@ -149,28 +159,52 @@ export const MissionsView: React.FC<MissionsViewProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center space-x-1 overflow-x-auto">
-            <span className="text-[11px] font-semibold text-slate-400 mr-1">Garantie :</span>
-            {[
-              { id: 'all', label: 'Toutes' },
-              { id: 'RC', label: 'RC' },
-              { id: 'Dommages', label: 'Dommages' },
-              { id: 'TRME', label: 'TRME' },
-              { id: 'EAD', label: 'EAD' },
-              { id: 'Autre', label: 'Autre' },
-            ].map((g) => (
-              <button
-                key={g.id}
-                onClick={() => setGuaranteeFilter(g.id)}
-                className={`px-2.5 py-1 text-[11px] font-bold rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                  guaranteeFilter === g.id
-                    ? 'bg-cyan-700 text-white'
-                    : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
-                }`}
-              >
-                {g.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center space-x-1 overflow-x-auto">
+              <span className="text-[11px] font-semibold text-slate-400 mr-1">Suivi :</span>
+              {[
+                { id: 'all', label: 'Tous' },
+                { id: 'Valentine', label: 'Moi (Valentine)' },
+                { id: 'collab', label: 'Collaborateur' },
+              ].map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() => setAssignedFilter(a.id as any)}
+                  className={`px-2.5 py-1 text-[11px] font-bold rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                    assignedFilter === a.id
+                      ? 'bg-indigo-700 text-white'
+                      : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+                  }`}
+                >
+                  {a.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center space-x-1 overflow-x-auto">
+              <span className="text-[11px] font-semibold text-slate-400 mr-1">Garantie :</span>
+              {[
+                { id: 'all', label: 'Toutes' },
+                { id: 'RC', label: 'RC' },
+                { id: 'Dommages', label: 'Dommages' },
+                { id: 'TRME', label: 'TRME' },
+                { id: 'EAD', label: 'EAD' },
+                { id: 'Autre', label: 'Autre' },
+              ].map((g) => (
+                <button
+                  key={g.id}
+                  onClick={() => setGuaranteeFilter(g.id)}
+                  className={`px-2.5 py-1 text-[11px] font-bold rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                    guaranteeFilter === g.id
+                      ? 'bg-cyan-700 text-white'
+                      : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+                  }`}
+                >
+                  {g.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       </div>
@@ -196,15 +230,26 @@ export const MissionsView: React.FC<MissionsViewProps> = ({
                 className="bg-white p-5 rounded-xl border border-slate-200 hover:border-[#0f3854]/40 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
               >
                 <div>
-                  {/* Top Bar : N/Réf, Garantie, V/Réf, Enjeu, Statut */}
+                  {/* Top Bar : N/Réf, Garanties, Suivi, V/Réf, Enjeu, Statut */}
                   <div className="flex items-start justify-between gap-2 mb-2">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-sm font-bold text-[#0f3854] bg-[#0f3854]/10 px-2.5 py-0.5 rounded">
                         {mission.code}
                       </span>
-                      <span className="text-xs font-bold text-cyan-900 bg-cyan-50 border border-cyan-200 px-2 py-0.5 rounded">
-                        {mission.guarantee_type || 'RC'}
-                      </span>
+                      {parseGuaranteeTypes(mission.guarantee_type).map((g) => (
+                        <span
+                          key={g}
+                          className="text-xs font-bold text-cyan-900 bg-cyan-50 border border-cyan-200 px-2 py-0.5 rounded"
+                        >
+                          {g}
+                        </span>
+                      ))}
+                      {(mission.assigned_to || 'Valentine').toLowerCase() !== 'valentine' && (
+                        <span className="inline-flex items-center space-x-1 text-xs font-bold text-indigo-800 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
+                          <UserCheck className="w-3 h-3" />
+                          <span>{mission.assigned_to}</span>
+                        </span>
+                      )}
                       <span className="text-xs text-slate-500 font-mono bg-slate-100 px-2 py-0.5 rounded">
                         Réf. Cie : {mission.case_reference}
                       </span>
@@ -294,10 +339,37 @@ export const MissionsView: React.FC<MissionsViewProps> = ({
                     )}
                   </div>
 
-                  <span className="text-xs font-semibold text-[#0f3854] flex items-center group-hover:translate-x-1 transition-transform">
-                    <span>Fiche de présentation</span>
-                    <ChevronRight className="w-4 h-4 ml-0.5" />
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {onFlashLogHours && mission.status !== 'cloture' && (
+                      <div
+                        className="inline-flex items-center gap-1"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          disabled={flashingKey === `${mission.id}:0.5`}
+                          onClick={() => onFlashLogHours(mission, 0.5)}
+                          title="Pointer +30 min aujourd'hui sur ce dossier (Étude / Gestion)"
+                          className="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-[#0f3854] hover:text-white hover:border-[#0f3854] text-slate-700 text-[11px] font-bold font-mono tabular-nums transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          {flashingKey === `${mission.id}:0.5` ? '…' : '+30m'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={flashingKey === `${mission.id}:1`}
+                          onClick={() => onFlashLogHours(mission, 1)}
+                          title="Pointer +1 h aujourd'hui sur ce dossier (Étude / Gestion)"
+                          className="px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-[#0f3854] hover:text-white hover:border-[#0f3854] text-slate-700 text-[11px] font-bold font-mono tabular-nums transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          {flashingKey === `${mission.id}:1` ? '…' : '+1h'}
+                        </button>
+                      </div>
+                    )}
+                    <span className="text-xs font-semibold text-[#0f3854] flex items-center group-hover:translate-x-1 transition-transform">
+                      <span>Ouvrir</span>
+                      <ChevronRight className="w-4 h-4 ml-0.5" />
+                    </span>
+                  </div>
                 </div>
               </div>
             );

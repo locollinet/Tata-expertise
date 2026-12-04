@@ -1,4 +1,4 @@
-import { Mission, Activity, Expense, Invoice, CreditNote, ReportDraft, Attendee, Photo, Communication, TravelOrder, RegisteredMail, AccountingEntry, DashboardSummary, BankReconciliationReport, DamageLine, IssuedReport, DeliverableType, DeliverableRequestPayload } from '@shared/types.js';
+import { Mission, Activity, Expense, Invoice, CreditNote, ReportDraft, Attendee, Photo, Communication, TravelOrder, RegisteredMail, AccountingEntry, DashboardSummary, BankReconciliationReport, DamageLine, IssuedReport, DeliverableType, DeliverableRequestPayload, ClientDirectoryEntry } from '@shared/types.js';
 import { scheduleAutoSyncToFirestore } from './utils/firestoreSync.js';
 import { uploadFileToCloudStorage, deleteFileFromCloudStorage } from './utils/storageSync.js';
 
@@ -63,6 +63,14 @@ export const api = {
     method: 'PUT',
     body: JSON.stringify(data),
   }),
+
+  // Clients mémorisés & adresses de facturation
+  getClients: () => fetchJSON<ClientDirectoryEntry[]>('/clients'),
+  saveClient: (data: { name: string; billing_address?: string; default_contact?: string; insurer_company?: string }) =>
+    fetchJSON<{ message: string }>('/clients', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
 
   // Activities
   getActivities: (status?: string) =>

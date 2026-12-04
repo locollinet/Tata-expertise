@@ -38,6 +38,8 @@ interface TodayViewProps {
   onNavigateToCompta?: () => void;
   onOpenCreateMission?: () => void;
   onRefreshData?: () => void;
+  onFlashLogHours?: (mission: Mission, hours: number) => void;
+  flashingKey?: string | null;
 }
 
 export const TodayView: React.FC<TodayViewProps> = ({
@@ -51,6 +53,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onNavigateToCompta,
   onOpenCreateMission,
   onRefreshData,
+  onFlashLogHours,
+  flashingKey,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [checklistState, setChecklistState] = useState<Record<string, boolean>>({});
@@ -435,14 +439,42 @@ export const TodayView: React.FC<TodayViewProps> = ({
                           </span>
                         </div>
 
-                        <div className="flex items-center space-x-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {onFlashLogHours && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={flashingKey === `${m.id}:0.5`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onFlashLogHours(m, 0.5);
+                                }}
+                                className="px-2 py-1 bg-white hover:bg-[#0f3854] text-slate-700 hover:text-white border border-slate-200 hover:border-[#0f3854] rounded-lg text-[11px] font-bold font-mono tabular-nums transition-colors cursor-pointer disabled:opacity-50"
+                                title="Pointer +30 min aujourd'hui (Étude / Gestion)"
+                              >
+                                {flashingKey === `${m.id}:0.5` ? '…' : '+30m'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={flashingKey === `${m.id}:1`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onFlashLogHours(m, 1);
+                                }}
+                                className="px-2 py-1 bg-white hover:bg-[#0f3854] text-slate-700 hover:text-white border border-slate-200 hover:border-[#0f3854] rounded-lg text-[11px] font-bold font-mono tabular-nums transition-colors cursor-pointer disabled:opacity-50"
+                                title="Pointer +1 h aujourd'hui (Étude / Gestion)"
+                              >
+                                {flashingKey === `${m.id}:1` ? '…' : '+1h'}
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
                               onNavigateToMission(m.code, 'constatations');
                             }}
-                            className="px-2 py-1 bg-slate-100 hover:bg-sky-100 text-slate-700 hover:text-[#0f3854] rounded-lg text-[11px] font-semibold transition-colors"
+                            className="px-2 py-1 bg-slate-100 hover:bg-sky-100 text-slate-700 hover:text-[#0f3854] rounded-lg text-[11px] font-semibold transition-colors cursor-pointer"
                             title="Accès direct RCI-Photos & Opérations d'expertise"
                           >
                             📷 RCI-Photos
@@ -453,7 +485,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                               e.stopPropagation();
                               onNavigateToMission(m.code, 'rapports');
                             }}
-                            className="px-2 py-1 bg-sky-50 hover:bg-[#0f3854] text-[#0f3854] hover:text-white border border-sky-200 rounded-lg text-[11px] font-bold transition-colors"
+                            className="px-2 py-1 bg-sky-50 hover:bg-[#0f3854] text-[#0f3854] hover:text-white border border-sky-200 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
                             title="Préparer directement un Courrier ou Rapport Word (.docx)"
                           >
                             📄 Word
