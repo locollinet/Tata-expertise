@@ -30,6 +30,8 @@ interface ActionCardData {
     vat_amount?: number;
     total_ttc?: number;
     notes?: string;
+    quantity?: number;
+    unit_price?: number;
     document_title?: string;
     document_category?: string;
     deadline?: string;
@@ -356,23 +358,33 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     setFilePreview(null);
     setLoading(true);
 
-    const isDirectPointageCommand = (text: string): boolean => {
+    const isDirectActionCommand = (text: string): boolean => {
       const t = text.trim().toLowerCase();
-      if (!t || t.includes('?')) return false;
-      // Never intercept questions, summaries, lists, or table requests
-      if (/\b(quel|quels|quelle|quelles|combien|tableau|liste|lister|r[eé]cap|r[eé]sum[eé]|dernier|derni[eè]re|derniers|historique|affiche|montre|donne|fais-moi\s+le\s+point|o[uù]\s+(?:en\s+est|j[' ]?en\s+suis))\b/i.test(t)) {
-        return false;
-      }
+      if (!t) return false;
       const hasActionVerb = /\b(pointe|pointer|ajoute|ajouter|rajoute|rajouter|enregistre|enregistrer|saisis|saisir|note|noter|mets|mettre|cr[eé]e|cr[eé]er|inscris|inscrire)\b/i.test(t)
         || /\bj[' ]?ai\s+(?:pass[eé]|travaill[eé]|fait|boss[eé]|eu|point[eé])\b/i.test(t);
+      // Never intercept analytical questions, summaries, lists, or table requests (unless explicit action verb + payload below)
+      const isInfoQuery = /\b(quel|quels|quelle|quelles|combien|tableau|liste|lister|r[eé]cap|r[eé]sum[eé]|historique|affiche|montre|donne|fais-moi\s+le\s+point|o[uù]\s+(?:en\s+est|j[' ]?en\s+suis)|comment|pourquoi|quand|est-ce\s+que\s+tu\s+sais)\b/i.test(t);
+      if (isInfoQuery) return false;
+      if (!hasActionVerb && (t.includes('?') || /\b(dernier|derni[eè]re|derniers)\b/i.test(t))) {
+        return false;
+      }
+
       const hasHoursOrPointage = /\b(\d+(?:[.,]\d+)?\s*(?:h(?:\d{2})?|heures?|min|minutes?|mn)|demi[- ]?heure|quart\s+d[' ]?heure|pointage|vacation)\b/i.test(t);
+      const hasExpenseAmount = /\b\d+(?:[.,]\d+)?\s*(?:€|eur|euros?)\b/i.test(t)
+        && /\b(train|sncf|tgv|p[eé]age|h[oô]tel|repas|resto|restaurant|taxi|uber|vtc|parking|location|frais|d[eé]bours|billet|nuit|d[eé]jeuner|d[iî]ner)\b/i.test(t);
+      const hasKmExpense = /\b\d+(?:[.,]\d+)?\s*(?:km|kilom[eè]tres?)\b/i.test(t);
       const hasMissionCodeHint = /\b(?:vp|sd)?20\d{2}[a-z0-9-]{2,8}\b/i.test(t) || /\b(?:bf|er|tt)\d{2}\b/i.test(t);
       const hasSurDossierHint = /\bsur\s+(?:le\s+dossier\s+)?[a-z0-9]/i.test(t);
-      return (hasActionVerb && hasHoursOrPointage) || (hasMissionCodeHint && hasHoursOrPointage) || (hasHoursOrPointage && hasSurDossierHint);
+
+      const isPointage = (hasActionVerb && hasHoursOrPointage) || (hasMissionCodeHint && hasHoursOrPointage) || (hasHoursOrPointage && hasSurDossierHint);
+      const isExpense = hasKmExpense && (hasActionVerb || hasMissionCodeHint || hasSurDossierHint)
+        || (hasExpenseAmount && (hasActionVerb || hasMissionCodeHint || hasSurDossierHint));
+      return isPointage || isExpense;
     };
 
     try {
-      if (fileToUpload || isDirectPointageCommand(query)) {
+      if (fileToUpload || isDirectActionCommand(query)) {
         // Multi-modal, voice or direct text-pointage Ingestion via /api/assistant/ingest
         const formData = new FormData();
         if (fileToUpload) formData.append('file', fileToUpload);
@@ -438,7 +450,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
             : [];
 
         const mapRawToCard = (act: any): ActionCardData => {
-          const defMissionId = act.matched_mission_id || selectedMissionId || (missions[0] ? missions[0].id : null);
+          const defMissionId = act.matched_mission_id || selectedMissionId || null;
           const defMissionCode = act.matched_mission_code || missions.find(m => m.id === defMissionId)?.code || null;
           return {
             action_type: act.action_type,
@@ -587,6 +599,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         })
       );
 
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       onRefreshData?.();
     } catch (err: any) {
       setMessages((prev) => [
@@ -778,6 +791,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
             : m
         )
       );
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       onRefreshData?.();
     } catch (err: any) {
       if (committedCount > 0) {
@@ -789,7 +803,8 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
           )
         );
         scheduleAutoSyncToFirestore(800);
-        onRefreshData?.();
+        window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      onRefreshData?.();
       }
       setMessages((prev) => [
         ...prev,
@@ -1241,6 +1256,12 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                       )}
                                     </div>
 
+                                    {!card.matched_mission_id && (
+                                      <div className="px-2.5 py-1.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
+                                        Dossier non reconnu — choisissez le dossier ci-dessous :
+                                      </div>
+                                    )}
+
                                     {/* Loupe de recherche rapide */}
                                     <div className="relative">
                                       <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1401,10 +1422,14 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                           onChange={(e) => updateCardField(m.id, 'category', e.target.value)}
                                           className="w-full text-xs p-1 border rounded bg-slate-50/50 font-medium"
                                         >
-                                          <option value="expertise">Expertise contradictoire ({targetMission?.custom_hourly_rate || 190} €/h)</option>
                                           <option value="etude_documents">Étude / Analyse / Gestion ({targetMission?.custom_hourly_rate || 190} €/h)</option>
+                                          <option value="expertise">Expertise contradictoire ({targetMission?.custom_hourly_rate || 190} €/h)</option>
                                           <option value="redaction">Rédaction Expert ({targetMission?.custom_hourly_rate || 190} €/h)</option>
-                                          <option value="visio">Visio-conférence ({targetMission?.custom_hourly_rate || 190} €/h)</option>
+                                          <option value="reunion_assureurs">Réunion avec les assureurs ({targetMission?.custom_hourly_rate || 190} €/h)</option>
+                                          <option value="reunion_assure">Réunion avec l’assuré ({targetMission?.custom_hourly_rate || 190} €/h)</option>
+                                          {cat === 'visio' && (
+                                            <option value="visio">Visio-conférence ({targetMission?.custom_hourly_rate || 190} €/h)</option>
+                                          )}
                                           <option value="deplacement">Déplacement Expert ({targetMission?.custom_travel_rate || 135} €/h)</option>
                                         </select>
                                       </div>
@@ -1461,7 +1486,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                         value={card.payload.category || 'train'}
                                         onChange={(e) => {
                                           const cat = e.target.value;
-                                          const defaultRate = cat === 'train' || cat === 'hotel' || cat === 'repas' ? 0.10 : (cat === 'km' ? 0 : 0.20);
+                                          const defaultRate = cat === 'train' || cat === 'hotel' || cat === 'repas' || cat === 'taxi' ? 0.10 : (cat === 'km' ? 0 : 0.20);
                                           updateCardField(m.id, 'category', cat);
                                           updateCardField(m.id, 'vat_rate', defaultRate);
                                         }}
@@ -1470,7 +1495,10 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                         <option value="train">Train / Transport (10%)</option>
                                         <option value="hotel">Hôtel / Nuitée (10%)</option>
                                         <option value="repas">Restauration (10%)</option>
-                                        <option value="peage">Péage autoroute / Taxi (20%)</option>
+                                        <option value="peage">Péage autoroute (20%)</option>
+                                        <option value="parking">Parking (20%)</option>
+                                        <option value="taxi">Taxi / VTC (10%)</option>
+                                        <option value="location_voiture">Voiture de location (20%)</option>
                                         <option value="km">Kilométrique (0%)</option>
                                         <option value="autre">Autre frais (20%)</option>
                                       </select>
@@ -1836,10 +1864,14 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                                 onChange={(e) => updateBatchCardField(m.id, idx, 'category', e.target.value)}
                                                 className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60 font-medium"
                                               >
-                                                <option value="expertise">Expertise ({targetMission?.custom_hourly_rate || 190} €)</option>
                                                 <option value="etude_documents">Étude / Gestion ({targetMission?.custom_hourly_rate || 190} €)</option>
+                                                <option value="expertise">Expertise ({targetMission?.custom_hourly_rate || 190} €)</option>
                                                 <option value="redaction">Rédaction ({targetMission?.custom_hourly_rate || 190} €)</option>
-                                                <option value="visio">Visio ({targetMission?.custom_hourly_rate || 190} €)</option>
+                                                <option value="reunion_assureurs">Réunion assureurs ({targetMission?.custom_hourly_rate || 190} €)</option>
+                                                <option value="reunion_assure">Réunion assuré ({targetMission?.custom_hourly_rate || 190} €)</option>
+                                                {cat === 'visio' && (
+                                                  <option value="visio">Visio ({targetMission?.custom_hourly_rate || 190} €)</option>
+                                                )}
                                                 <option value="deplacement">Trajet ({targetMission?.custom_travel_rate || 135} €)</option>
                                               </select>
                                               <input

@@ -10,10 +10,19 @@ interface QuickAddModalProps {
   isOpen: boolean;
   onClose: () => void;
   missions: Mission[];
+  recentMissionIds?: string[];
   onSuccess: () => void;
   defaultMissionId?: string;
   defaultTab?: 'activity' | 'expense' | 'photo';
   editingActivity?: Activity | null;
+}
+
+function getTodayLocalIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 const ACTIVITY_QUICK_CHIPS: Array<{ value: ActivityCategory; shortLabel: string; hint?: string }> = [
@@ -29,6 +38,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
   isOpen,
   onClose,
   missions,
+  recentMissionIds = [],
   onSuccess,
   defaultMissionId,
   defaultTab,
@@ -50,7 +60,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
 
   // Activity fields
   const [missionId, setMissionId] = useState(defaultMissionId || (missions[0]?.id || ''));
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(getTodayLocalIso);
   const [category, setCategory] = useState<ActivityCategory>('etude_documents');
   const [hours, setHours] = useState('1');
   const [notes, setNotes] = useState('');
@@ -89,7 +99,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
     const switchedEditTarget = isOpen && (editingActivity?.id || null) !== lastEditIdRef.current;
 
     if (justOpened || switchedEditTarget) {
-      const todayIso = new Date().toISOString().slice(0, 10);
+      const todayIso = getTodayLocalIso();
       setError(null);
       setSuccessFeedback(null);
       setMissionSearch('');
@@ -168,7 +178,38 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
     });
   }, [missions, dropdownMissions, missionSearch, includeClosedMissions, missionId]);
 
+  const quickAccessMissions = useMemo(() => {
+    const active = missions.filter((m) => m.status !== 'cloture');
+    const byId = new Map(active.map((m) => [m.id, m]));
+    const picked: Mission[] = [];
+    const seen = new Set<string>();
+    for (const id of recentMissionIds) {
+      const found = byId.get(id);
+      if (found && !seen.has(found.id)) {
+        seen.add(found.id);
+        picked.push(found);
+        if (picked.length >= 3) break;
+      }
+    }
+    for (const m of active) {
+      if (picked.length >= 3) break;
+      if (!seen.has(m.id)) {
+        seen.add(m.id);
+        picked.push(m);
+      }
+    }
+    return picked;
+  }, [missions, recentMissionIds]);
+
   if (!isOpen) return null;
+
+  const handleSelectMissionId = (nextId: string) => {
+    setMissionId(nextId);
+    if (tab === 'expense' && expCategory === 'km' && nextId !== 'CABINET') {
+      const nextMission = missions.find((m) => m.id === nextId);
+      setExpUnitPrice(String(nextMission?.custom_km_rate || 0.95));
+    }
+  };
 
   const handleCloseModal = () => {
     if (sessionEntries.length > 0) {
@@ -315,6 +356,13 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
             if (!res.ok) {
               const err = await res.json().catch(() => ({}));
               throw new Error(err.error || "Erreur lors de l'enregistrement de la dépense comptable");
+            }
+            const entryJson = await res.json().catch(() => ({}));
+            if (entryJson?.receipt_filename) {
+              await uploadFileToCloudStorage(entryJson.receipt_filename, receiptFile, {
+                originalName: entryJson.receipt_original_name || receiptFile.name,
+                missionCode: 'Cabinet_VP',
+              });
             }
 
             await syncComptaFileToMac({
@@ -629,7 +677,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     if (filteredMissions.length > 0) {
-                      setMissionId(filteredMissions[0].id);
+                      handleSelectMissionId(filteredMissions[0].id);
                       setMissionSearch('');
                       setShowMissionResults(false);
                     }
@@ -664,7 +712,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                         type="button"
                         onMouseDown={(e) => {
                           e.preventDefault();
-                          setMissionId(m.id);
+                          handleSelectMissionId(m.id);
                           setMissionSearch('');
                           setShowMissionResults(false);
                         }}
@@ -686,7 +734,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
 
             <select
               value={missionId}
-              onChange={(e) => setMissionId(e.target.value)}
+              onChange={(e) => handleSelectMissionId(e.target.value)}
               required
               className="w-full text-xs rounded-lg border-slate-300 shadow-xs focus:border-[#0f3854] focus:ring-[#0f3854] py-2 px-2.5 bg-white border font-medium text-slate-900"
             >
@@ -710,7 +758,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                 {tab === 'expense' && (
                   <button
                     type="button"
-                    onClick={() => setMissionId('CABINET')}
+                    onClick={() => handleSelectMissionId('CABINET')}
                     className={`px-2 py-0.5 rounded-md border text-[10px] font-bold transition-colors ${
                       missionId === 'CABINET'
                         ? 'bg-[#0f3854] text-white border-[#0f3854]'
@@ -720,11 +768,11 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                     🏢 Cabinet
                   </button>
                 )}
-                {missions.filter(m => m.status !== 'cloture').slice(0, 3).map((m) => (
+                {quickAccessMissions.map((m) => (
                   <button
                     key={m.id}
                     type="button"
-                    onClick={() => setMissionId(m.id)}
+                    onClick={() => handleSelectMissionId(m.id)}
                     className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold transition-colors ${
                       missionId === m.id
                         ? 'bg-[#0f3854] text-white border-[#0f3854]'

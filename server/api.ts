@@ -828,6 +828,8 @@ const DEFAULT_ACTIVITY_LABELS: Record<string, string> = {
   echanges_tel: 'Étude de documents, analyse, gestion du dossier',
   expertise: 'Expertise contradictoire',
   reunion: 'Expertise contradictoire',
+  reunion_assureurs: 'Réunion avec les assureurs',
+  reunion_assure: 'Réunion avec l’assuré',
   visio: 'Visio-conférence',
   deplacement: 'Déplacement Expert',
   redaction: 'Rédaction Expert',
@@ -882,6 +884,7 @@ apiRouter.put('/activities/:id', (req, res) => {
   const act = db.prepare('SELECT * FROM activities WHERE id = ?').get(req.params.id) as any;
   if (!act) return res.status(404).json({ error: "Activité introuvable" });
   if (act.status === 'facture') return res.status(400).json({ error: "Impossible de modifier une activité déjà facturée" });
+  if (act.status === 'reserve') return res.status(400).json({ error: "Impossible de modifier un élément réservé dans un brouillon de facture. Annulez d'abord le brouillon." });
 
   let targetMissionId = act.mission_id;
   let targetMissionCode = act.mission_code;
@@ -930,6 +933,7 @@ apiRouter.delete('/activities/:id', (req, res) => {
   const act = db.prepare('SELECT * FROM activities WHERE id = ?').get(req.params.id) as any;
   if (!act) return res.status(404).json({ error: "Activité introuvable" });
   if (act.status === 'facture') return res.status(400).json({ error: "Impossible de supprimer une activité déjà facturée" });
+  if (act.status === 'reserve') return res.status(400).json({ error: "Impossible de supprimer un élément réservé dans un brouillon de facture. Annulez d'abord le brouillon." });
 
   db.prepare('DELETE FROM activities WHERE id = ?').run(req.params.id);
   res.json({ message: "Activité supprimée" });
@@ -1024,6 +1028,7 @@ apiRouter.put('/expenses/:id', (req, res) => {
   const exp = db.prepare('SELECT * FROM expenses WHERE id = ?').get(req.params.id) as any;
   if (!exp) return res.status(404).json({ error: "Frais introuvable" });
   if (exp.status === 'facture') return res.status(400).json({ error: "Impossible de modifier un frais déjà facturé" });
+  if (exp.status === 'reserve') return res.status(400).json({ error: "Impossible de modifier un élément réservé dans un brouillon de facture. Annulez d'abord le brouillon." });
 
   const qty = req.body.quantity !== undefined ? Number(req.body.quantity) : Number(exp.quantity);
   const up = req.body.unit_price !== undefined ? Number(req.body.unit_price) : Number(exp.unit_price);
@@ -1040,7 +1045,9 @@ apiRouter.put('/expenses/:id', (req, res) => {
     WHERE id = ?
   `).run(date, category, label, qty, up, total_ht, vat_rate, vat_amount, total_ttc, req.params.id);
 
-  if (category !== 'km') {
+  if (category === 'km') {
+    db.prepare('DELETE FROM accounting_entries WHERE id = ?').run(`acc-${req.params.id}`);
+  } else {
     const month = String(date).slice(0, 7);
     const party = DEFAULT_EXPENSE_SUPPLIER[category] || 'Frais déplacement mission';
     db.prepare(`
@@ -1073,6 +1080,7 @@ apiRouter.delete('/expenses/:id', (req, res) => {
   const exp = db.prepare('SELECT * FROM expenses WHERE id = ?').get(req.params.id) as any;
   if (!exp) return res.status(404).json({ error: "Frais introuvable" });
   if (exp.status === 'facture') return res.status(400).json({ error: "Impossible de supprimer un frais déjà facturé" });
+  if (exp.status === 'reserve') return res.status(400).json({ error: "Impossible de supprimer un élément réservé dans un brouillon de facture. Annulez d'abord le brouillon." });
 
   if (exp.receipt_filename) {
     const fPath = path.resolve(uploadsDir, path.basename(exp.receipt_filename));
@@ -1238,8 +1246,13 @@ apiRouter.post('/invoices/prepare', (req, res) => {
       const addGroupedActLine = (groupActs: any[], defaultDesc: string) => {
         if (groupActs.length === 0) return;
         const sumHours = Math.round(groupActs.reduce((s, a) => s + Number(a.hours), 0) * 100) / 100;
-        const unitRate = Number(groupActs[0].hourly_rate);
-        const lineHT = Math.round(sumHours * unitRate * 100) / 100;
+        const exactHT = Math.round(groupActs.reduce((s, a) => s + Number(a.total_ht), 0) * 100) / 100;
+        const firstRate = Number(groupActs[0].hourly_rate);
+        const allSameRate = groupActs.every((a) => Number(a.hourly_rate) === firstRate);
+        const unitRate = allSameRate
+          ? firstRate
+          : (sumHours > 0 ? Math.round((exactHT / sumHours) * 100) / 100 : firstRate);
+        const lineHT = allSameRate ? Math.round(sumHours * unitRate * 100) / 100 : exactHT;
         lines.push({
           id: `line-${uuidv4().slice(0, 8)}`,
           invoice_id: invoiceId,
@@ -1293,8 +1306,13 @@ apiRouter.post('/invoices/prepare', (req, res) => {
       const kmExps = selectedExps.filter(e => e.category === 'km');
       if (kmExps.length > 0) {
         const totalKm = Math.round(kmExps.reduce((s, e) => s + Number(e.quantity), 0) * 100) / 100;
-        const kmRate = Number(kmExps[0].unit_price);
-        const kmHT = Math.round(totalKm * kmRate * 100) / 100;
+        const exactKmHT = Math.round(kmExps.reduce((s, e) => s + Number(e.total_ht), 0) * 100) / 100;
+        const firstKmRate = Number(kmExps[0].unit_price);
+        const allSameKmRate = kmExps.every((e) => Number(e.unit_price) === firstKmRate);
+        const kmRate = allSameKmRate
+          ? firstKmRate
+          : (totalKm > 0 ? Math.round((exactKmHT / totalKm) * 100) / 100 : firstKmRate);
+        const kmHT = allSameKmRate ? Math.round(totalKm * kmRate * 100) / 100 : exactKmHT;
         lines.push({
           id: `line-${uuidv4().slice(0, 8)}`,
           invoice_id: invoiceId,
@@ -3775,9 +3793,10 @@ apiRouter.post('/assistant/chat', async (req, res) => {
            ROUND(SUM(a.hours), 2) as total_hours,
            ROUND(SUM(CASE WHEN a.category = 'expertise' THEN a.hours ELSE 0 END), 2) as expertise_hours,
            ROUND(SUM(CASE WHEN a.category = 'deplacement' THEN a.hours ELSE 0 END), 2) as travel_hours,
-           ROUND(SUM(CASE WHEN a.category = 'visio' THEN a.hours ELSE 0 END), 2) as visio_hours,
+           ROUND(SUM(CASE WHEN a.category IN ('visio', 'reunion_assureurs') THEN a.hours ELSE 0 END), 2) as visio_hours,
+           ROUND(SUM(CASE WHEN a.category = 'reunion_assure' THEN a.hours ELSE 0 END), 2) as assure_hours,
            ROUND(SUM(CASE WHEN a.category = 'redaction' THEN a.hours ELSE 0 END), 2) as redaction_hours,
-           ROUND(SUM(CASE WHEN a.category NOT IN ('expertise', 'deplacement', 'visio', 'redaction') THEN a.hours ELSE 0 END), 2) as etude_hours,
+           ROUND(SUM(CASE WHEN a.category NOT IN ('expertise', 'deplacement', 'visio', 'reunion_assureurs', 'reunion_assure', 'redaction') THEN a.hours ELSE 0 END), 2) as etude_hours,
            ROUND(SUM(a.total_ht), 2) as total_ht,
            MIN(a.date) as first_date,
            MAX(a.date) as last_date
@@ -3806,7 +3825,8 @@ apiRouter.post('/assistant/chat', async (req, res) => {
     const segs: string[] = [];
     if (Number(r.expertise_hours) > 0) segs.push(`${fmtH(Number(r.expertise_hours))}h Expertise`);
     if (Number(r.travel_hours) > 0) segs.push(`${fmtH(Number(r.travel_hours))}h Trajet`);
-    if (Number(r.visio_hours) > 0) segs.push(`${fmtH(Number(r.visio_hours))}h Visio`);
+    if (Number(r.visio_hours) > 0) segs.push(`${fmtH(Number(r.visio_hours))}h Réu. ass./Visio`);
+    if (Number(r.assure_hours) > 0) segs.push(`${fmtH(Number(r.assure_hours))}h Réu. assuré`);
     if (Number(r.redaction_hours) > 0) segs.push(`${fmtH(Number(r.redaction_hours))}h Rédac`);
     if (Number(r.etude_hours) > 0) segs.push(`${fmtH(Number(r.etude_hours))}h Étude`);
     const expHt = unbilledExpensesByCode.get(r.mission_code) || 0;
@@ -3833,6 +3853,7 @@ apiRouter.post('/assistant/chat', async (req, res) => {
     expertise_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.expertise_hours || 0), 0),
     travel_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.travel_hours || 0), 0),
     visio_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.visio_hours || 0), 0),
+    assure_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.assure_hours || 0), 0),
     redaction_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.redaction_hours || 0), 0),
     etude_hours: unbilledActivitiesByMission.reduce((s, r) => s + Number(r.etude_hours || 0), 0),
   });
@@ -3978,7 +3999,22 @@ apiRouter.post('/assistant/chat', async (req, res) => {
   }
 
   // Gather deep details for selected mission OR top exact matched mission (works on active AND closed!)
-  const focusMissionId = topExactMission?.id || missionId || null;
+  let focusMissionId = topExactMission?.id || missionId || null;
+  if (
+    !focusMissionId &&
+    Array.isArray(history) &&
+    history.length > 0 &&
+    /\b(ce\s+dossier|cette\s+mission|dessus|celui[- ]l[aà]|celle[- ]l[aà]|et\s+(?:les?\s+)?(?:heures?|frais|factures?|dates?|pointages?|visites?))\b/i.test(normalizedQuery) &&
+    !/\b(tous|toutes|tableau|global|total\s+cabinet|dernier\s+dossier)\b/i.test(normalizedQuery)
+  ) {
+    for (const h of history.slice(-2).reverse()) {
+      const mMatch = String(h?.text || '').match(/\b(?:VP|SD)20\d{2}[A-Z0-9()_-]{1,10}\b/i);
+      if (mMatch) {
+        focusMissionId = mMatch[0].toUpperCase();
+        break;
+      }
+    }
+  }
   let specificMissionContext = '';
   let focusMissionDetails: any = null;
   if (focusMissionId) {
@@ -4194,7 +4230,7 @@ ${contextSections.join('\n\n')}`;
   const isVoiceNoteQuery = /\b(notes?\s+vocales?|mémos?\s+vocaux|mémos?\s+audio|fichiers?\s+audio|enregistrements?\s+vocaux|dictée\s+vocale|messages?\s+vocaux|écouter\s+ma\s+voix|parler\s+au\s+micro|enregistrer\s+la\s+voix)\b/i.test(lower);
   const isCapabilityQuery = /\b(que\s+sais-tu\s+faire|quelles?\s+sont\s+tes\s+fonctionnalit|comment\s+(tu\s+fonctionnes?|t[' ]utiliser|ça\s+marche)|à\s+quoi\s+sers-tu|aide\b|help\b|guide\b)\b/i.test(lower);
   const isMediaStorageQuery = /\b(photos?\s+de\s+terrain|format\s+note\s+ou\s+vocal|analyser\s+et\s+stocker|mettre\s+des\s+photos|stocker\s+le\s+tout|prendre\s+des\s+photos|mémos?\s+vocaux|fichiers?\s+audio)\b/i.test(lower) ||
-    (/\b(photos?|images?|clichés?|notes?|vocal|voix|enregistrements?)\b/i.test(lower) && /\b(stocker|enregistrer|analyser|classer|mettre|garder|traiter|recevoir)\b/i.test(lower));
+    (/\b(photos?|images?|clichés?|notes?\s+(?:de\s+terrain|vocales?|audio)|vocal|voix|enregistrements?)\b/i.test(lower) && /\b(stocker|enregistrer|analyser|classer|mettre|garder|traiter|recevoir)\b/i.test(lower));
   const isBankReconciliationQuery = /\b(rapprochement|relevé\s+de\s+compte|relevé\s+bancaire|compte\s+bancaire|tout\s+est\s+carré|tout\s+est\s+carre|pointage\s+bancaire|tableau\s+excel\s+de\s+compta)\b/i.test(lower);
 
   if (isBankReconciliationQuery) {
@@ -4336,6 +4372,8 @@ ${contextSections.join('\n\n')}`;
       expertise: 'Expertise',
       deplacement: 'Trajet',
       visio: 'Visio',
+      reunion_assureurs: 'Réunion assureurs',
+      reunion_assure: 'Réunion assuré',
       redaction: 'Rédaction',
       etude_documents: 'Étude / Gestion',
     };
@@ -4396,7 +4434,7 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
     }
 
     // 1. Fetch ALL missions (active first) and expose ALL active missions (~160) to Gemini so voice notes recognize 2017-2026 dossiers
-    const missions = db.prepare("SELECT id, code, title, case_reference, insurance_client, insured_party, custom_hourly_rate, custom_travel_rate, status FROM missions ORDER BY CASE WHEN status = 'cloture' THEN 1 ELSE 0 END ASC, reception_date DESC, code DESC").all() as any[];
+    const missions = db.prepare("SELECT id, code, title, case_reference, insurance_client, insured_party, custom_hourly_rate, custom_travel_rate, custom_km_rate, status FROM missions ORDER BY CASE WHEN status = 'cloture' THEN 1 ELSE 0 END ASC, reception_date DESC, code DESC").all() as any[];
 
     const resolveMissionByQuery = (rawCodeOrId?: string | null, fallbackText?: string): any | null => {
       if (rawCodeOrId) {
@@ -4524,11 +4562,11 @@ RÈGLE N°2 — MULTI-POINTAGES / MULTI-DOSSIERS :
 - Convertis toutes les durées en décimal : 15 min / quart d'heure = 0.25, 30 min / demi-heure = 0.5, 45 min = 0.75, 1h30 = 1.5, 2h15 = 2.25.
 
 Types d'action possibles (uniquement si intent = "actions") :
-1. "activity" : pointage d'heures / vacation. Catégorie exacte : "expertise" | "etude_documents" | "redaction" | "visio" | "deplacement".
+1. "activity" : pointage d'heures / vacation. Catégorie exacte : "etude_documents" | "expertise" | "redaction" | "reunion_assureurs" | "reunion_assure" | "deplacement" (ou "visio").
 2. "field_photo" : photo technique terrain (bogies, essieux, rails...).
 3. "attendance_sheet" : feuille d'émargement -> "attendees": [{"name","role","organization","email"}].
 4. "field_note" : note vocale/texte de constatations techniques factuelles sur un sinistre (sans inventer causes/responsabilités).
-5. "expense" : justificatif de frais (SNCF/hôtel/repas = TVA 10%, péage/taxi = 20%, km = 0%).
+5. "expense" : justificatif de frais (SNCF/hôtel/repas = TVA 10%, péage/taxi/parking = 20%, km = 0%).
 6. "document" : Dire d'avocat, PV, convocation, NAP.
 7. "new_mission" : nouvelle ordonnance / lettre de mission.
 8. "deliverable_draft" : préparation de courrier / rapport Word.
@@ -4547,7 +4585,7 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
       "summary": "Résumé court de cette ligne",
       "payload": {
         "date": "YYYY-MM-DD",
-        "category": "expertise" | "etude_documents" | "redaction" | "visio" | "deplacement" | "train" | "hotel" | "repas" | "peage" | "km" | "autre",
+        "category": "etude_documents" | "expertise" | "redaction" | "reunion_assureurs" | "reunion_assure" | "deplacement" | "visio" | "train" | "hotel" | "repas" | "peage" | "parking" | "taxi" | "location_voiture" | "km" | "autre",
         "label": "Libellé court et clair",
         "hours": 1.5,
         "supplier": "",
@@ -4717,7 +4755,7 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
       const today = new Date().toISOString().slice(0, 10);
 
       if (!matchedMission) {
-        matchedMission = resolveMissionByQuery(null, lower) || missions[0];
+        matchedMission = resolveMissionByQuery(null, lower);
       }
 
       const parseDurationHours = (txt: string): number | null => {
@@ -4741,7 +4779,8 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
       const inferActivityCategory = (txt: string): string => {
         if (/\b(d[eé]placement|trajet|route|train|aller|retour)\b/i.test(txt)) return 'deplacement';
         if (/\b(r[eé]daction|r[eé]dac|r[eé]dig|rapport|note\s+de\s+synth[eè]se|courrier)\b/i.test(txt)) return 'redaction';
-        if (/\b(visio|t[eé]l[eé]phone|appel|visioconf)\b/i.test(txt)) return 'visio';
+        if (/\b(r[eé]union\s+(?:avec\s+les?\s+)?assureurs?|assureurs?|compagnie|visio|t[eé]l[eé]phone|appel|visioconf)\b/i.test(txt)) return 'reunion_assureurs';
+        if (/\b(r[eé]union\s+(?:avec\s+l['’ ]?)?assur[eé]|assur[eé])\b/i.test(txt)) return 'reunion_assure';
         if (/\b([eé]tude|analyse|pi[eè]ces?|devis|gestion|[eé]changes?)\b/i.test(txt)) return 'etude_documents';
         return 'expertise';
       };
@@ -4920,52 +4959,100 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
         }
         extractedActions = built;
       } else {
-        // Default to Expense
-        let category: 'train' | 'hotel' | 'repas' | 'peage' | 'autre' = 'train';
-        let vat_rate = 0.10;
-        let label = "Déplacement ferroviaire SNCF";
-        let supplier = "SNCF Voyageurs";
+        // Default to Expense (including km allowance)
+        const kmMatch = lower.match(/\b(\d+(?:[.,]\d+)?)\s*(?:km|kilom[eè]tres?)\b/i);
+        if (kmMatch) {
+          const parsedKm = parseFloat(kmMatch[1].replace(',', '.'));
+          const unit_price = Number(matchedMission?.custom_km_rate || 0.95);
+          const amount_ht = Math.round(parsedKm * unit_price * 100) / 100;
+          extractedActions = [{
+            action_type: 'expense',
+            confidence: 0.92,
+            matched_mission_id: matchedMission?.id || null,
+            matched_mission_code: matchedMission?.code || null,
+            summary: `Frais kilométriques (${parsedKm} km — ${amount_ht.toFixed(2).replace('.', ',')} € HT) rattaché à [${matchedMission?.code || 'Dossier à choisir'}]`,
+            payload: {
+              date: inferActivityDate(lower),
+              category: 'km',
+              label: 'Frais kilométriques',
+              supplier: 'Indemnités kilométriques',
+              quantity: parsedKm,
+              unit_price,
+              amount_ht,
+              vat_rate: 0,
+              vat_amount: 0,
+              total_ttc: amount_ht,
+            },
+          }];
+        } else {
+          let category: 'train' | 'hotel' | 'repas' | 'peage' | 'parking' | 'taxi' | 'location_voiture' | 'autre' = 'train';
+          let vat_rate = 0.10;
+          let label = "Frais de déplacement (train)";
+          let supplier = "SNCF Connect";
 
-        if (lower.includes('hotel') || lower.includes('ibis') || lower.includes('novotel') || lower.includes('nuit')) {
-          category = 'hotel';
-          vat_rate = 0.10;
-          label = "Hébergement hôtel intervention";
-          supplier = "Hôtel";
-        } else if (lower.includes('restaurant') || lower.includes('repas') || lower.includes('dejeuner') || lower.includes('diner')) {
-          category = 'repas';
-          vat_rate = 0.10;
-          label = "Repas réunion d'expertise";
-          supplier = "Restauration";
-        } else if (lower.includes('peage') || lower.includes('aprr') || lower.includes('vinci') || lower.includes('taxi')) {
-          category = 'peage';
-          vat_rate = 0.20;
-          label = "Frais de péage autoroutier / Taxi";
-          supplier = "Société d'autoroutes";
+          if (lower.includes('hotel') || lower.includes('hôtel') || lower.includes('ibis') || lower.includes('novotel') || lower.includes('nuit')) {
+            category = 'hotel';
+            vat_rate = 0.10;
+            label = "Hôtel";
+            supplier = "Hôtel Déplacement";
+          } else if (lower.includes('restaurant') || lower.includes('resto') || lower.includes('repas') || lower.includes('dejeuner') || lower.includes('déjeuner') || lower.includes('diner') || lower.includes('dîner')) {
+            category = 'repas';
+            vat_rate = 0.10;
+            label = "Repas";
+            supplier = "Restaurant / Déplacement";
+          } else if (lower.includes('parking')) {
+            category = 'parking';
+            vat_rate = 0.20;
+            label = "Parking";
+            supplier = "Parking";
+          } else if (lower.includes('taxi') || lower.includes('uber') || lower.includes('vtc')) {
+            category = 'taxi';
+            vat_rate = 0.10;
+            label = "Taxi";
+            supplier = "Taxi / VTC";
+          } else if (lower.includes('location') || lower.includes('voiture')) {
+            category = 'location_voiture';
+            vat_rate = 0.20;
+            label = "Voiture de location";
+            supplier = "Loueur Véhicule";
+          } else if (lower.includes('peage') || lower.includes('péage') || lower.includes('aprr') || lower.includes('vinci')) {
+            category = 'peage';
+            vat_rate = 0.20;
+            label = "Péage";
+            supplier = "Société d’Autoroutes";
+          } else if (!lower.includes('train') && !lower.includes('sncf') && !lower.includes('tgv') && !lower.includes('billet')) {
+            category = 'autre';
+            vat_rate = 0.20;
+            label = "Autre frais de mission";
+            supplier = "Frais de mission";
+          }
+
+          const amountMatch = lower.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur|euros?)/i) || lower.match(/(?:montant|total|prix|de)\s*(\d+(?:[.,]\d{1,2})?)/i);
+          const amount_raw = amountMatch ? parseFloat(amountMatch[1].replace(',', '.')) : 0;
+          const amount_ht = Math.round((amount_raw / (1 + vat_rate)) * 100) / 100;
+          const vat_amount = Math.round((amount_raw - amount_ht) * 100) / 100;
+          const total_ttc = Math.round((amount_ht + vat_amount) * 100) / 100;
+
+          extractedActions = [{
+            action_type: 'expense',
+            confidence: 0.85,
+            matched_mission_id: matchedMission?.id || null,
+            matched_mission_code: matchedMission?.code || null,
+            summary: `${label} (${total_ttc.toFixed(2).replace('.', ',')} € TTC) rattaché à [${matchedMission?.code || 'Dossier à choisir'}]`,
+            payload: {
+              date: inferActivityDate(lower),
+              category,
+              label,
+              supplier,
+              quantity: 1,
+              unit_price: amount_ht,
+              amount_ht,
+              vat_rate,
+              vat_amount,
+              total_ttc,
+            },
+          }];
         }
-
-        const amountMatch = lower.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur|euros)/i) || lower.match(/(?:montant|total|prix|de)\s*(\d+(?:[.,]\d{1,2})?)/i);
-        const amount_raw = amountMatch ? parseFloat(amountMatch[1].replace(',', '.')) : 118.00;
-        const amount_ht = Math.round((amount_raw / (1 + vat_rate)) * 100) / 100;
-        const vat_amount = Math.round((amount_raw - amount_ht) * 100) / 100;
-        const total_ttc = Math.round((amount_ht + vat_amount) * 100) / 100;
-
-        extractedActions = [{
-          action_type: 'expense',
-          confidence: 0.85,
-          matched_mission_id: matchedMission?.id || null,
-          matched_mission_code: matchedMission?.code || null,
-          summary: `${label} (${total_ttc.toFixed(2).replace('.', ',')} € TTC) rattaché à [${matchedMission?.code || 'Sans dossier'}]`,
-          payload: {
-            date: today,
-            category,
-            label,
-            supplier,
-            amount_ht,
-            vat_rate,
-            vat_amount,
-            total_ttc,
-          },
-        }];
       }
     }
 
@@ -4998,12 +5085,21 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
 
       if (act.action_type === 'expense') {
         const p = act.payload;
-        const rate = typeof p.vat_rate === 'number' ? p.vat_rate : 0.10;
+        const isKm = p.category === 'km';
+        const rate = isKm ? 0 : (typeof p.vat_rate === 'number' ? p.vat_rate : 0.10);
+        const qty = Number(p.quantity) > 0 ? Number(p.quantity) : 1;
+        const unitPrice = Number(p.unit_price) > 0
+          ? Number(p.unit_price)
+          : (isKm && resolved?.custom_km_rate ? Number(resolved.custom_km_rate) : 0);
         const ht = typeof p.amount_ht === 'number' && p.amount_ht > 0
           ? p.amount_ht
-          : (p.total_ttc ? Math.round((p.total_ttc / (1 + rate)) * 100) / 100 : 0);
+          : (p.total_ttc
+            ? Math.round((p.total_ttc / (1 + rate)) * 100) / 100
+            : (qty > 0 && unitPrice > 0 ? Math.round(qty * unitPrice * 100) / 100 : 0));
         const vat = Math.round(ht * rate * 100) / 100;
         const ttc = Math.round((ht + vat) * 100) / 100;
+        p.quantity = qty;
+        p.unit_price = unitPrice > 0 ? unitPrice : ht;
         p.amount_ht = ht;
         p.vat_rate = rate;
         p.vat_amount = vat;
@@ -5194,15 +5290,60 @@ apiRouter.post('/assistant/commit-action', (req, res) => {
       const date = payload.date || new Date().toISOString().slice(0, 10);
       const category = payload.category || 'train';
       const label = (payload.label || 'Note de frais terrain').trim();
-      const amount_ht = Number(payload.amount_ht) || 0;
-      const vat_amount = Number(payload.vat_amount) || 0;
+      const qty = Number(payload.quantity) > 0 ? Number(payload.quantity) : 1;
+      const amount_ht = Math.round((Number(payload.amount_ht) || 0) * 100) / 100;
+      const unit_price = qty === 1
+        ? amount_ht
+        : (Number(payload.unit_price) > 0
+          ? Number(payload.unit_price)
+          : Math.round((amount_ht / qty) * 100) / 100);
+      const vat_rate = category === 'km'
+        ? 0
+        : (typeof payload.vat_rate === 'number' ? payload.vat_rate : (category === 'repas' || category === 'hotel' ? 0.10 : 0.20));
+      const vat_amount = payload.vat_amount !== undefined
+        ? Math.round(Number(payload.vat_amount) * 100) / 100
+        : Math.round(amount_ht * vat_rate * 100) / 100;
       const total_ttc = Math.round((amount_ht + vat_amount) * 100) / 100;
       const id = `exp-${uuidv4().slice(0, 8)}`;
 
       db.prepare(`
-        INSERT INTO expenses (id, mission_id, mission_code, date, category, label, quantity, unit_price, total_ht, vat_amount, total_ttc, receipt_filename, status, is_refacturable)
-        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 'a_facturer', 1)
-      `).run(id, mission.id, mission.code, date, category, label, amount_ht, amount_ht, vat_amount, total_ttc, filename || null);
+        INSERT INTO expenses (
+          id, mission_id, mission_code, date, category, label,
+          quantity, unit_price, total_ht, vat_rate, vat_amount, total_ttc,
+          receipt_filename, receipt_original_name, status, is_refacturable
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'a_facturer', 1)
+      `).run(
+        id, mission.id, mission.code, date, category, label,
+        qty, unit_price, amount_ht, vat_rate, vat_amount, total_ttc,
+        filename || null, original_name || null
+      );
+
+      if (category !== 'km') {
+        const month = String(date).slice(0, 7);
+        const party = payload.supplier || DEFAULT_EXPENSE_SUPPLIER[category] || 'Frais déplacement mission';
+        db.prepare(`
+          INSERT OR REPLACE INTO accounting_entries (
+            id, month, type, piece_number, date, invoice_number, mission_code, object, party,
+            amount_ht, vat_rate, vat_amount, amount_ttc, frequency, recurring_expense_id,
+            receipt_filename, receipt_original_name, comment
+          ) VALUES (?, ?, 'depense', NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'ponctuel', NULL, ?, ?, ?)
+        `).run(
+          `acc-${id}`,
+          month,
+          date,
+          mission.code,
+          label,
+          party,
+          amount_ht,
+          vat_rate,
+          vat_amount,
+          total_ttc,
+          filename || null,
+          original_name || null,
+          `Frais dossier ${mission.code} (Refacturable client)`
+        );
+      }
 
       return res.json({
         success: true,

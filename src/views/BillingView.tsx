@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { Receipt, Check, Download, AlertCircle, Plus, X, CornerDownRight, ShieldCheck, Search, Edit3, Layers } from 'lucide-react';
 import { Invoice, Mission } from '@shared/types.js';
 import { api } from '../api.js';
+import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac } from '../utils/localFolderSync.js';
 
 interface BillingViewProps {
@@ -20,12 +21,25 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [loading, setLoading] = useState(true);
   const [missionSearch, setMissionSearch] = useState('');
+  const [showSearchResults, setShowSearchResults] = useState(false);
   const [includeClosed, setIncludeClosed] = useState(false);
+
+  const [selectedMissionId, setSelectedMissionId] = useState<string>(
+    missions.find(m => m.code === initialMissionCode)?.id || missions[0]?.id || ''
+  );
+
+  const dropdownMissions = useMemo(() => {
+    return missions.filter(m => {
+      if (m.id === selectedMissionId) return true;
+      if (!includeClosed && m.status === 'cloture' && m.code !== initialMissionCode) return false;
+      return true;
+    });
+  }, [missions, includeClosed, initialMissionCode, selectedMissionId]);
 
   const filteredMissions = useMemo(() => {
     const q = missionSearch.trim().toLowerCase();
     return missions.filter(m => {
-      if (!includeClosed && m.status === 'cloture' && m.code !== initialMissionCode) return false;
+      if (!includeClosed && m.status === 'cloture' && m.code !== initialMissionCode && m.id !== selectedMissionId) return false;
       if (!q) return true;
       return (
         m.code.toLowerCase().includes(q) ||
@@ -34,11 +48,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         (m.insured_party || '').toLowerCase().includes(q)
       );
     });
-  }, [missions, missionSearch, includeClosed, initialMissionCode]);
-
-  const [selectedMissionId, setSelectedMissionId] = useState<string>(
-    missions.find(m => m.code === initialMissionCode)?.id || missions[0]?.id || ''
-  );
+  }, [missions, missionSearch, includeClosed, initialMissionCode, selectedMissionId]);
   const [missionDetail, setMissionDetail] = useState<any>(null);
   const [selectedActivities, setSelectedActivities] = useState<string[]>([]);
   const [selectedExpenses, setSelectedExpenses] = useState<string[]>([]);
@@ -114,7 +124,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       const detail = await api.getMission(selectedMissionId);
       setMissionDetail(detail);
       const unbilledActIds = detail.activities?.filter((a: any) => a.status === 'a_facturer').map((a: any) => a.id) || [];
-      const unbilledExpIds = detail.expenses?.filter((e: any) => e.status === 'a_facturer').map((e: any) => e.id) || [];
+      const unbilledExpIds = detail.expenses?.filter((e: any) => e.status === 'a_facturer' && e.is_refacturable !== 0).map((e: any) => e.id) || [];
       setSelectedActivities(unbilledActIds);
       setSelectedExpenses(unbilledExpIds);
       const lastInvDate =
@@ -191,7 +201,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   // Live calculation of preview amounts
   const unbilledActivities = missionDetail?.activities?.filter((a: any) => a.status === 'a_facturer') || [];
-  const unbilledExpenses = missionDetail?.expenses?.filter((e: any) => e.status === 'a_facturer') || [];
+  const unbilledExpenses = missionDetail?.expenses?.filter((e: any) => e.status === 'a_facturer' && e.is_refacturable !== 0) || [];
 
   const selectedActItems = unbilledActivities.filter((a: any) => selectedActivities.includes(a.id));
   const selectedExpItems = unbilledExpenses.filter((e: any) => selectedExpenses.includes(e.id));
@@ -199,7 +209,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const totalHTActivities = selectedActItems.reduce((acc: number, a: any) => acc + a.total_ht, 0);
   const totalHTExpenses = selectedExpItems.reduce((acc: number, e: any) => acc + e.total_ht, 0);
   const calculatedHT = Math.round((totalHTActivities + totalHTExpenses) * 100) / 100;
-  const calculatedTVA = Math.round(calculatedHT * 0.20 * 100) / 100;
+  const missionVatRate =
+    missionDetail?.custom_vat_rate !== undefined && missionDetail?.custom_vat_rate !== null
+      ? Number(missionDetail.custom_vat_rate)
+      : 0.20;
+  const calculatedTVA = Math.round(calculatedHT * missionVatRate * 100) / 100;
   const calculatedTTC = Math.round((calculatedHT + calculatedTVA) * 100) / 100;
   const parsedAdvance = parseFloat(advanceAmount.replace(',', '.')) || 0;
   const calculatedNetPayable = Math.round((calculatedTTC - parsedAdvance) * 100) / 100;
@@ -229,8 +243,19 @@ export const BillingView: React.FC<BillingViewProps> = ({
     const pushActGroup = (acts: any[], label: string) => {
       if (acts.length === 0) return;
       const sumH = Math.round(acts.reduce((s, a) => s + Number(a.hours), 0) * 100) / 100;
-      const rate = Number(acts[0].hourly_rate);
-      preview.push({ desc: label, qty: 1, tps: sumH, unit: rate, total: Math.round(sumH * rate * 100) / 100 });
+      const exactHT = Math.round(acts.reduce((s, a) => s + Number(a.total_ht), 0) * 100) / 100;
+      const firstRate = Number(acts[0].hourly_rate);
+      const allSameRate = acts.every((a) => Number(a.hourly_rate) === firstRate);
+      const unitRate = allSameRate
+        ? firstRate
+        : (sumH > 0 ? Math.round((exactHT / sumH) * 100) / 100 : firstRate);
+      preview.push({
+        desc: label,
+        qty: 1,
+        tps: sumH,
+        unit: unitRate,
+        total: allSameRate ? Math.round(sumH * unitRate * 100) / 100 : exactHT,
+      });
     };
 
     const etudeActs = selectedActItems.filter((a: any) => ['etude_documents', 'analyse', 'echanges_tel'].includes(a.category));
@@ -269,8 +294,17 @@ export const BillingView: React.FC<BillingViewProps> = ({
     const kmExps = selectedExpItems.filter((e: any) => e.category === 'km');
     if (kmExps.length > 0) {
       const sumKm = Math.round(kmExps.reduce((s: number, e: any) => s + Number(e.quantity), 0) * 100) / 100;
-      const rate = Number(kmExps[0].unit_price);
-      preview.push({ desc: 'Frais kilométriques', qty: sumKm, tps: 1, unit: rate, total: Math.round(sumKm * rate * 100) / 100 });
+      const exactKmHT = Math.round(kmExps.reduce((s: number, e: any) => s + Number(e.total_ht), 0) * 100) / 100;
+      const firstKmRate = Number(kmExps[0].unit_price);
+      const allSameKmRate = kmExps.every((e: any) => Number(e.unit_price) === firstKmRate);
+      const rate = allSameKmRate ? firstKmRate : (sumKm > 0 ? Math.round((exactKmHT / sumKm) * 100) / 100 : firstKmRate);
+      preview.push({
+        desc: 'Frais kilométriques',
+        qty: sumKm,
+        tps: 1,
+        unit: rate,
+        total: allSameKmRate ? Math.round(sumKm * rate * 100) / 100 : exactKmHT,
+      });
     }
 
     // 8 à 13. Autres frais spécifiques
@@ -309,8 +343,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
     try {
       await api.updateActivity(actId, { hours: newHours });
       setEditingActivityId(null);
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       loadSelectedMission();
       onRefreshMissions();
+      void flushPendingSyncToFirestore();
     } catch (err: any) {
       setPrepError(err.message);
     }
@@ -350,9 +386,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
       setPrepSuccess(
         `${res.message} (N° ${res.nextNum} — ${res.netPayable.toFixed(2).replace('.', ',')} € TTC). Vous pouvez télécharger le Word (.docx) ou ajuster les lignes dans le registre ci-dessous.`
       );
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       loadInvoices();
       loadSelectedMission();
       onRefreshMissions();
+      void flushPendingSyncToFirestore();
     } catch (err: any) {
       setPrepError(err.message);
     }
@@ -438,9 +476,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
     try {
       const res = await api.emitInvoice(invoiceId);
       setActionFeedback({ type: 'success', message: res.message });
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       loadInvoices();
       loadSelectedMission();
       onRefreshMissions();
+      void flushPendingSyncToFirestore();
       setTimeout(() => setActionFeedback(null), 4000);
     } catch (err: any) {
       setActionFeedback({ type: 'error', message: "Erreur : " + err.message });
@@ -451,9 +491,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
     try {
       const res = await api.cancelInvoice(invoiceId);
       setActionFeedback({ type: 'success', message: res.message });
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       loadInvoices();
       loadSelectedMission();
       onRefreshMissions();
+      void flushPendingSyncToFirestore();
       setTimeout(() => setActionFeedback(null), 4000);
     } catch (err: any) {
       setActionFeedback({ type: 'error', message: "Erreur : " + err.message });
@@ -527,28 +569,23 @@ export const BillingView: React.FC<BillingViewProps> = ({
               <input
                 type="text"
                 value={missionSearch}
+                onFocus={() => setShowSearchResults(true)}
+                onBlur={() => setTimeout(() => setShowSearchResults(false), 160)}
                 onChange={(e) => {
                   const val = e.target.value;
                   setMissionSearch(val);
-                  const q = val.trim().toLowerCase();
-                  if (q) {
-                    const match = missions.find(
-                      m =>
-                        (includeClosed || m.status !== 'cloture') &&
-                        (m.code.toLowerCase().includes(q) ||
-                          m.title.toLowerCase().includes(q) ||
-                          (m.insurance_client || '').toLowerCase().includes(q) ||
-                          (m.insured_party || '').toLowerCase().includes(q))
-                    );
-                    if (match) setSelectedMissionId(match.id);
-                  }
+                  setShowSearchResults(true);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     if (filteredMissions.length > 0) {
                       setSelectedMissionId(filteredMissions[0].id);
+                      setMissionSearch('');
+                      setShowSearchResults(false);
                     }
+                  } else if (e.key === 'Escape') {
+                    setShowSearchResults(false);
                   }
                 }}
                 placeholder="Rechercher dossier (ex: 728, Alstom)..."
@@ -557,12 +594,49 @@ export const BillingView: React.FC<BillingViewProps> = ({
               {missionSearch && (
                 <button
                   type="button"
-                  onClick={() => setMissionSearch('')}
+                  onClick={() => {
+                    setMissionSearch('');
+                    setShowSearchResults(false);
+                  }}
                   className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs font-bold p-0.5 cursor-pointer"
                   title="Effacer la recherche"
                 >
                   ×
                 </button>
+              )}
+
+              {showSearchResults && missionSearch.trim().length > 0 && (
+                <div className="absolute left-0 right-0 sm:w-80 top-full mt-1 z-30 bg-white border border-slate-200 rounded-xl shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-100">
+                  {filteredMissions.length === 0 ? (
+                    <div className="px-3 py-2 text-xs text-slate-400">
+                      Aucun dossier trouvé pour « {missionSearch} »
+                    </div>
+                  ) : (
+                    filteredMissions.slice(0, 15).map(m => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setSelectedMissionId(m.id);
+                          setMissionSearch('');
+                          setShowSearchResults(false);
+                        }}
+                        className={`w-full text-left px-3 py-2 hover:bg-sky-50 flex items-center justify-between gap-2 text-xs cursor-pointer ${
+                          m.id === selectedMissionId ? 'bg-sky-50/80 font-bold text-[#0f3854]' : 'text-slate-800'
+                        }`}
+                      >
+                        <div className="min-w-0 truncate">
+                          <span className="font-mono font-bold text-[#0f3854] mr-1.5">{m.code}</span>
+                          <span className="truncate">{m.title}</span>
+                        </div>
+                        <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                          {(m.total_unbilled_ht || 0).toFixed(0)} €
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
               )}
             </div>
 
@@ -571,15 +645,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
               onChange={(e) => setSelectedMissionId(e.target.value)}
               className="text-xs rounded-xl border-slate-300 shadow-2xs focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] py-2 px-3 bg-white border font-bold text-slate-900 flex-1 sm:flex-initial sm:w-80 xl:max-w-sm truncate cursor-pointer hover:bg-slate-50 min-w-[200px]"
             >
-              {filteredMissions.length === 0 ? (
-                <option value="" disabled>Aucun dossier trouvé pour « {missionSearch} »</option>
-              ) : (
-                filteredMissions.map(m => (
-                  <option key={m.id} value={m.id}>
-                    {m.code} — {m.title.length > 40 ? `${m.title.slice(0, 40)}…` : m.title} ({m.insurance_client}) — {(m.total_unbilled_ht || 0).toFixed(2).replace('.', ',')} € HT à facturer{m.status === 'cloture' ? ' [CLOS]' : ''}
-                  </option>
-                ))
-              )}
+              {dropdownMissions.map(m => (
+                <option key={m.id} value={m.id}>
+                  {m.code} — {m.title.length > 40 ? `${m.title.slice(0, 40)}…` : m.title} ({m.insurance_client}) — {(m.total_unbilled_ht || 0).toFixed(2).replace('.', ',')} € HT à facturer{m.status === 'cloture' ? ' [CLOS]' : ''}
+                </option>
+              ))}
             </select>
 
             <label
@@ -959,7 +1029,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   <span>{calculatedHT.toFixed(2).replace('.', ',')} €</span>
                 </div>
                 <div className="flex justify-between text-slate-600">
-                  <span>Total TVA (20%) :</span>
+                  <span>Total TVA ({Math.round(missionVatRate * 100)}%) :</span>
                   <span>{calculatedTVA.toFixed(2).replace('.', ',')} €</span>
                 </div>
                 <div className="flex justify-between text-slate-900 font-bold">

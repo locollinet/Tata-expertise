@@ -606,6 +606,7 @@ export function App() {
                 const m = missions.find(x => x.id === mId) || missionsCache[mId];
                 handleNavigateToBilling(m?.code);
               }}
+              onDataChanged={() => refreshData(true, true)}
               onFlashLogHours={handleFlashLogHours}
               flashingKey={flashingKey}
             />
@@ -763,7 +764,7 @@ export function App() {
           setCreateMissionInitialData(data);
           setIsCreateMissionOpen(true);
         }}
-        onRefreshData={() => refreshData(true)}
+        onRefreshData={() => refreshData(true, true)}
       />
 
       {/* Quick Add Modal */}
@@ -774,6 +775,7 @@ export function App() {
           setEditingActivity(null);
         }}
         missions={missions}
+        recentMissionIds={[...pinnedMissionIds, ...recentMissionIds]}
         defaultMissionId={quickAddDefaultMissionId}
         defaultTab={quickAddDefaultTab}
         editingActivity={editingActivity}

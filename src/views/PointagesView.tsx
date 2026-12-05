@@ -87,6 +87,14 @@ function formatEurFr(v: number): string {
   });
 }
 
+function getTodayLocalIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export const PointagesView: React.FC<PointagesViewProps> = ({
   missions,
   refreshTrigger = 0,
@@ -126,7 +134,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
   const [showExpressDropdown, setShowExpressDropdown] = useState(false);
   const [expressCategory, setExpressCategory] = useState<ActivityCategory>('etude_documents');
   const [expressHours, setExpressHours] = useState<string>('1');
-  const [expressDate, setExpressDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [expressDate, setExpressDate] = useState<string>(getTodayLocalIso);
   const [expressNotes, setExpressNotes] = useState<string>('');
   const [expressSaving, setExpressSaving] = useState(false);
   const [expressToast, setExpressToast] = useState<string | null>(null);

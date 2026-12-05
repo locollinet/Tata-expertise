@@ -54,6 +54,7 @@ interface MissionDetailViewProps {
   onOpenQuickAdd: (missionId: string, defaultTab?: 'activity' | 'expense' | 'photo') => void;
   onEditActivity?: (act: Activity) => void;
   onPrepareBilling: (missionId: string) => void;
+  onDataChanged?: () => void;
   onFlashLogHours?: (mission: Mission, hours: number) => void;
   flashingKey?: string | null;
 }
@@ -84,6 +85,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
   onOpenQuickAdd,
   onEditActivity,
   onPrepareBilling,
+  onDataChanged,
   onFlashLogHours,
   flashingKey,
 }) => {
@@ -810,6 +812,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
       setEditingExpId(null);
       showToast('Frais mis à jour.');
       loadData();
+      onDataChanged?.();
     } catch (err: any) {
       showToast(err.message, 'error');
     }
@@ -821,6 +824,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
       await api.deleteExpense(expId);
       showToast('Frais supprimé.');
       loadData();
+      onDataChanged?.();
     } catch (err: any) {
       showToast(err.message, 'error');
     }
@@ -832,6 +836,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
       await api.deleteActivity(actId);
       showToast('Pointage supprimé.');
       loadData();
+      onDataChanged?.();
     } catch (err: any) {
       showToast(err.message, 'error');
     }
@@ -863,6 +868,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
       setEditingActId(null);
       showToast('Heures mises à jour.');
       loadData();
+      onDataChanged?.();
     } catch (err: any) {
       showToast(err.message, 'error');
     }
@@ -3122,12 +3128,14 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                               <>
                                 <button
                                   type="button"
+                                  disabled={act.status !== 'a_facturer'}
                                   onClick={() => {
+                                    if (act.status !== 'a_facturer') return;
                                     setEditingActId(act.id);
                                     setEditActHours(String(act.hours));
                                   }}
-                                  className="text-right hover:underline"
-                                  title="Cliquer pour ajuster les heures"
+                                  className={`text-right ${act.status === 'a_facturer' ? 'hover:underline cursor-pointer' : 'cursor-default'}`}
+                                  title={act.status === 'a_facturer' ? 'Cliquer pour ajuster les heures' : undefined}
                                 >
                                   <span className="font-bold text-slate-900 block">
                                     {Number(act.total_ht).toFixed(2).replace('.', ',')} € HT
@@ -3136,7 +3144,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                     className={`text-[10px] font-semibold ${
                                       act.status === 'facture'
                                         ? 'text-emerald-700'
-                                        : act.status === 'brouillon_facture'
+                                        : (act.status === 'reserve' || act.status === 'brouillon_facture')
                                         ? 'text-amber-700'
                                         : 'text-[#0f3854]'
                                     }`}
@@ -3144,12 +3152,12 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                     {act.hours}h •{' '}
                                     {act.status === 'facture'
                                       ? 'Facturé'
-                                      : act.status === 'brouillon_facture'
+                                      : (act.status === 'reserve' || act.status === 'brouillon_facture')
                                       ? 'En brouillon'
                                       : 'À facturer'}
                                   </span>
                                 </button>
-                                {act.status !== 'facture' && (
+                                {act.status === 'a_facturer' && (
                                   <div className="flex items-center space-x-0.5">
                                     {onEditActivity && (
                                       <button
@@ -3296,14 +3304,16 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                               <div className="text-right flex items-center space-x-2 shrink-0">
                                 <button
                                   type="button"
+                                  disabled={exp.status !== 'a_facturer'}
                                   onClick={() => {
+                                    if (exp.status !== 'a_facturer') return;
                                     setEditingExpId(exp.id);
                                     setEditExpLabel(exp.label);
                                     setEditExpQty(String(exp.quantity));
                                     setEditExpUnit(String(exp.unit_price));
                                   }}
-                                  className="text-right hover:underline"
-                                  title="Cliquer pour modifier ce frais"
+                                  className={`text-right ${exp.status === 'a_facturer' ? 'hover:underline cursor-pointer' : 'cursor-default'}`}
+                                  title={exp.status === 'a_facturer' ? 'Cliquer pour modifier ce frais' : undefined}
                                 >
                                   <span className="font-bold text-slate-900 block">
                                     {Number(exp.total_ht).toFixed(2).replace('.', ',')} € HT
@@ -3312,19 +3322,19 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                     className={`text-[10px] font-semibold ${
                                       exp.status === 'facture'
                                         ? 'text-emerald-700'
-                                        : exp.status === 'brouillon_facture'
+                                        : (exp.status === 'reserve' || exp.status === 'brouillon_facture')
                                         ? 'text-amber-700'
                                         : 'text-[#0f3854]'
                                     }`}
                                   >
                                     {exp.status === 'facture'
                                       ? 'Facturé'
-                                      : exp.status === 'brouillon_facture'
+                                      : (exp.status === 'reserve' || exp.status === 'brouillon_facture')
                                       ? 'En brouillon'
                                       : 'À facturer'}
                                   </span>
                                 </button>
-                                {exp.status !== 'facture' && (
+                                {exp.status === 'a_facturer' && (
                                   <button
                                     type="button"
                                     onClick={() => handleDeleteExpense(exp.id, exp.label)}
