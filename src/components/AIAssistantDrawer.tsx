@@ -1486,13 +1486,13 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                         value={card.payload.category || 'train'}
                                         onChange={(e) => {
                                           const cat = e.target.value;
-                                          const defaultRate = cat === 'train' || cat === 'hotel' || cat === 'repas' || cat === 'taxi' ? 0.10 : (cat === 'km' ? 0 : 0.20);
+                                          const defaultRate = cat === 'hotel' || cat === 'repas' || cat === 'taxi' ? 0.10 : (cat === 'km' || cat === 'train' ? 0 : 0.20);
                                           updateCardField(m.id, 'category', cat);
                                           updateCardField(m.id, 'vat_rate', defaultRate);
                                         }}
                                         className="w-full text-xs p-1 border rounded bg-slate-50/50"
                                       >
-                                        <option value="train">Train / Transport (10%)</option>
+                                        <option value="train">Train / SNCF (0%)</option>
                                         <option value="hotel">Hôtel / Nuitée (10%)</option>
                                         <option value="repas">Restauration (10%)</option>
                                         <option value="peage">Péage autoroute (20%)</option>
@@ -1676,7 +1676,15 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                           )
                                         );
                                       } catch (err: any) {
-                                        alert(err.message || 'Erreur lors de la génération Word');
+                                        setMessages((prev) => [
+                                          ...prev,
+                                          {
+                                            id: `err-${Date.now()}`,
+                                            sender: 'assistant',
+                                            text: `⚠️ ${err?.message || 'Erreur lors de la génération Word.'}`,
+                                            timestamp: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
+                                          },
+                                        ]);
                                       } finally {
                                         setSubmittingActionId(null);
                                       }

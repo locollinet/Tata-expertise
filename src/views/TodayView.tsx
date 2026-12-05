@@ -9,7 +9,6 @@ import {
   CheckCircle2,
   ArrowRight,
   Plus,
-  Search,
   AlertCircle,
   FolderKanban,
   TrendingUp,
@@ -56,10 +55,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onFlashLogHours,
   flashingKey,
 }) => {
-  const [searchQuery, setSearchQuery] = useState('');
   const [checklistState, setChecklistState] = useState<Record<string, boolean>>({});
   const [uploadingExpenseId, setUploadingExpenseId] = useState<string | null>(null);
   const [justUploadedIds, setJustUploadedIds] = useState<Record<string, boolean>>({});
+  const [receiptUploadError, setReceiptUploadError] = useState<string | null>(null);
 
   const formatStake = (amount?: number | null) => {
     if (!amount) return null;
@@ -68,20 +67,6 @@ export const TodayView: React.FC<TodayViewProps> = ({
     }
     return `${amount.toLocaleString('fr-FR')} €`;
   };
-
-  // Quick mission search matches code, title, case_ref, client, insured, adverse party
-  const searchedMissions = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return [];
-    return missions.filter((m) => {
-      const adv = (m.adverse_parties || [])
-        .map((p) => `${p.party_name} ${p.expert_firm || ''} ${p.expert_name || ''}`)
-        .join(' ')
-        .toLowerCase();
-      const text = `${m.code} ${m.title} ${m.case_reference} ${m.insurance_client} ${m.insured_party || ''} ${adv}`.toLowerCase();
-      return text.includes(q);
-    });
-  }, [missions, searchQuery]);
 
   // Active missions prioritized (en_cours, attente_pieces, reunion_planifiee)
   const activeMissions = useMemo(() => {
@@ -136,7 +121,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
       setJustUploadedIds((prev) => ({ ...prev, [expense.id]: true }));
       onRefreshData?.();
     } catch (err: any) {
-      alert("Erreur lors de l'envoi du justificatif : " + (err.message || ''));
+      setReceiptUploadError("Erreur lors de l'envoi du justificatif : " + (err?.message || ''));
     } finally {
       setUploadingExpenseId(null);
     }
@@ -154,23 +139,22 @@ export const TodayView: React.FC<TodayViewProps> = ({
       {/* 1. HEADER STATUTAIRE : Bonjour Valentine + Actions Rapides Clés */}
       <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <div className="flex items-center space-x-2 text-slate-500 text-xs font-semibold uppercase tracking-wider mb-1">
-            <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+          <div className="flex items-center space-x-2 text-slate-500 text-xs font-medium mb-1">
             <span className="capitalize">{todayDateFormatted}</span>
-            <span className="text-slate-300">•</span>
-            <span className="text-slate-600 font-bold">Cabinet VP Expertise</span>
+            <span className="text-slate-300" aria-hidden="true">·</span>
+            <span className="text-slate-600 font-semibold">Cabinet VP Expertise</span>
           </div>
           <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
             Bonjour Valentine
           </h1>
           <p className="text-xs text-slate-500 mt-0.5 max-w-xl">
             {proceduralDeadlines.length > 0
-              ? `${proceduralDeadlines.length} échéance${proceduralDeadlines.length > 1 ? 's' : ''} ou dire${proceduralDeadlines.length > 1 ? 's' : ''} à traiter • ${active_missions_count} dossiers en cours d'instruction.`
-              : `Tous vos dossiers et dires contradictoires sont à jour • ${active_missions_count} dossiers en cours d'instruction.`}
+              ? `${proceduralDeadlines.length} échéance${proceduralDeadlines.length > 1 ? 's' : ''} ou dire${proceduralDeadlines.length > 1 ? 's' : ''} à traiter · ${active_missions_count} dossiers en cours d'instruction.`
+              : `Tous vos dossiers et dires contradictoires sont à jour · ${active_missions_count} dossiers en cours d'instruction.`}
           </p>
         </div>
 
-        {/* 4 Boutons d'Action Rapide majeurs du quotidien */}
+        {/* Actions rapides principales */}
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -186,102 +170,31 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <button
               type="button"
               onClick={onOpenCreateMission}
-              className="inline-flex items-center space-x-1.5 px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
+              className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
               title="Ouvrir un nouveau dossier d'expertise"
             >
               <Plus className="w-4 h-4 text-[#0f3854]" />
               <span>Nouveau dossier</span>
             </button>
           )}
+        </div>
+      </div>
 
+      {receiptUploadError && (
+        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            {receiptUploadError}
+          </span>
           <button
             type="button"
-            onClick={() => onNavigateToBilling()}
-            className="inline-flex items-center space-x-1.5 px-3 py-2 bg-sky-50 hover:bg-sky-100 text-[#0f3854] border border-sky-200 rounded-lg text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
-            title="Consulter et émettre les notes d'honoraires Word"
+            onClick={() => setReceiptUploadError(null)}
+            className="text-rose-500 hover:text-rose-800 font-bold cursor-pointer"
           >
-            <Receipt className="w-4 h-4 text-[#0f3854]" />
-            <span>Note d'honoraires</span>
+            Fermer
           </button>
-
-          {onNavigateToCompta && (
-            <button
-              type="button"
-              onClick={onNavigateToCompta}
-              className="inline-flex items-center space-x-1.5 px-3 py-2 bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200 rounded-lg text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
-              title="Accéder à la comptabilité et aux justificatifs de frais"
-            >
-              <Paperclip className="w-4 h-4 text-slate-500" />
-              <span>Frais & Compta</span>
-            </button>
-          )}
         </div>
-      </div>
-
-      {/* 2. RECHERCHE DIRECTE & ACCÈS IMMÉDIAT À UN DOSSIER */}
-      <div className="relative">
-        <div className="relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Accès direct : tapez n° de dossier (ex: 728), mot-clé (Alstom, SGP...), client, assuré ou confrère (Saretec)..."
-            className="w-full pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] shadow-2xs transition-all"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400 hover:text-slate-600"
-            >
-              Effacer
-            </button>
-          )}
-        </div>
-
-        {/* Dropdown instantané des résultats de recherche */}
-        {searchQuery.trim() && (
-          <div className="absolute left-0 right-0 top-full mt-1.5 z-30 bg-white rounded-xl border border-slate-200 shadow-xl overflow-hidden divide-y divide-slate-100 max-h-80 overflow-y-auto">
-            {searchedMissions.length === 0 ? (
-              <p className="p-4 text-xs text-slate-500 text-center">
-                Aucun dossier ne correspond à « {searchQuery} ».
-              </p>
-            ) : (
-              searchedMissions.map((m) => (
-                <div
-                  key={m.id}
-                  onClick={() => {
-                    setSearchQuery('');
-                    onNavigateToMission(m.code);
-                  }}
-                  className="p-3 hover:bg-sky-50/60 cursor-pointer flex items-center justify-between transition-colors group"
-                >
-                  <div className="min-w-0 pr-3">
-                    <div className="flex items-center space-x-2">
-                      <span className="font-bold text-[#0f3854] text-xs font-mono bg-sky-50 px-2 py-0.5 rounded border border-sky-100">
-                        {m.code}
-                      </span>
-                      <span className="font-semibold text-xs text-slate-900 truncate">
-                        {m.title}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-slate-500 mt-0.5 truncate">
-                      Client : <strong className="text-slate-700">{m.insurance_client}</strong> (Réf: {m.case_reference})
-                      {m.insured_party ? ` • Assuré : ${m.insured_party}` : ''}
-                    </p>
-                  </div>
-                  <div className="shrink-0 flex items-center space-x-2">
-                    <span className="text-xs text-[#0f3854] font-semibold group-hover:translate-x-0.5 transition-transform inline-flex items-center">
-                      <span>Fiche de présentation</span>
-                      <ChevronRight className="w-3.5 h-3.5 ml-0.5" />
-                    </span>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        )}
-      </div>
+      )}
 
       {/* 3. LES 3 INDICATEURS EXÉCUTIFS DU CABINET */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

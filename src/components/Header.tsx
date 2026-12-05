@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Cloud, CloudOff, LogOut, CheckCircle2, Sparkles, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2, Search } from 'lucide-react';
+import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Cloud, CloudOff, LogOut, CheckCircle2, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2, Search } from 'lucide-react';
 import {
   auth,
   logOut,
@@ -37,7 +37,6 @@ export const Header: React.FC<HeaderProps> = ({
   activeTab,
   setActiveTab,
   onOpenQuickAdd,
-  onOpenAssistant,
   onOpenPalette,
   onCloudDataChanged,
   urgentCount = 0,
@@ -236,20 +235,20 @@ export const Header: React.FC<HeaderProps> = ({
     <header className="sticky top-0 z-40 bg-white border-b border-slate-200 shadow-xs w-full overflow-x-clip">
       <div className="max-w-7xl mx-auto px-3 sm:px-5 lg:px-6">
         <div className="flex items-center justify-between h-16 gap-2 lg:gap-3 min-w-0">
-          {/* Brand Logo & Title */}
-          <div className="flex items-center space-x-2 sm:space-x-2.5 cursor-pointer shrink-0 min-w-0" onClick={() => setActiveTab('today')}>
+          {/* Brand Logo & Title (single clean line) */}
+          <button
+            type="button"
+            className="flex items-center space-x-2.5 cursor-pointer shrink-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0f3854] rounded-lg"
+            onClick={() => setActiveTab('today')}
+          >
             <img src="/logo.png" alt="VP Expertise" className="h-8 w-8 lg:h-9 lg:w-9 object-contain rounded-md shrink-0" />
-            <div className="shrink-0 flex flex-col justify-center">
-              <div className="flex items-center space-x-2">
-                <span className="font-extrabold text-sm lg:text-base tracking-tight text-slate-900 whitespace-nowrap">ROCCO · VP EXPERTISE</span>
-                <span className="hidden 2xl:inline-block text-[11px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-medium whitespace-nowrap">Valentine Pécheux</span>
-              </div>
-              <p className="text-[11px] text-slate-500 hidden 2xl:block whitespace-nowrap">Gestion de Dossiers d'Expertise & Facturation</p>
-            </div>
-          </div>
+            <span className="font-extrabold text-sm lg:text-base tracking-tight text-slate-900 whitespace-nowrap">
+              VP EXPERTISE
+            </span>
+          </button>
 
           {/* Center Navigation Tabs (Desktop) */}
-          <nav className="hidden md:flex items-center gap-0.5 lg:gap-1 shrink-0">
+          <nav className="hidden md:flex items-center gap-1 shrink-0">
             {tabs.map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
@@ -259,14 +258,16 @@ export const Header: React.FC<HeaderProps> = ({
                   onClick={() => setActiveTab(tab.id)}
                   className={`flex items-center space-x-1.5 px-2.5 lg:px-3 py-1.5 lg:py-2 rounded-lg text-xs lg:text-sm font-semibold transition-colors whitespace-nowrap relative cursor-pointer ${
                     isActive
-                      ? 'bg-[#0f3854] text-white shadow-xs'
+                      ? 'bg-[#0f3854] text-white shadow-2xs'
                       : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
                   }`}
                 >
                   <Icon className="w-4 h-4 shrink-0 pointer-events-none" />
                   <span className="pointer-events-none">{tab.label}</span>
                   {tab.badge && (
-                    <span className={`ml-0.5 text-[10px] font-bold px-1.5 py-0.5 leading-none rounded-full pointer-events-none ${tab.badgeColor}`}>
+                    <span className={`ml-0.5 text-[10px] font-bold px-1.5 py-0.5 leading-none rounded-full pointer-events-none tabular-nums ${
+                      isActive ? 'bg-white/20 text-white' : tab.badgeColor
+                    }`}>
                       {tab.badge}
                     </span>
                   )}
@@ -275,114 +276,87 @@ export const Header: React.FC<HeaderProps> = ({
             })}
           </nav>
 
-          {/* Right Actions: Quick Jump/Search + Mac Sync Status + Auth + Quick Add */}
+          {/* Right Actions: Search + Calm Utility Icons + Single Primary CTA */}
           <div className="flex items-center gap-1.5 lg:gap-2 shrink-0">
             {onOpenPalette && (
               <button
                 type="button"
                 onClick={onOpenPalette}
-                className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200/80 text-slate-700 border border-slate-200 text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer"
-                title="Rechercher un dossier ou pointer rapidement en 1 ligne (raccourci bonus ⌘K)"
+                className="inline-flex items-center space-x-2 px-2.5 lg:px-3 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-600 hover:text-slate-900 border border-slate-200 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer"
+                title="Rechercher un dossier ou pointer rapidement en 1 ligne (⌘K)"
               >
                 <Search className="w-3.5 h-3.5 text-[#0f3854] shrink-0" />
-                <span className="hidden sm:inline">Aller à…</span>
+                <span className="hidden sm:inline xl:hidden">Rechercher…</span>
+                <span className="hidden xl:inline">Rechercher un dossier…</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={handleToggleMacSync}
-              className={`flex items-center space-x-1.5 px-2 lg:px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                syncFolderName
-                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
-                  : 'bg-sky-50 text-sky-800 border border-sky-200 hover:bg-sky-100'
-              }`}
-              title={
-                syncFolderName
-                  ? `Sauvegarde active sur votre Mac (${syncFolderName})${syncLastPath ? ` — Dernier fichier : ${syncLastPath}` : ''}`
-                  : "Relier un dossier de votre Finder Mac pour une double sauvegarde automatique"
-              }
-            >
-              <span className={`w-2 h-2 rounded-full shrink-0 ${syncFolderName ? 'bg-emerald-500 animate-pulse' : 'bg-sky-500'}`}></span>
-              <FolderSync className={`w-3.5 h-3.5 shrink-0 ${syncFolderName ? 'text-emerald-600' : 'text-sky-600'}`} />
-              <span className="hidden lg:inline">
-                {syncFolderName ? '✓ Sauvegardé Mac' : 'Finder Mac'}
-              </span>
-              {syncFolderName && (
-                <span className="hidden 2xl:inline max-w-[130px] truncate text-emerald-700 font-medium">
-                  ({syncFolderName})
-                </span>
-              )}
-            </button>
 
-            {/* Passive Automatic Cloud Save Indicator (no manual action required) */}
-            <button
-              type="button"
-              onClick={handleOpenCloudModal}
-              className={`flex items-center space-x-1.5 px-2 lg:px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                cloudActivity === 'syncing'
-                  ? 'bg-sky-50 text-sky-800 border border-sky-200'
-                  : cloudActivity === 'error'
-                  ? 'bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100'
-                  : 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
-              }`}
-              title={
-                cloudActivity === 'error'
-                  ? 'Connexion interrompue — la sauvegarde reprendra automatiquement dès le retour du réseau'
-                  : cloudStatus?.hasCloudData
-                  ? `Sauvegarde automatique active (${cloudStatus.totalMissions} dossiers, ${cloudStatus.totalInvoices} factures)`
-                  : 'Sauvegarde automatique active'
-              }
-            >
-              {cloudActivity === 'syncing' ? (
-                <Loader2 className="w-3.5 h-3.5 shrink-0 text-sky-600 animate-spin" />
-              ) : cloudActivity === 'error' ? (
-                <CloudOff className="w-3.5 h-3.5 shrink-0 text-amber-600" />
-              ) : (
-                <Cloud className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
-              )}
-              <span className="hidden xl:inline">
-                {cloudActivity === 'syncing'
-                  ? 'Enregistrement…'
-                  : cloudActivity === 'error'
-                  ? 'Hors ligne'
-                  : 'Sauvegardé'}
-              </span>
-            </button>
+            {/* Utility cluster: Finder Mac + Cloud sync (quiet icon controls) */}
+            <div className="flex items-center gap-1 pl-1 border-l border-slate-200/80">
+              <button
+                type="button"
+                onClick={handleToggleMacSync}
+                className={`p-2 rounded-lg transition-colors cursor-pointer ${
+                  syncFolderName
+                    ? 'text-emerald-700 hover:bg-emerald-50'
+                    : 'text-slate-500 hover:text-slate-800 hover:bg-slate-100'
+                }`}
+                title={
+                  syncFolderName
+                    ? `Sauvegarde Mac active (${syncFolderName})${syncLastPath ? ` — Dernier fichier : ${syncLastPath}` : ''}`
+                    : "Relier un dossier Finder Mac pour la double sauvegarde automatique"
+                }
+                aria-label="Synchronisation Finder Mac"
+              >
+                <FolderSync className="w-4 h-4 shrink-0" />
+              </button>
 
-            {/* User profile & logout */}
-            {user && (
-              <div className="flex items-center space-x-1 bg-slate-50 border border-slate-200 rounded-lg p-1 pr-1.5">
-                {user.photoURL ? (
-                  <img src={user.photoURL} alt={user.displayName || 'Utilisateur'} className="w-7 h-7 rounded-md object-cover shrink-0" />
+              <button
+                type="button"
+                onClick={handleOpenCloudModal}
+                className={`p-2 rounded-lg transition-colors cursor-pointer ${
+                  cloudActivity === 'syncing'
+                    ? 'text-sky-600 bg-sky-50'
+                    : cloudActivity === 'error'
+                    ? 'text-amber-700 bg-amber-50 hover:bg-amber-100'
+                    : 'text-emerald-700 hover:bg-slate-100'
+                }`}
+                title={
+                  cloudActivity === 'error'
+                    ? 'Connexion interrompue — la sauvegarde reprendra automatiquement dès le retour du réseau'
+                    : cloudStatus?.hasCloudData
+                    ? `Sauvegarde Cloud active (${cloudStatus.totalMissions} dossiers, ${cloudStatus.totalInvoices} factures)`
+                    : 'Sauvegarde Cloud automatique active'
+                }
+                aria-label="Statut de sauvegarde Cloud"
+              >
+                {cloudActivity === 'syncing' ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                ) : cloudActivity === 'error' ? (
+                  <CloudOff className="w-4 h-4 shrink-0" />
                 ) : (
-                  <div className="w-7 h-7 rounded-md bg-[#0f3854] text-white flex items-center justify-center text-xs font-bold shrink-0">
-                    {user.email ? user.email.slice(0, 2).toUpperCase() : 'VP'}
-                  </div>
+                  <Cloud className="w-4 h-4 shrink-0" />
                 )}
+              </button>
+
+              {user && (
                 <button
+                  type="button"
                   onClick={handleLogout}
-                  title="Déconnexion"
-                  className="text-slate-400 hover:text-rose-600 p-1 rounded transition-colors cursor-pointer"
+                  title={`Déconnexion (${user.email || 'Valentine'})`}
+                  aria-label="Déconnexion"
+                  className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
+                  <LogOut className="w-4 h-4 shrink-0" />
                 </button>
-              </div>
-            )}
+              )}
+            </div>
 
-            {/* AI Assistant Button */}
+            {/* Single Primary Action in Header */}
             <button
-              onClick={onOpenAssistant}
-              className="hidden sm:inline-flex items-center space-x-1.5 px-2.5 py-1.5 lg:py-2 rounded-lg border border-cyan-300 bg-cyan-50/90 hover:bg-cyan-100 text-cyan-900 text-xs font-bold transition-all shadow-xs active:scale-95 whitespace-nowrap shrink-0"
-              title="Rocco — Votre Assistant IA dévoué"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-cyan-700 animate-pulse shrink-0" />
-              <span>Rocco</span>
-            </button>
-
-            {/* Quick Add Button */}
-            <button
+              type="button"
               onClick={onOpenQuickAdd}
-              className="hidden sm:inline-flex items-center space-x-1.5 bg-[#0f3854] hover:bg-[#16496d] text-white px-2.5 lg:px-3 py-1.5 lg:py-2 rounded-lg text-xs font-semibold shadow-xs transition-all active:scale-95 whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex items-center space-x-1.5 bg-[#0f3854] hover:bg-[#16496d] text-white px-3 py-1.5 lg:py-2 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-4 h-4 shrink-0" />
               <span>

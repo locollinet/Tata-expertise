@@ -209,6 +209,23 @@ apiRouter.get('/dashboard', (_req, res) => {
     }
   }
 
+  // Inclure aussi les heures/frais non facturés éventuellement restés sur des dossiers clôturés
+  // afin que Accueil, Pointages et Rocco affichent exactement le même total à facturer
+  const closedUnbilledAct = db.prepare(`
+    SELECT COALESCE(SUM(a.hours), 0) as hrs, COALESCE(SUM(a.total_ht), 0) as ht
+    FROM activities a
+    JOIN missions m ON a.mission_id = m.id
+    WHERE m.status = 'cloture' AND a.status = 'a_facturer' AND a.billable = 1
+  `).get() as { hrs: number; ht: number };
+  const closedUnbilledExp = db.prepare(`
+    SELECT COALESCE(SUM(e.total_ht), 0) as ht
+    FROM expenses e
+    JOIN missions m ON e.mission_id = m.id
+    WHERE m.status = 'cloture' AND e.status = 'a_facturer' AND e.is_refacturable = 1
+  `).get() as { ht: number };
+  unbilledHoursTotal = Math.round((unbilledHoursTotal + Number(closedUnbilledAct?.hrs || 0)) * 100) / 100;
+  totalUnbilledHT = Math.round((totalUnbilledHT + Number(closedUnbilledAct?.ht || 0) + Number(closedUnbilledExp?.ht || 0)) * 100) / 100;
+
   // 2. Communications & dires en attente
   const urgentEmails = db.prepare(`
     SELECT * FROM communications WHERE urgency = 'urgente' AND status = 'a_traiter' ORDER BY date DESC
@@ -980,7 +997,7 @@ apiRouter.post('/expenses', upload.single('receipt'), (req, res) => {
   const total_ht = Math.round(qty * up * 100) / 100;
   const vat_rate = customVatRate !== undefined
     ? Number(customVatRate)
-    : (category === 'km' || category === 'train' ? 0 : (category === 'repas' || category === 'hotel' ? 0.10 : 0.20));
+    : (category === 'km' || category === 'train' ? 0 : (category === 'repas' || category === 'hotel' || category === 'taxi' ? 0.10 : 0.20));
   const vat_amount = Math.round(total_ht * vat_rate * 100) / 100;
   const total_ttc = Math.round((total_ht + vat_amount) * 100) / 100;
 
@@ -3859,6 +3876,81 @@ apiRouter.post('/assistant/chat', async (req, res) => {
   });
   const latestActivityRow = recentActivities[0] || null;
 
+  // Agrégations SQL exactes par mois (18 derniers mois) et par semaine (semaine en cours & semaine précédente)
+  // pour éviter toute extrapolation sur les 40 derniers pointages lors des questions par période
+  const activitiesByMonth = db.prepare(`
+    SELECT SUBSTR(date, 1, 7) as month,
+           COUNT(*) as lines_count,
+           ROUND(SUM(hours), 2) as total_hours,
+           ROUND(SUM(CASE WHEN status = 'a_facturer' AND billable = 1 THEN hours ELSE 0 END), 2) as unbilled_hours,
+           ROUND(SUM(CASE WHEN category = 'expertise' THEN hours ELSE 0 END), 2) as expertise_hours,
+           ROUND(SUM(CASE WHEN category = 'deplacement' THEN hours ELSE 0 END), 2) as travel_hours,
+           ROUND(SUM(CASE WHEN category IN ('visio', 'reunion_assureurs') THEN hours ELSE 0 END), 2) as visio_hours,
+           ROUND(SUM(CASE WHEN category = 'reunion_assure' THEN hours ELSE 0 END), 2) as assure_hours,
+           ROUND(SUM(CASE WHEN category = 'redaction' THEN hours ELSE 0 END), 2) as redaction_hours,
+           ROUND(SUM(CASE WHEN category NOT IN ('expertise', 'deplacement', 'visio', 'reunion_assureurs', 'reunion_assure', 'redaction') THEN hours ELSE 0 END), 2) as etude_hours,
+           ROUND(SUM(total_ht), 2) as total_ht
+    FROM activities
+    WHERE date IS NOT NULL AND LENGTH(date) >= 7
+    GROUP BY month
+    ORDER BY month DESC
+    LIMIT 18
+  `).all() as any[];
+
+  const getWeekBoundsIso = (baseIso: string, weekOffset = 0) => {
+    const [y, m, d] = baseIso.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+    const day = dt.getUTCDay(); // 0=Sun..6=Sat
+    const diffToMon = day === 0 ? -6 : 1 - day;
+    dt.setUTCDate(dt.getUTCDate() + diffToMon + weekOffset * 7);
+    const start = dt.toISOString().slice(0, 10);
+    dt.setUTCDate(dt.getUTCDate() + 6);
+    const end = dt.toISOString().slice(0, 10);
+    return { start, end };
+  };
+  const currentWeekBounds = getWeekBoundsIso(todayIso, 0);
+  const prevWeekBounds = getWeekBoundsIso(todayIso, -1);
+  const queryPeriodSummary = (startIso: string, endIso: string) =>
+    db.prepare(`
+      SELECT COUNT(*) as lines_count,
+             ROUND(COALESCE(SUM(hours), 0), 2) as total_hours,
+             ROUND(COALESCE(SUM(CASE WHEN category = 'expertise' THEN hours ELSE 0 END), 0), 2) as expertise_hours,
+             ROUND(COALESCE(SUM(CASE WHEN category = 'deplacement' THEN hours ELSE 0 END), 0), 2) as travel_hours,
+             ROUND(COALESCE(SUM(CASE WHEN category IN ('visio', 'reunion_assureurs') THEN hours ELSE 0 END), 0), 2) as visio_hours,
+             ROUND(COALESCE(SUM(CASE WHEN category = 'reunion_assure' THEN hours ELSE 0 END), 0), 2) as assure_hours,
+             ROUND(COALESCE(SUM(CASE WHEN category = 'redaction' THEN hours ELSE 0 END), 0), 2) as redaction_hours,
+             ROUND(COALESCE(SUM(CASE WHEN category NOT IN ('expertise', 'deplacement', 'visio', 'reunion_assureurs', 'reunion_assure', 'redaction') THEN hours ELSE 0 END), 0), 2) as etude_hours,
+             ROUND(COALESCE(SUM(total_ht), 0), 2) as total_ht
+      FROM activities
+      WHERE date >= ? AND date <= ?
+    `).get(startIso, endIso) as any;
+  const currentWeekSummary = queryPeriodSummary(currentWeekBounds.start, currentWeekBounds.end);
+  const prevWeekSummary = queryPeriodSummary(prevWeekBounds.start, prevWeekBounds.end);
+
+  // Si Valentine vise explicitement un mois précis (ex. "novembre 2026" ou "octobre"), récupérer toutes ses lignes exactes
+  const monthNameToNum: Record<string, string> = {
+    janvier: '01', fevrier: '02', mars: '03', avril: '04', mai: '05', juin: '06',
+    juillet: '07', aout: '08', septembre: '09', octobre: '10', novembre: '11', decembre: '12',
+  };
+  let requestedMonthKey: string | null = null;
+  for (const [mName, mNum] of Object.entries(monthNameToNum)) {
+    const mRegex = new RegExp(`\\b${mName}(?:\\s+(20\\d{2}))?\\b`, 'i');
+    const mm = normalizedQuery.match(mRegex);
+    if (mm) {
+      const yr = mm[1] || todayIso.slice(0, 4);
+      requestedMonthKey = `${yr}-${mNum}`;
+      break;
+    }
+  }
+  const requestedMonthActivities = requestedMonthKey
+    ? (db.prepare(`
+        SELECT a.date, a.mission_code, a.category, a.label, a.hours, a.total_ht, a.status
+        FROM activities a
+        WHERE SUBSTR(a.date, 1, 7) = ?
+        ORDER BY a.date DESC, a.created_at DESC
+      `).all(requestedMonthKey) as any[])
+    : [];
+
   const recentExpenses = db.prepare(`
     SELECT e.id, e.mission_code, m.title as mission_title, e.date, e.category, e.label, e.total_ht, e.total_ttc, e.status
     FROM expenses e
@@ -4024,7 +4116,8 @@ apiRouter.post('/assistant/chat', async (req, res) => {
       const smActs = db.prepare("SELECT date, category, label, hours, hourly_rate, total_ht, status FROM activities WHERE mission_id = ? ORDER BY date DESC, created_at DESC LIMIT 100").all(sm.id) as any[];
       const smExps = db.prepare("SELECT date, category, label, total_ht, total_ttc, status FROM expenses WHERE mission_id = ? ORDER BY date DESC, created_at DESC LIMIT 25").all(sm.id) as any[];
       const smDraft = db.prepare("SELECT title, section_facts, section_observations, section_analysis, section_conclusions FROM report_drafts WHERE mission_id = ?").get(sm.id) as any;
-      const smDocs = db.prepare("SELECT original_name, category, caption, piece_number FROM documents WHERE mission_id = ? ORDER BY piece_number ASC LIMIT 10").all(sm.id) as any[];
+      const smDocs = db.prepare("SELECT original_name, category, mime_type, caption, piece_number FROM documents WHERE mission_id = ? ORDER BY piece_number ASC").all(sm.id) as any[];
+      const smPhotosCount = smDocs.filter((d: any) => d.category === 'photo' || String(d.mime_type || '').startsWith('image/')).length;
       const smAtt = db.prepare("SELECT name, organization, role FROM attendees WHERE mission_id = ?").all(sm.id) as any[];
       const advList = parseJsonSafe<any[]>(sm.adverse_parties, []);
 
@@ -4036,12 +4129,13 @@ apiRouter.post('/assistant/chat', async (req, res) => {
 - Mandant : ${sm.insurance_client || 'N/A'} | Assuré : ${sm.insured_party || 'N/A'} | Avocat : ${sm.client_lawyer || 'N/A'} | Enjeu : ${sm.stake_amount ? `${formatEurFr(sm.stake_amount)} €` : 'N/A'}
 - Déjà facturé : ${formatEurFr(sm.total_billed_ht)} € HT (${sm.invoices_count} fact.) | À facturer : ${formatEurFr(sm.total_unbilled_ht)} € HT (${sm.unbilled_hours} h) | Seuil : ${sm.custom_billing_threshold || 3500} € HT
 - Échéance : ${sm.next_deadline || 'Aucune'} — ${sm.next_action || 'Aucune'}
+- Pièces & Photos : ${smPhotosCount} photo(s) terrain enregistrée(s) | ${smDocs.length} document(s)/pièce(s) au total
 - Factures (${smInvs.length}) : ${smInvs.length > 0 ? smInvs.map((i: any) => `${i.invoice_number} (${i.date}, ${formatEurFr(i.total_ht)} € HT, ${i.status}${i.payment_date ? `, réglée ${i.payment_date}` : ''})`).join(' | ') : 'Aucune'}
 - Pointages (${smActs.length}) :
 ${smActs.length > 0 ? smActs.map((a: any) => `  * ${a.date} | ${a.category} | ${a.label} | ${a.hours}h | ${formatEurFr(a.total_ht)} € HT | ${a.status}`).join('\n') : '  Aucun'}
 - Frais (${smExps.length}) : ${smExps.length > 0 ? smExps.map((e: any) => `${e.date}: ${e.label} (${formatEurFr(e.total_ht)} € HT, ${e.status})`).join(' | ') : 'Aucun'}
 ${smAtt.length > 0 ? `- Participants (${smAtt.length}) : ${smAtt.map((a: any) => `${a.name} (${a.organization})`).join(', ')}` : ''}
-${smDocs.length > 0 ? `- Documents (${smDocs.length}) : ${smDocs.map((d: any) => `P${d.piece_number || '-'}: ${d.original_name}`).join(', ')}` : ''}
+${smDocs.length > 0 ? `- Détail pièces (10 premières) : ${smDocs.slice(0, 10).map((d: any) => `P${d.piece_number || '-'}: ${d.original_name} (${d.category || 'doc'})`).join(', ')}` : ''}
 ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0, 220)} | Constats=${(smDraft.section_observations || '').slice(0, 220)}` : ''}
 `;
     }
@@ -4088,12 +4182,14 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
   }
 
   // Scope context strictly to the user's question for 2-3x lower latency and sharper, shorter answers
-  const wantsPointages = /\b(pointag|vacation|heures?|tableau|temps|palier|seuil|facturer|dernier|ou\s+j.?en\s+suis|ou\s+en\s+est|en\s+cours|activit)\b/i.test(normalizedQuery);
+  const wantsPointages =
+    /\b(pointag|pointe|vacation|heures?|tableau|temps|palier|seuil|facturer|dernier|ou\s+j.?en\s+suis|ou\s+en\s+est|en\s+cours|activit|semaine|mois)\b/i.test(normalizedQuery) ||
+    Boolean(requestedMonthKey);
   const wantsBillingOrCompta =
-    /\b(chiffre|ca\b|factur|impay|tva|compta|recette|depense|bilan|client|top|avoir|regl|encaisse|frais|palier|seuil)\b/i.test(normalizedQuery) ||
+    /\b(chiffre|ca\b|factur|impay|relanc|tva|compta|recette|depense|bilan|client|top|avoir|regl|encaisse|frais|palier|seuil)\b/i.test(normalizedQuery) ||
     mentionedYears.length > 0 ||
     mentionedInvoiceNums.length > 0;
-  const wantsDeadlinesOrMissions = /\b(echeance|delai|dire|deplacement|voyage|clotur|actif|judiciaire|combien|dossier|dossiers|mission|missions|ouvert|ouverte|cree|creee|recent|recents|recente|nouveau|nouvelle|dernier|derniere|garantie|collab)\b/i.test(normalizedQuery);
+  const wantsDeadlinesOrMissions = /\b(echeance|delai|dire|deplacement|voyage|clotur|actif|judiciaire|combien|dossier|dossiers|mission|missions|ouvert|ouverte|cree|creee|recent|recents|recente|nouveau|nouvelle|dernier|derniere|garantie|collab|photo|piece)\b/i.test(normalizedQuery);
   const wantsGeneral = !wantsPointages && !wantsBillingOrCompta && !wantsDeadlinesOrMissions && !focusMissionDetails;
 
   // Distinguish actual creation timestamp (created_at) vs reception_date (<= today) vs future/typo reception dates
@@ -4136,6 +4232,31 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
 
   if (wantsPointages || wantsGeneral) {
     contextSections.push(
+      `=== SYNTHÈSE MENSUELLE & HEBDOMADAIRE EXACTE DES POINTAGES (CALCULÉE SUR TOUTE LA BASE SQL — SOURCE DE VÉRITÉ ABSOLUE) ===\n` +
+      `- Semaine en cours (${currentWeekBounds.start} au ${currentWeekBounds.end}) : ${currentWeekSummary.total_hours} h (${currentWeekSummary.lines_count} lignes, ${formatEurFr(currentWeekSummary.total_ht)} € HT) | Détail : ${formatNatureBreakdown(currentWeekSummary)}\n` +
+      `- Semaine précédente (${prevWeekBounds.start} au ${prevWeekBounds.end}) : ${prevWeekSummary.total_hours} h (${prevWeekSummary.lines_count} lignes, ${formatEurFr(prevWeekSummary.total_ht)} € HT) | Détail : ${formatNatureBreakdown(prevWeekSummary)}\n` +
+      `- Totaux exacts par mois (tous pointages confondus) :\n` +
+      (activitiesByMonth.length > 0
+        ? activitiesByMonth
+            .map(
+              (r) =>
+                `  * ${formatMonthLabelFr(r.month)} (${r.month}) : ${r.total_hours} h (${r.lines_count} lignes, ${formatEurFr(r.total_ht)} € HT, dont ${r.unbilled_hours} h à facturer) | Détail : ${formatNatureBreakdown(r)}`
+            )
+            .join('\n')
+        : '  Aucun pointage enregistré')
+    );
+
+    if (requestedMonthKey && requestedMonthActivities.length > 0) {
+      const mTotalH = Math.round(requestedMonthActivities.reduce((s, a) => s + Number(a.hours || 0), 0) * 100) / 100;
+      contextSections.push(
+        `=== DÉTAIL COMPLET DES POINTAGES DU MOIS DEMANDÉ (${formatMonthLabelFr(requestedMonthKey)} : ${requestedMonthActivities.length} lignes, EXACTEMENT ${mTotalH} h) ===\n` +
+        requestedMonthActivities
+          .map((a) => `* ${a.date} | [${a.mission_code}] | ${a.category} | ${a.label} | ${a.hours}h | ${formatEurFr(a.total_ht)} € HT | ${a.status}`)
+          .join('\n')
+      );
+    }
+
+    contextSections.push(
       `=== TABLEAU DE POINTAGE PAR DOSSIER (TOUS LES DOSSIERS À FACTURER : ${unbilledActivitiesByMission.length} dossiers, triés par dernier pointage) ===\n` +
       (unbilledActivitiesByMission.length > 0
         ? unbilledActivitiesByMission
@@ -4147,7 +4268,7 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
         : 'Aucun pointage à facturer')
     );
     contextSections.push(
-      `=== 40 DERNIERS POINTAGES CHRONOLOGIQUES (sur ${totalActivitiesCount} au total) ===\n` +
+      `=== 40 DERNIERS POINTAGES CHRONOLOGIQUES (ÉCHANTILLON PARTIEL sur ${totalActivitiesCount} au total — NE PAS ADDITIONNER POUR UN TOTAL MENSUEL) ===\n` +
       (recentActivities.slice(0, 40).length > 0
         ? recentActivities
             .slice(0, 40)
@@ -4218,19 +4339,36 @@ STYLE DE RÉPONSE OBLIGATOIRE :
 - Utilise un **tableau Markdown** propre pour les listes/tableaux, ou **3 à 5 puces courtes** avec les chiffres en gras.
 - Si elle demande son **dernier dossier ouvert / créé / le plus récent** : réponds d'abord avec le dossier le plus récent à la date du jour (${todayIso}) en distinguant clairement la **date de réception/ouverture** (\`reception_date\`, <= ${todayIso}) et la **date de création dans l'app** (\`created_at\`). Ne cite PAS un dossier dont la \`reception_date\` est dans le futur (> ${todayIso}) comme « le plus récent » (signale-le au maximum en 1 ligne comme date future à vérifier).
 - Si elle demande son **tableau de pointage global** (sans viser un seul dossier), donne un **tableau par dossier** des 15 à 20 dossiers les plus récents ou prioritaires avec les colonnes exactes : \`| Dossier | Dernier pointage | Heures | Détail par nature | Montant HT |\` (en recopiant fidèlement le détail par nature : Expertise, Trajet, Visio, Rédac, Étude et éventuels frais) + la ligne **Total général exact** des ${unbilledActivitiesByMission.length} dossiers, et mentionne en 1 ligne l'onglet **Pointages** pour le détail complet.
-- Si elle vise **un dossier précis** ou **une période précise** (ex. novembre, cette semaine), affiche toutes les lignes exactes datées avec leur nature (\`| Date | Dossier | Nature | Libellé | Heures | Montant HT |\`) + total.
+- Si elle demande un **total sur un mois ou une semaine** (ex. novembre 2026, cette semaine, la semaine dernière), utilise **OBLIGATOIREMENT** les chiffres exacts pré-calculés dans \`=== SYNTHÈSE MENSUELLE & HEBDOMADAIRE EXACTE DES POINTAGES ===\` (ne recalcule JAMAIS en additionnant l'échantillon des 40 derniers pointages).
+- Si elle vise **un dossier précis** ou demande la liste détaillée d'une période précise, affiche les lignes exactes datées avec leur nature (\`| Date | Dossier | Nature | Libellé | Heures | Montant HT |\`) + total exact.
 - Ne confonds jamais la date de réception d'un dossier avec une date de pointage. N'invente jamais un chiffre.
 - Ne prétends jamais avoir enregistré un pointage en base via une simple réponse texte (pour enregistrer, il faut utiliser la carte de validation via « Pointe 2h sur [code] ... » ou le micro 🎙️).
 
 ${contextSections.join('\n\n')}`;
 
-  // 3. Intentions purement didacticiels / aide UI (uniquement si pas de question analytique/donnée combinée)
+  // 3. Intentions purement didacticiels / aide UI (uniquement si pas de question métier/donnée combinée)
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENAI_API_KEY || process.env.API_KEY;
 
-  const isVoiceNoteQuery = /\b(notes?\s+vocales?|mémos?\s+vocaux|mémos?\s+audio|fichiers?\s+audio|enregistrements?\s+vocaux|dictée\s+vocale|messages?\s+vocaux|écouter\s+ma\s+voix|parler\s+au\s+micro|enregistrer\s+la\s+voix)\b/i.test(lower);
-  const isCapabilityQuery = /\b(que\s+sais-tu\s+faire|quelles?\s+sont\s+tes\s+fonctionnalit|comment\s+(tu\s+fonctionnes?|t[' ]utiliser|ça\s+marche)|à\s+quoi\s+sers-tu|aide\b|help\b|guide\b)\b/i.test(lower);
-  const isMediaStorageQuery = /\b(photos?\s+de\s+terrain|format\s+note\s+ou\s+vocal|analyser\s+et\s+stocker|mettre\s+des\s+photos|stocker\s+le\s+tout|prendre\s+des\s+photos|mémos?\s+vocaux|fichiers?\s+audio)\b/i.test(lower) ||
-    (/\b(photos?|images?|clichés?|notes?\s+(?:de\s+terrain|vocales?|audio)|vocal|voix|enregistrements?)\b/i.test(lower) && /\b(stocker|enregistrer|analyser|classer|mettre|garder|traiter|recevoir)\b/i.test(lower));
+  const hasDataOrDraftIntent =
+    Boolean(focusMissionDetails) ||
+    mentionedMissionCodes.length > 0 ||
+    mentionedInvoiceNums.length > 0 ||
+    mentionedYears.length > 0 ||
+    /\b(combien|quel|quels|quelle|quelles|liste|lister|relanc|impay|factur|chiffre|ca\b|heures?|pointag|redig|ecri|courrier|mail|synthese|bilan|top\s+\d)\b/i.test(normalizedQuery);
+
+  const isVoiceNoteQuery =
+    !hasDataOrDraftIntent &&
+    /\b(notes?\s+vocales?|mémos?\s+vocaux|mémos?\s+audio|fichiers?\s+audio|enregistrements?\s+vocaux|dictée\s+vocale|messages?\s+vocaux|écouter\s+ma\s+voix|parler\s+au\s+micro|enregistrer\s+la\s+voix)\b/i.test(lower);
+  const isCapabilityQuery =
+    !hasDataOrDraftIntent &&
+    (/\b(que\s+sais-tu\s+faire|quelles?\s+sont\s+tes\s+fonctionnalit|comment\s+(tu\s+fonctionnes?|t[' ]utiliser|ça\s+marche)|à\s+quoi\s+sers-tu)\b/i.test(lower) ||
+      /^\s*(?:aide|help|guide|besoin\s+d[' ]aide)[?!.\s]*$/i.test(lower));
+  const isMediaStorageQuery =
+    !hasDataOrDraftIntent &&
+    (/\b(comment\s+(?:stocker|mettre|importer|envoyer|prendre)\s+des\s+photos?|où\s+sont\s+stock[eé]es?\s+les\s+photos?|format\s+note\s+ou\s+vocal|analyser\s+et\s+stocker|stocker\s+le\s+tout)\b/i.test(lower) ||
+      (/\b(comment|où|puis-je|peux-tu)\b/i.test(lower) &&
+        /\b(photos?|images?|clichés?|notes?\s+(?:de\s+terrain|vocales?|audio)|vocal|voix)\b/i.test(lower) &&
+        /\b(stocker|enregistrer|importer|classer|mettre|garder|traiter|recevoir)\b/i.test(lower)));
   const isBankReconciliationQuery = /\b(rapprochement|relevé\s+de\s+compte|relevé\s+bancaire|compte\s+bancaire|tout\s+est\s+carré|tout\s+est\s+carre|pointage\s+bancaire|tableau\s+excel\s+de\s+compta)\b/i.test(lower);
 
   if (isBankReconciliationQuery) {
@@ -4566,7 +4704,7 @@ Types d'action possibles (uniquement si intent = "actions") :
 2. "field_photo" : photo technique terrain (bogies, essieux, rails...).
 3. "attendance_sheet" : feuille d'émargement -> "attendees": [{"name","role","organization","email"}].
 4. "field_note" : note vocale/texte de constatations techniques factuelles sur un sinistre (sans inventer causes/responsabilités).
-5. "expense" : justificatif de frais (SNCF/hôtel/repas = TVA 10%, péage/taxi/parking = 20%, km = 0%).
+5. "expense" : justificatif de frais (km / train SNCF = TVA 0% non récupérable, hôtel / repas / taxi = TVA 10%, péage / parking / location voiture = TVA 20%).
 6. "document" : Dire d'avocat, PV, convocation, NAP.
 7. "new_mission" : nouvelle ordonnance / lettre de mission.
 8. "deliverable_draft" : préparation de courrier / rapport Word.
@@ -4986,7 +5124,7 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
           }];
         } else {
           let category: 'train' | 'hotel' | 'repas' | 'peage' | 'parking' | 'taxi' | 'location_voiture' | 'autre' = 'train';
-          let vat_rate = 0.10;
+          let vat_rate = 0;
           let label = "Frais de déplacement (train)";
           let supplier = "SNCF Connect";
 
@@ -5086,20 +5224,28 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
       if (act.action_type === 'expense') {
         const p = act.payload;
         const isKm = p.category === 'km';
-        const rate = isKm ? 0 : (typeof p.vat_rate === 'number' ? p.vat_rate : 0.10);
+        const isTrain = p.category === 'train';
+        const isZeroVat = isKm || isTrain;
+        const defaultCatRate = isZeroVat
+          ? 0
+          : (p.category === 'repas' || p.category === 'hotel' || p.category === 'taxi' ? 0.10 : 0.20);
+        const rate = isZeroVat ? 0 : (typeof p.vat_rate === 'number' ? p.vat_rate : defaultCatRate);
         const qty = Number(p.quantity) > 0 ? Number(p.quantity) : 1;
         const unitPrice = Number(p.unit_price) > 0
           ? Number(p.unit_price)
           : (isKm && resolved?.custom_km_rate ? Number(resolved.custom_km_rate) : 0);
-        const ht = typeof p.amount_ht === 'number' && p.amount_ht > 0
-          ? p.amount_ht
-          : (p.total_ttc
-            ? Math.round((p.total_ttc / (1 + rate)) * 100) / 100
-            : (qty > 0 && unitPrice > 0 ? Math.round(qty * unitPrice * 100) / 100 : 0));
+        // Pour les catégories sans TVA récupérable (km, train SNCF), le montant TTC = HT (ne jamais déduire 10% sur un billet SNCF)
+        const ht = isTrain && Number(p.total_ttc) > 0
+          ? Math.round(Number(p.total_ttc) * 100) / 100
+          : (typeof p.amount_ht === 'number' && p.amount_ht > 0
+            ? p.amount_ht
+            : (p.total_ttc
+              ? Math.round((p.total_ttc / (1 + rate)) * 100) / 100
+              : (qty > 0 && unitPrice > 0 ? Math.round(qty * unitPrice * 100) / 100 : 0)));
         const vat = Math.round(ht * rate * 100) / 100;
         const ttc = Math.round((ht + vat) * 100) / 100;
         p.quantity = qty;
-        p.unit_price = unitPrice > 0 ? unitPrice : ht;
+        p.unit_price = isTrain ? ht : (unitPrice > 0 ? unitPrice : ht);
         p.amount_ht = ht;
         p.vat_rate = rate;
         p.vat_amount = vat;

@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { X, Clock, Receipt, Check, AlertCircle, Camera, Users, Search, Archive, Pencil } from 'lucide-react';
+import { X, Clock, Receipt, Check, AlertCircle, Camera, Users, Search, Archive, Pencil, ChevronDown } from 'lucide-react';
 import { Mission, Activity, ACTIVITY_CATEGORY_LABELS, ActivityCategory } from '@shared/types.js';
 import { api } from '../api.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac, mirrorEvidenceToFirestore } from '../utils/localFolderSync.js';
@@ -660,17 +660,27 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
               </label>
             </div>
 
-            {/* Loupe de recherche rapide de dossier avec sélection directe au clic */}
+            {/* Sélecteur unique de dossier (champ recherchable unifié) */}
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
-                value={missionSearch}
-                onFocus={() => setShowMissionResults(true)}
+                value={
+                  showMissionResults
+                    ? missionSearch
+                    : missionId === 'CABINET'
+                    ? '🏢 Dépense générale de cabinet (Hors dossier)'
+                    : selectedMission
+                    ? `${selectedMission.code} — ${selectedMission.title.length > 42 ? `${selectedMission.title.slice(0, 42)}…` : selectedMission.title}${selectedMission.insurance_client ? ` (${selectedMission.insurance_client})` : ''}`
+                    : missionSearch
+                }
+                onFocus={() => {
+                  setShowMissionResults(true);
+                  setMissionSearch('');
+                }}
                 onBlur={() => setTimeout(() => setShowMissionResults(false), 160)}
                 onChange={(e) => {
-                  const val = e.target.value;
-                  setMissionSearch(val);
+                  setMissionSearch(e.target.value);
                   setShowMissionResults(true);
                 }}
                 onKeyDown={(e) => {
@@ -681,32 +691,39 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                       setMissionSearch('');
                       setShowMissionResults(false);
                     }
+                  } else if (e.key === 'Escape') {
+                    setShowMissionResults(false);
                   }
                 }}
-                placeholder="Rechercher par n° (ex: 728, 916), client (Helvetia, AXA) ou affaire..."
-                className="w-full text-xs rounded-lg border-slate-300 pl-8 pr-7 py-1.5 bg-white border focus:border-[#0f3854] focus:ring-[#0f3854]"
+                placeholder="Choisir ou rechercher un dossier (ex: 728, Helvetia, Alstom)..."
+                className="w-full text-xs rounded-lg border-slate-300 pl-8 pr-8 py-2 bg-white border focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] font-semibold text-slate-900 placeholder:font-normal truncate"
               />
-              {missionSearch && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMissionSearch('');
-                    setShowMissionResults(false);
-                  }}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs cursor-pointer"
-                >
-                  ×
-                </button>
-              )}
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
 
-              {showMissionResults && missionSearch.trim().length > 0 && (
-                <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-slate-200 rounded-xl shadow-lg max-h-48 overflow-y-auto divide-y divide-slate-100">
+              {showMissionResults && (
+                <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-slate-200 rounded-xl shadow-xl max-h-56 overflow-y-auto divide-y divide-slate-100">
+                  {tab === 'expense' && (!missionSearch.trim() || 'cabinet depense generale'.includes(missionSearch.trim().toLowerCase())) && (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSelectMissionId('CABINET');
+                        setMissionSearch('');
+                        setShowMissionResults(false);
+                      }}
+                      className={`w-full text-left px-3 py-2 hover:bg-sky-50 text-xs font-bold text-[#0f3854] cursor-pointer ${
+                        missionId === 'CABINET' ? 'bg-sky-50' : ''
+                      }`}
+                    >
+                      🏢 Dépense générale de cabinet (Hors dossier d'expertise)
+                    </button>
+                  )}
                   {filteredMissions.length === 0 ? (
-                    <div className="px-3 py-2 text-xs text-slate-400">
+                    <div className="px-3 py-2.5 text-xs text-slate-400">
                       Aucun dossier pour « {missionSearch} »
                     </div>
                   ) : (
-                    filteredMissions.slice(0, 12).map((m) => (
+                    filteredMissions.slice(0, 25).map((m) => (
                       <button
                         key={m.id}
                         type="button"
@@ -723,6 +740,9 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                         <div className="min-w-0 truncate">
                           <span className="font-mono font-bold text-[#0f3854] mr-1.5">{m.code}</span>
                           <span className="truncate">{m.title}</span>
+                          {m.status === 'cloture' && (
+                            <span className="ml-1.5 text-[10px] font-bold px-1 py-0.5 rounded bg-slate-200 text-slate-600">CLOS</span>
+                          )}
                         </div>
                         <span className="text-[10px] text-slate-400 shrink-0">{m.insurance_client}</span>
                       </button>
@@ -731,25 +751,6 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                 </div>
               )}
             </div>
-
-            <select
-              value={missionId}
-              onChange={(e) => handleSelectMissionId(e.target.value)}
-              required
-              className="w-full text-xs rounded-lg border-slate-300 shadow-xs focus:border-[#0f3854] focus:ring-[#0f3854] py-2 px-2.5 bg-white border font-medium text-slate-900"
-            >
-              {tab === 'expense' && (
-                <option value="CABINET" className="font-bold text-[#0f3854] bg-sky-50">
-                  🏢 Dépense générale de cabinet (Hors dossier d'expertise)
-                </option>
-              )}
-              {dropdownMissions.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.code} — {m.title.length > 48 ? `${m.title.slice(0, 48)}...` : m.title} ({m.insurance_client})
-                  {m.status === 'cloture' ? ' [CLOS]' : ''}
-                </option>
-              ))}
-            </select>
 
             {/* Pastilles d'accès rapide aux 3 dossiers récents */}
             {missions.length > 0 && (

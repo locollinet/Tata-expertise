@@ -9,7 +9,6 @@ import {
   FolderOpen,
   Trash2,
   Pencil,
-  Mic,
   Calendar,
   List,
   Layers,
@@ -432,14 +431,6 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onOpenAssistant}
-            className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-cyan-300 bg-cyan-50 hover:bg-cyan-100 text-cyan-900 text-xs font-bold transition-colors cursor-pointer"
-          >
-            <Mic className="w-3.5 h-3.5 text-cyan-700" />
-            <span>Dicter à Rocco</span>
-          </button>
           <button
             type="button"
             onClick={() => onOpenQuickAdd()}

@@ -241,6 +241,7 @@ export const ACTIVITY_CATEGORY_LABELS: Record<ActivityCategory, string> = {
 
 export type ActivityStatus = 
   | 'a_facturer'
+  | 'brouillon_facture'
   | 'reserve'
   | 'facture'
   | 'non_facturable';

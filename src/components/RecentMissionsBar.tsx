@@ -1,5 +1,5 @@
 import React from 'react';
-import { Star, CalendarRange, Search, Clock } from 'lucide-react';
+import { Star, CalendarRange, Clock } from 'lucide-react';
 import { Mission } from '@shared/types.js';
 
 interface RecentMissionsBarProps {
@@ -23,7 +23,6 @@ export const RecentMissionsBar: React.FC<RecentMissionsBarProps> = ({
   onSelectMission,
   onTogglePin,
   onOpenWeeklySheet,
-  onOpenPalette,
 }) => {
   if (missions.length === 0) return null;
 
@@ -144,29 +143,21 @@ export const RecentMissionsBar: React.FC<RecentMissionsBarProps> = ({
           })}
         </div>
 
-        {/* Right: 1-click jumps (Weekly sheet & Quick Search) */}
-        <div className="flex items-center gap-1.5 shrink-0 pl-2 border-l border-slate-200/80">
-          <button
-            type="button"
-            onClick={onOpenPalette}
-            className="sm:hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
-            title="Rechercher un dossier ou pointer rapidement"
-          >
-            <Search className="w-3.5 h-3.5 text-[#0f3854]" />
-            <span>Chercher</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenWeeklySheet}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-sky-200 bg-sky-50/80 hover:bg-sky-100 text-[#0f3854] text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap"
-            title="Ouvrir la feuille hebdomadaire (grille Dossier × Jours)"
-          >
-            <CalendarRange className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden md:inline">Feuille hebdo</span>
-            <span className="md:hidden">Hebdo</span>
-          </button>
-        </div>
+        {/* Right: 1-click jump to Weekly sheet (masqué quand déjà dans Pointages) */}
+        {activeTab !== 'pointages' && (
+          <div className="flex items-center gap-1.5 shrink-0 pl-2 border-l border-slate-200/80">
+            <button
+              type="button"
+              onClick={onOpenWeeklySheet}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-sky-200 bg-sky-50/80 hover:bg-sky-100 text-[#0f3854] text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap"
+              title="Ouvrir la feuille hebdomadaire (grille Dossier × Jours)"
+            >
+              <CalendarRange className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden md:inline">Feuille hebdo</span>
+              <span className="md:hidden">Hebdo</span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -1599,46 +1599,42 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
 
           <div className="h-5 w-px bg-slate-200 hidden md:block shrink-0" />
 
-          {/* Module de bascule de dossier : Loupe (résultats cliquables) + Menu Déroulant fiable */}
+          {/* Sélecteur unique de dossier (champ recherchable unifié) */}
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1 min-w-0">
-            {/* Barre de recherche avec loupe et menu cliquable immédiat */}
-            <div className="relative shrink-0 w-full sm:w-64 lg:w-72">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
-                value={switcherSearch}
-                onFocus={() => setShowSwitcherResults(true)}
+                value={
+                  showSwitcherResults
+                    ? switcherSearch
+                    : mission
+                    ? `${mission.code} — ${mission.title.length > 48 ? `${mission.title.slice(0, 48)}…` : mission.title}${mission.insurance_client ? ` (${mission.insurance_client})` : ''}`
+                    : switcherSearch
+                }
+                onFocus={() => {
+                  setShowSwitcherResults(true);
+                  setSwitcherSearch('');
+                }}
                 onBlur={() => setTimeout(() => setShowSwitcherResults(false), 160)}
                 onChange={(e) => {
                   setSwitcherSearch(e.target.value);
                   setShowSwitcherResults(true);
                 }}
                 onKeyDown={handleSwitcherKeyDown}
-                placeholder="Changer de dossier (ex: 728, Alstom)..."
-                className="w-full text-xs rounded-xl border-slate-200 pl-8 pr-7 py-2 bg-slate-50/80 border focus:bg-white focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] shadow-2xs transition-all placeholder:text-slate-400"
+                placeholder="Changer de dossier (tapez n° ex: 728, Alstom, client)..."
+                className="w-full text-xs rounded-xl border-slate-200 pl-8 pr-8 py-2 bg-slate-50/80 border focus:bg-white focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] shadow-2xs transition-all font-bold text-slate-900 placeholder:font-normal placeholder:text-slate-400 truncate"
               />
-              {switcherSearch && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSwitcherSearch('');
-                    setShowSwitcherResults(false);
-                  }}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs font-bold p-0.5 cursor-pointer"
-                  title="Effacer la recherche"
-                >
-                  ×
-                </button>
-              )}
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
 
-              {showSwitcherResults && switcherSearch.trim().length > 0 && (
-                <div className="absolute left-0 right-0 sm:w-96 top-full mt-1.5 bg-white border border-slate-200 rounded-xl shadow-xl z-40 max-h-72 overflow-y-auto divide-y divide-slate-100">
+              {showSwitcherResults && (
+                <div className="absolute left-0 right-0 top-full mt-1.5 bg-white border border-slate-200 rounded-xl shadow-xl z-40 max-h-72 overflow-y-auto divide-y divide-slate-100">
                   {switcherSearchMatches.length === 0 ? (
                     <div className="p-3 text-xs text-slate-500 text-center">
                       Aucun dossier ne correspond à « {switcherSearch} »
                     </div>
                   ) : (
-                    switcherSearchMatches.map((m) => {
+                    switcherSearchMatches.slice(0, 25).map((m) => {
                       const isCurrent = m.id === mission?.id || m.code === mission?.code;
                       return (
                         <button
@@ -1649,7 +1645,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                             handleSelectOtherMission(m.code || m.id);
                           }}
                           className={`w-full text-left px-3 py-2 text-xs hover:bg-sky-50 transition-colors cursor-pointer flex items-start justify-between gap-2 ${
-                            isCurrent ? 'bg-slate-50 text-slate-500' : 'text-slate-800'
+                            isCurrent ? 'bg-sky-50/70 text-[#0f3854]' : 'text-slate-800'
                           }`}
                         >
                           <div className="min-w-0">
@@ -1677,22 +1673,6 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                   )}
                 </div>
               )}
-            </div>
-
-            {/* Menu déroulant de sélection immédiate (liste complète active/clos) */}
-            <div className="relative flex-1 min-w-[200px]">
-              <select
-                value={mission?.code || mission?.id || missionId}
-                onChange={(e) => handleSelectOtherMission(e.target.value)}
-                className="w-full text-xs rounded-xl border-slate-200 shadow-2xs focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] py-2 pl-3 pr-8 bg-white border font-bold text-slate-900 truncate cursor-pointer hover:bg-slate-50/80 transition-colors"
-                title="Sélectionner directement un autre dossier"
-              >
-                {switcherDropdownMissions.map((m: any) => (
-                  <option key={m.id} value={m.code || m.id}>
-                    {m.code} — {m.title.length > 48 ? `${m.title.slice(0, 48)}…` : m.title} ({m.insurance_client}){m.status === 'cloture' ? ' [CLOS]' : ''}
-                  </option>
-                ))}
-              </select>
             </div>
 
             {/* Filtre pour inclure les dossiers clos si souhaité (Desktop / Tablet) */}

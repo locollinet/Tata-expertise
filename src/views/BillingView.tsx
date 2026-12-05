@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Receipt, Check, Download, AlertCircle, Plus, X, CornerDownRight, ShieldCheck, Search, Edit3, Layers } from 'lucide-react';
+import { Receipt, Check, Download, AlertCircle, Plus, X, CornerDownRight, ShieldCheck, Search, Edit3, Layers, ArrowRight, ChevronDown, ChevronUp } from 'lucide-react';
 import { Invoice, Mission } from '@shared/types.js';
 import { api } from '../api.js';
 import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
@@ -28,13 +28,40 @@ export const BillingView: React.FC<BillingViewProps> = ({
     missions.find(m => m.code === initialMissionCode)?.id || missions[0]?.id || ''
   );
 
-  const dropdownMissions = useMemo(() => {
-    return missions.filter(m => {
-      if (m.id === selectedMissionId) return true;
-      if (!includeClosed && m.status === 'cloture' && m.code !== initialMissionCode) return false;
-      return true;
-    });
-  }, [missions, includeClosed, initialMissionCode, selectedMissionId]);
+  // File multi-dossiers prêts à facturer (triés : paliers atteints d'abord, puis plus gros montant HT)
+  const billableMissionsQueue = useMemo(() => {
+    return missions
+      .filter(m => (Number(m.total_unbilled_ht) || 0) > 0 || (Number(m.unbilled_hours) || 0) > 0)
+      .map(m => {
+        const threshold = Number(m.custom_billing_threshold) || 3500;
+        const unbilledHt = Number(m.total_unbilled_ht) || 0;
+        return {
+          ...m,
+          threshold,
+          overThreshold: unbilledHt >= threshold,
+        };
+      })
+      .sort((a, b) => {
+        if (a.overThreshold !== b.overThreshold) return a.overThreshold ? -1 : 1;
+        return (Number(b.total_unbilled_ht) || 0) - (Number(a.total_unbilled_ht) || 0);
+      });
+  }, [missions]);
+
+  const [batchSelectedIds, setBatchSelectedIds] = useState<string[]>([]);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<string | null>(null);
+  const [batchResult, setBatchResult] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [showAllQueue, setShowAllQueue] = useState(false);
+
+  const selectedMissionObj = useMemo(
+    () => missions.find(m => m.id === selectedMissionId) || null,
+    [missions, selectedMissionId]
+  );
+
+  const nextBillableMission = useMemo(
+    () => billableMissionsQueue.find(m => m.id !== selectedMissionId) || null,
+    [billableMissionsQueue, selectedMissionId]
+  );
 
   const filteredMissions = useMemo(() => {
     const q = missionSearch.trim().toLowerCase();
@@ -300,8 +327,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
       const rate = allSameKmRate ? firstKmRate : (sumKm > 0 ? Math.round((exactKmHT / sumKm) * 100) / 100 : firstKmRate);
       preview.push({
         desc: 'Frais kilométriques',
-        qty: sumKm,
-        tps: 1,
+        qty: 1,
+        tps: sumKm,
         unit: rate,
         total: allSameKmRate ? Math.round(sumKm * rate * 100) / 100 : exactKmHT,
       });
@@ -393,6 +420,81 @@ export const BillingView: React.FC<BillingViewProps> = ({
       void flushPendingSyncToFirestore();
     } catch (err: any) {
       setPrepError(err.message);
+    }
+  };
+
+  const toggleBatchMission = (id: string) => {
+    setBatchSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  };
+
+  const handleSelectOverThresholdBatch = () => {
+    const overIds = billableMissionsQueue.filter(m => m.overThreshold).map(m => m.id);
+    setBatchSelectedIds(overIds);
+  };
+
+  const handleBatchPrepareInvoices = async () => {
+    if (batchSelectedIds.length === 0 || batchRunning) return;
+    setBatchRunning(true);
+    setBatchResult(null);
+    const createdNums: string[] = [];
+    const errors: string[] = [];
+
+    try {
+      for (let i = 0; i < batchSelectedIds.length; i++) {
+        const mId = batchSelectedIds[i];
+        const mSummary = billableMissionsQueue.find(m => m.id === mId);
+        setBatchProgress(`${i + 1}/${batchSelectedIds.length}${mSummary ? ` (${mSummary.code})` : ''}…`);
+        try {
+          const detail = await api.getMission(mId);
+          const actIds = (detail.activities || [])
+            .filter((a: any) => a.status === 'a_facturer' && a.billable !== 0)
+            .map((a: any) => a.id);
+          const expIds = (detail.expenses || [])
+            .filter((e: any) => e.status === 'a_facturer' && e.is_refacturable !== 0)
+            .map((e: any) => e.id);
+          if (actIds.length === 0 && expIds.length === 0) continue;
+
+          const lastInvDate =
+            detail.last_invoice_date ||
+            (detail.invoices && detail.invoices.length > 0 ? detail.invoices[0].date : null);
+          const refDate = lastInvDate || detail.reception_date || new Date().toISOString().slice(0, 10);
+          const autoSubject = `Mission d’expertise depuis le ${String(refDate).split('-').reverse().join('/')}`;
+
+          const res = await api.prepareInvoice({
+            mission_id: mId,
+            activity_ids: actIds,
+            expense_ids: expIds,
+            subject: autoSubject,
+            advance_amount: 0,
+            group_by_category: true,
+          } as any);
+          createdNums.push(`${res.nextNum} (${detail.code})`);
+        } catch (err: any) {
+          errors.push(`${mSummary?.code || mId}: ${err?.message || 'erreur'}`);
+        }
+      }
+
+      setBatchSelectedIds([]);
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      await loadInvoices();
+      await loadSelectedMission();
+      onRefreshMissions();
+      void flushPendingSyncToFirestore();
+
+      if (createdNums.length > 0) {
+        setBatchResult({
+          type: 'success',
+          message: `${createdNums.length} brouillon${createdNums.length > 1 ? 's' : ''} généré${createdNums.length > 1 ? 's' : ''} dans l'ordre chronologique : ${createdNums.join(', ')}${errors.length > 0 ? ` — ${errors.length} ignoré(s)` : ''}. Retrouvez-les dans le registre ci-dessous pour ajuster ou télécharger les Word.`,
+        });
+      } else {
+        setBatchResult({
+          type: 'error',
+          message: errors.length > 0 ? `Aucun brouillon généré (${errors.join(' ; ')})` : 'Aucun élément non facturé à inclure.',
+        });
+      }
+    } finally {
+      setBatchRunning(false);
+      setBatchProgress(null);
     }
   };
 
@@ -553,27 +655,208 @@ export const BillingView: React.FC<BillingViewProps> = ({
         </div>
       </div>
 
+      {/* 0. FILE MULTI-DOSSIERS PRÊTS À FACTURER (Enchaînement 1 clic & Facturation en lot) */}
+      {billableMissionsQueue.length > 0 && (
+        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs space-y-3.5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Layers className="w-4 h-4 text-[#0f3854] shrink-0" />
+              <h2 className="text-sm font-bold text-slate-900 uppercase tracking-wide">
+                File multi-dossiers à facturer ({billableMissionsQueue.length})
+              </h2>
+              {billableMissionsQueue.filter(m => m.overThreshold).length > 0 && (
+                <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 text-[11px] font-bold">
+                  {billableMissionsQueue.filter(m => m.overThreshold).length} palier{billableMissionsQueue.filter(m => m.overThreshold).length > 1 ? 's' : ''} atteint{billableMissionsQueue.filter(m => m.overThreshold).length > 1 ? 's' : ''}
+                </span>
+              )}
+              <span className="text-xs text-slate-500 font-mono">
+                Total : {billableMissionsQueue.reduce((s, m) => s + (Number(m.total_unbilled_ht) || 0), 0).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} € HT
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {billableMissionsQueue.some(m => m.overThreshold) && (
+                <button
+                  type="button"
+                  onClick={handleSelectOverThresholdBatch}
+                  disabled={batchRunning}
+                  className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  Cocher paliers atteints ({billableMissionsQueue.filter(m => m.overThreshold).length})
+                </button>
+              )}
+              {batchSelectedIds.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setBatchSelectedIds([])}
+                    disabled={batchRunning}
+                    className="px-2 py-1.5 rounded-lg text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    Effacer ({batchSelectedIds.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleBatchPrepareInvoices}
+                    disabled={batchRunning}
+                    className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-lg bg-[#0f3854] hover:bg-[#16496d] text-white text-xs font-bold shadow-xs transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    <Receipt className="w-3.5 h-3.5" />
+                    <span>
+                      {batchRunning
+                        ? `Génération ${batchProgress || '…'}`
+                        : `Générer ${batchSelectedIds.length} brouillon${batchSelectedIds.length > 1 ? 's' : ''} en lot`}
+                    </span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {batchResult && (
+            <div className={`p-3 rounded-lg text-xs flex items-start justify-between gap-2 ${
+              batchResult.type === 'success'
+                ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+                : 'bg-rose-50 border border-rose-200 text-rose-800'
+            }`}>
+              <div className="flex items-start space-x-2">
+                {batchResult.type === 'success' ? (
+                  <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                )}
+                <span>{batchResult.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBatchResult(null)}
+                className="text-slate-400 hover:text-slate-700 shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+            {(showAllQueue ? billableMissionsQueue : billableMissionsQueue.slice(0, 6)).map((m) => {
+              const isSelectedForBatch = batchSelectedIds.includes(m.id);
+              const isActiveInEditor = m.id === selectedMissionId;
+              return (
+                <div
+                  key={m.id}
+                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs transition-all ${
+                    isActiveInEditor
+                      ? 'bg-sky-50/90 border-[#0f3854] ring-1 ring-[#0f3854]/20'
+                      : m.overThreshold
+                      ? 'bg-amber-50/40 border-amber-200 hover:border-amber-300'
+                      : 'bg-slate-50/70 border-slate-200 hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <input
+                      type="checkbox"
+                      checked={isSelectedForBatch}
+                      onChange={() => toggleBatchMission(m.id)}
+                      title="Sélectionner pour la facturation en lot"
+                      className="rounded border-slate-300 text-[#0f3854] focus:ring-[#0f3854] w-3.5 h-3.5 shrink-0 cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedMissionId(m.id);
+                        setPrepSuccess(null);
+                        setPrepError(null);
+                      }}
+                      className="text-left min-w-0 flex-1 cursor-pointer"
+                      title={`Ouvrir ${m.code} dans l'éditeur de note d'honoraires`}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono font-extrabold text-[#0f3854]">{m.code}</span>
+                        {m.overThreshold && (
+                          <span className="text-[10px] font-bold text-amber-800 shrink-0" title={`Palier ${m.threshold} € atteint`}>
+                            · Palier
+                          </span>
+                        )}
+                      </div>
+                      <span className="block truncate text-[11px] text-slate-600">
+                        {m.insurance_client || m.title}
+                      </span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedMissionId(m.id);
+                      setPrepSuccess(null);
+                      setPrepError(null);
+                    }}
+                    className="text-right shrink-0 cursor-pointer"
+                  >
+                    <span className="block font-mono font-extrabold text-slate-900">
+                      {(Number(m.total_unbilled_ht) || 0).toLocaleString('fr-FR', { maximumFractionDigits: 0 })} €
+                    </span>
+                    <span className="block text-[10px] text-slate-500 font-mono">
+                      {(Number(m.unbilled_hours) || 0).toString().replace('.', ',')} h
+                    </span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          {billableMissionsQueue.length > 6 && (
+            <div className="flex justify-center pt-0.5">
+              <button
+                type="button"
+                onClick={() => setShowAllQueue(v => !v)}
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0f3854] hover:underline cursor-pointer"
+              >
+                {showAllQueue ? (
+                  <>
+                    <ChevronUp className="w-3.5 h-3.5" />
+                    <span>Réduire la file</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="w-3.5 h-3.5" />
+                    <span>Voir les {billableMissionsQueue.length - 6} autres dossiers avec heures à facturer</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 1. SECTION PREPARATION DE NOTE D'HONORAIRES */}
       <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-2xs space-y-6">
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pb-4 border-b border-slate-100">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-            <span className="w-2 h-2 rounded-full bg-[#0f3854] shrink-0"></span>
             <h2 className="text-sm font-bold text-slate-900 uppercase tracking-wide">Nouvelle note d'honoraires</h2>
-            <span className="text-[11px] text-slate-400 font-normal">| Facturation au temps réel (lignes archivées et soldées)</span>
+            <span className="text-[11px] text-slate-400 font-normal">· Préparation détaillée & personnalisation</span>
           </div>
 
-          {/* Mission selection with Search Loupe & Checkbox */}
+          {/* Sélecteur unique de dossier (champ recherchable unifié) */}
           <div className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
-            <div className="relative shrink-0">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <div className="relative flex-1 sm:flex-initial sm:w-[360px] xl:w-[400px]">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
-                value={missionSearch}
-                onFocus={() => setShowSearchResults(true)}
+                value={
+                  showSearchResults
+                    ? missionSearch
+                    : selectedMissionObj
+                    ? `${selectedMissionObj.code} — ${selectedMissionObj.title.length > 36 ? `${selectedMissionObj.title.slice(0, 36)}…` : selectedMissionObj.title} (${selectedMissionObj.insurance_client || 'Client'})`
+                    : missionSearch
+                }
+                onFocus={() => {
+                  setShowSearchResults(true);
+                  setMissionSearch('');
+                }}
                 onBlur={() => setTimeout(() => setShowSearchResults(false), 160)}
                 onChange={(e) => {
-                  const val = e.target.value;
-                  setMissionSearch(val);
+                  setMissionSearch(e.target.value);
                   setShowSearchResults(true);
                 }}
                 onKeyDown={(e) => {
@@ -588,31 +871,19 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     setShowSearchResults(false);
                   }
                 }}
-                placeholder="Rechercher dossier (ex: 728, Alstom)..."
-                className="text-xs rounded-xl border-slate-300 pl-8 pr-7 py-2 bg-slate-50/80 border focus:bg-white focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] w-full sm:w-56 shadow-2xs transition-all"
+                placeholder="Choisir ou rechercher un dossier (ex: BF50, Alstom)..."
+                className="w-full text-xs rounded-xl border-slate-300 pl-8 pr-8 py-2 bg-slate-50/80 border focus:bg-white focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] shadow-2xs transition-all font-bold text-slate-900 truncate"
               />
-              {missionSearch && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMissionSearch('');
-                    setShowSearchResults(false);
-                  }}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs font-bold p-0.5 cursor-pointer"
-                  title="Effacer la recherche"
-                >
-                  ×
-                </button>
-              )}
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
 
-              {showSearchResults && missionSearch.trim().length > 0 && (
-                <div className="absolute left-0 right-0 sm:w-80 top-full mt-1 z-30 bg-white border border-slate-200 rounded-xl shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-100">
+              {showSearchResults && (
+                <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-slate-200 rounded-xl shadow-xl max-h-72 overflow-y-auto divide-y divide-slate-100">
                   {filteredMissions.length === 0 ? (
-                    <div className="px-3 py-2 text-xs text-slate-400">
+                    <div className="px-3 py-2.5 text-xs text-slate-400">
                       Aucun dossier trouvé pour « {missionSearch} »
                     </div>
                   ) : (
-                    filteredMissions.slice(0, 15).map(m => (
+                    filteredMissions.slice(0, 25).map(m => (
                       <button
                         key={m.id}
                         type="button"
@@ -629,8 +900,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         <div className="min-w-0 truncate">
                           <span className="font-mono font-bold text-[#0f3854] mr-1.5">{m.code}</span>
                           <span className="truncate">{m.title}</span>
+                          {m.status === 'cloture' && (
+                            <span className="ml-1.5 text-[10px] font-bold px-1 py-0.5 rounded bg-slate-200 text-slate-600">CLOS</span>
+                          )}
                         </div>
-                        <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                        <span className="text-[11px] font-mono font-semibold text-slate-600 shrink-0">
                           {(m.total_unbilled_ht || 0).toFixed(0)} €
                         </span>
                       </button>
@@ -639,18 +913,6 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 </div>
               )}
             </div>
-
-            <select
-              value={selectedMissionId}
-              onChange={(e) => setSelectedMissionId(e.target.value)}
-              className="text-xs rounded-xl border-slate-300 shadow-2xs focus:border-[#0f3854] focus:ring-1 focus:ring-[#0f3854] py-2 px-3 bg-white border font-bold text-slate-900 flex-1 sm:flex-initial sm:w-80 xl:max-w-sm truncate cursor-pointer hover:bg-slate-50 min-w-[200px]"
-            >
-              {dropdownMissions.map(m => (
-                <option key={m.id} value={m.id}>
-                  {m.code} — {m.title.length > 40 ? `${m.title.slice(0, 40)}…` : m.title} ({m.insurance_client}) — {(m.total_unbilled_ht || 0).toFixed(2).replace('.', ',')} € HT à facturer{m.status === 'cloture' ? ' [CLOS]' : ''}
-                </option>
-              ))}
-            </select>
 
             <label
               className="inline-flex items-center space-x-1.5 text-xs text-slate-600 hover:text-slate-900 cursor-pointer select-none shrink-0 px-1 py-1 whitespace-nowrap"
@@ -674,9 +936,25 @@ export const BillingView: React.FC<BillingViewProps> = ({
           </div>
         )}
         {prepSuccess && (
-          <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-lg flex items-center space-x-2">
-            <Check className="w-4 h-4 shrink-0" />
-            <span>{prepSuccess}</span>
+          <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center space-x-2">
+              <Check className="w-4 h-4 shrink-0 text-emerald-600" />
+              <span>{prepSuccess}</span>
+            </div>
+            {nextBillableMission && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedMissionId(nextBillableMission.id);
+                  setPrepSuccess(null);
+                  setPrepError(null);
+                }}
+                className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-[#0f3854] hover:bg-[#16496d] text-white text-xs font-bold shrink-0 transition-colors cursor-pointer"
+              >
+                <span>Suivant : {nextBillableMission.code} ({(Number(nextBillableMission.total_unbilled_ht) || 0).toFixed(0)} €)</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         )}
 
@@ -870,15 +1148,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 </span>
                 <span
                   className="px-2.5 py-0.5 rounded-lg bg-[#0f3854] text-white font-mono text-[11px] font-extrabold"
-                  title="Numérotation séquentielle globale du cabinet (tous dossiers confondus)"
+                  title="Numérotation chronologique globale du cabinet (tous dossiers confondus)"
                 >
                   Prochain N° : {nextGlobalInvoiceNumber}
                 </span>
-              </div>
-
-              <div className="p-2.5 bg-amber-50/90 border border-amber-200 rounded-lg text-[11px] text-amber-950 flex items-center justify-between">
-                <span>Numérotation chronologique globale (tous dossiers) :</span>
-                <strong className="font-mono text-xs text-[#0f3854]">N° {nextGlobalInvoiceNumber}</strong>
               </div>
 
               {/* Historique des factures déjà émises sur ce dossier */}
@@ -1193,7 +1466,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   <th className="py-2.5 px-3 font-semibold">Dossier</th>
                   <th className="py-2.5 px-3 font-semibold">Client Assureur</th>
                   <th className="py-2.5 px-3 font-semibold text-right">Montant HT</th>
-                  <th className="py-2.5 px-3 font-semibold text-right">TVA (20%)</th>
+                  <th className="py-2.5 px-3 font-semibold text-right">TVA</th>
                   <th className="py-2.5 px-3 font-semibold text-right">Net à payer</th>
                   <th className="py-2.5 px-3 font-semibold text-center">Statut</th>
                   <th className="py-2.5 px-3 font-semibold text-right">Actions</th>
@@ -1251,6 +1524,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
                       </td>
                       <td className="py-2.5 px-3 text-right text-slate-500">
                         {inv.vat_amount.toFixed(2).replace('.', ',')} €
+                        {typeof inv.vat_rate === 'number' && Math.abs(inv.vat_rate - 0.2) > 0.001 && (
+                          <span className="ml-1 text-[10px] font-mono text-slate-400">
+                            ({Math.round(inv.vat_rate * 100)}%)
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right font-bold text-slate-900">
                         {inv.net_payable.toFixed(2).replace('.', ',')} €

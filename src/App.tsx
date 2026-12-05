@@ -742,16 +742,18 @@ export function App() {
         <p>VP EXPERTISE — Cabinet d'Ingénierie Mécanique & Matériels Ferroviaires • Cloud Sécurisé & Finder Mac</p>
       </footer>
 
-      {/* Floating AI Assistant Trigger Button (Desktop / Tablet uniquement) */}
-      <button
-        type="button"
-        onClick={() => setIsAssistantOpen(true)}
-        className="hidden md:flex fixed bottom-6 right-6 z-30 bg-slate-900 hover:bg-slate-800 text-cyan-400 p-3 sm:p-3.5 rounded-full shadow-xl border border-cyan-500/30 hover:scale-105 active:scale-95 transition-all items-center space-x-2 group cursor-pointer"
-        title="Rocco — Votre Assistant IA dévoué (Gemini Flash)"
-      >
-        <Sparkles className="w-5 h-5 animate-pulse text-cyan-400 group-hover:rotate-12 transition-transform" />
-        <span className="hidden lg:inline text-xs font-bold text-white pr-1">Rocco IA</span>
-      </button>
+      {/* Bouton flottant unique pour ouvrir Rocco à tout moment (Desktop / Tablette — sur mobile, Rocco est dans la barre basse fixe) */}
+      {!isAssistantOpen && (
+        <button
+          type="button"
+          onClick={() => setIsAssistantOpen(true)}
+          className="hidden md:flex fixed bottom-6 right-6 z-30 bg-[#0f3854] hover:bg-[#16496d] text-white px-4 py-3 rounded-full shadow-lg border border-sky-200/20 hover:scale-[1.03] active:scale-[0.98] transition-transform items-center gap-2 group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0f3854] focus-visible:ring-offset-2"
+          title="Ouvrir Rocco — Assistant IA (dictée de pointages, questions, brouillons)"
+        >
+          <Sparkles className="w-4 h-4 text-sky-300 shrink-0" />
+          <span className="text-xs font-bold tracking-wide whitespace-nowrap">Rocco</span>
+        </button>
+      )}
 
       {/* AI Assistant Drawer */}
       <AIAssistantDrawer

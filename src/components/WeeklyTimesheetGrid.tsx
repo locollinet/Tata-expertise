@@ -47,8 +47,7 @@ const CATEGORY_OPTIONS: Array<{ value: ActivityCategory; short: string; label: s
   { value: 'etude_documents', short: 'Étude / Gestion', label: 'Étude de documents / Gestion' },
   { value: 'expertise', short: 'Expertise', label: 'Opérations d’expertise' },
   { value: 'redaction', short: 'Rédaction', label: 'Rédaction rapport / courrier' },
-  { value: 'visio', short: 'Visio / Tél.', label: 'Visio / Échanges téléphoniques' },
-  { value: 'reunion_assureurs', short: 'Réu. assureurs', label: 'Réunion assureurs' },
+  { value: 'reunion_assureurs', short: 'Réu. assureurs', label: 'Réunion assureurs / Visio' },
   { value: 'reunion_assure', short: 'Réu. assuré', label: 'Réunion assuré' },
   { value: 'deplacement', short: 'Trajet', label: 'Déplacement (trajet)' },
 ];
@@ -57,7 +56,7 @@ const SHORT_CATEGORY_MAP: Record<string, string> = {
   etude_documents: 'Étude',
   expertise: 'Expertise',
   redaction: 'Rédac.',
-  visio: 'Visio',
+  visio: 'Réu. ass.',
   reunion_assureurs: 'Réu. ass.',
   reunion_assure: 'Réu. assuré',
   deplacement: 'Trajet',
