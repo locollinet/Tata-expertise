@@ -393,6 +393,7 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
   const [newNotes, setNewNotes] = useState('');
   const [savingCell, setSavingCell] = useState(false);
   const [cellError, setCellError] = useState<string | null>(null);
+  const [cellSuccess, setCellSuccess] = useState<string | null>(null);
 
   // Inline edit state for an existing entry inside the cell editor
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
@@ -409,6 +410,7 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
     setNewCategory('etude_documents');
     setNewNotes('');
     setCellError(null);
+    setCellSuccess(null);
     setEditingEntryId(null);
     setTimeout(() => {
       hoursInputRef.current?.focus();
@@ -444,10 +446,10 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
     return Math.round(h * rate * 100) / 100;
   }, [activeCellRow, newHours, newCategory]);
 
-  const handleSaveNewCellEntry = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveNewCellEntry = async (keepOpen = false) => {
     if (!activeCell || !activeCellRow) return;
     setCellError(null);
+    setCellSuccess(null);
     const parsed = parseFloat(newHours.replace(',', '.'));
     if (!Number.isFinite(parsed) || parsed <= 0) {
       setCellError('Indiquez une durée supérieure à 0 (ex : 0,5 ou 1,5).');
@@ -472,16 +474,29 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       await onActivitiesMutated();
       void flushPendingSyncToFirestore();
-      showBanner(
-        'success',
-        `${formatHoursFr(parsed)} h enregistrées sur ${activeCellRow.code} (${formatDayFullFr(activeCell.dateIso)}).`
-      );
-      setActiveCell(null);
+      const msg = `${formatHoursFr(parsed)} h enregistrées sur ${activeCellRow.code} (${formatDayFullFr(activeCell.dateIso)}).`;
+      showBanner('success', msg);
+      if (keepOpen) {
+        setNewHours('1');
+        setNewNotes('');
+        setCellSuccess(`${formatHoursFr(parsed)} h ajoutées — vous pouvez saisir une autre prestation.`);
+        setTimeout(() => {
+          hoursInputRef.current?.focus();
+          hoursInputRef.current?.select();
+        }, 40);
+      } else {
+        setActiveCell(null);
+      }
     } catch (err: any) {
       setCellError(err?.message || "Erreur lors de l'enregistrement.");
     } finally {
       setSavingCell(false);
     }
+  };
+
+  const handleSaveNewCellEntry = (e: React.FormEvent) => {
+    e.preventDefault();
+    void saveNewCellEntry(false);
   };
 
   const startEditExistingEntry = (act: WeeklyEnrichedActivity) => {
@@ -810,6 +825,8 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
                         ) / 100;
                       const allBilled =
                         entries.length > 0 && entries.every((a) => a.status === 'facture');
+                      const allLocked =
+                        entries.length > 0 && entries.every((a) => a.status !== 'a_facturer');
                       const singleCategory =
                         entries.length === 1
                           ? SHORT_CATEGORY_MAP[entries[0].category] || ''
@@ -840,6 +857,8 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
                               sumHours > 0
                                 ? allBilled
                                   ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900 hover:border-emerald-400'
+                                  : allLocked
+                                  ? 'bg-amber-50/70 border-amber-200 text-amber-900 hover:border-amber-400'
                                   : 'bg-[#0f3854]/8 border-[#0f3854]/25 text-[#0f3854] hover:bg-[#0f3854]/14 hover:border-[#0f3854]'
                                 : 'bg-white border-dashed border-slate-200 text-slate-300 hover:border-[#0f3854]/50 hover:text-[#0f3854] hover:bg-sky-50/50'
                             }`}
@@ -847,7 +866,9 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
                             {sumHours > 0 ? (
                               <>
                                 <span className="font-mono font-extrabold text-[13px] tabular-nums leading-tight flex items-center gap-0.5">
-                                  {allBilled && <Lock className="w-2.5 h-2.5 text-emerald-700" />}
+                                  {allLocked && (
+                                    <Lock className={`w-2.5 h-2.5 ${allBilled ? 'text-emerald-700' : 'text-amber-700'}`} />
+                                  )}
                                   {formatHoursFr(sumHours)} h
                                 </span>
                                 <span className="text-[10px] font-medium opacity-75 truncate max-w-[70px] leading-tight mt-0.5">
@@ -972,6 +993,12 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
                   {cellError}
                 </div>
               )}
+              {cellSuccess && (
+                <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-semibold flex items-center gap-1.5">
+                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span>{cellSuccess}</span>
+                </div>
+              )}
 
               {/* Existing entries on this cell */}
               {activeCellEntries.length > 0 && (
@@ -982,6 +1009,7 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
                   <div className="space-y-2">
                     {activeCellEntries.map((act) => {
                       const isBilled = act.status === 'facture';
+                      const isReserved = act.status === 'reserve' || act.status === 'brouillon_facture';
                       const isEditing = editingEntryId === act.id;
 
                       if (isEditing) {
@@ -1077,6 +1105,11 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
                             <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md shrink-0">
                               <Lock className="w-3 h-3" />
                               Facturé
+                            </span>
+                          ) : isReserved ? (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md shrink-0">
+                              <Lock className="w-3 h-3" />
+                              En brouillon
                             </span>
                           ) : (
                             <div className="flex items-center gap-1 shrink-0">
@@ -1175,21 +1208,33 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
                   />
                 </div>
 
-                <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
                   <div className="text-xs text-slate-500">
-                    Montant estimé :{' '}
+                    Montant :{' '}
                     <strong className="font-mono text-emerald-800 tabular-nums">
                       {formatEurFr(activeCellPreviewHT)} € HT
                     </strong>
                   </div>
-                  <button
-                    type="submit"
-                    disabled={savingCell}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0f3854] hover:bg-[#16496d] text-white text-xs font-bold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <Check className="w-4 h-4" />
-                    <span>{savingCell ? 'Enregistrement…' : 'Enregistrer'}</span>
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={savingCell}
+                      onClick={() => void saveNewCellEntry(true)}
+                      title="Enregistre et garde la fenêtre ouverte pour ajouter une autre prestation ce jour"
+                      className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-sky-200 bg-sky-50 hover:bg-sky-100 text-[#0f3854] text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>& autre</span>
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingCell}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0f3854] hover:bg-[#16496d] text-white text-xs font-bold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>{savingCell ? 'Enregistrement…' : 'Enregistrer'}</span>
+                    </button>
+                  </div>
                 </div>
               </form>
             </div>

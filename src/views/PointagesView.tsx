@@ -95,6 +95,16 @@ function getTodayLocalIso(): string {
   return `${y}-${m}-${d}`;
 }
 
+const POINTAGES_VIEW_MODE_KEY = 'vp_pointages_view_mode';
+
+function loadSavedPointagesViewMode(): 'by_mission' | 'chronological' | 'weekly' {
+  try {
+    const raw = localStorage.getItem(POINTAGES_VIEW_MODE_KEY);
+    if (raw === 'by_mission' || raw === 'chronological' || raw === 'weekly') return raw;
+  } catch {}
+  return 'weekly';
+}
+
 export const PointagesView: React.FC<PointagesViewProps> = ({
   missions,
   refreshTrigger = 0,
@@ -112,13 +122,22 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [viewMode, setViewMode] = useState<'by_mission' | 'chronological' | 'weekly'>(initialViewMode || 'by_mission');
+  const [viewMode, setViewMode] = useState<'by_mission' | 'chronological' | 'weekly'>(
+    () => initialViewMode || loadSavedPointagesViewMode()
+  );
+
+  const selectViewMode = (mode: 'by_mission' | 'chronological' | 'weekly') => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem(POINTAGES_VIEW_MODE_KEY, mode);
+    } catch {}
+  };
 
   useEffect(() => {
     if (weeklyTrigger > 0) {
-      setViewMode('weekly');
+      selectViewMode('weekly');
     } else if (initialViewMode) {
-      setViewMode(initialViewMode);
+      selectViewMode(initialViewMode);
     }
   }, [initialViewMode, weeklyTrigger]);
   const [statusFilter, setStatusFilter] = useState<'a_facturer' | 'all'>('a_facturer');
@@ -146,8 +165,18 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
 
   const expressFilteredMissions = useMemo(() => {
     const q = expressMissionQuery.trim().toLowerCase();
-    const pool = q ? missions : activeMissions;
-    if (!q) return pool.slice(0, 15);
+    const pool = q ? missions : [...activeMissions];
+    if (!q) {
+      if (recentMissionIds.length > 0) {
+        const rank = new Map(recentMissionIds.map((id, i) => [id, i]));
+        pool.sort((a, b) => {
+          const ra = rank.has(a.id) ? rank.get(a.id)! : 9999;
+          const rb = rank.has(b.id) ? rank.get(b.id)! : 9999;
+          return ra - rb;
+        });
+      }
+      return pool.slice(0, 15);
+    }
     return pool
       .filter(
         (m) =>
@@ -157,7 +186,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
           (m.insured_party || '').toLowerCase().includes(q)
       )
       .slice(0, 15);
-  }, [missions, activeMissions, expressMissionQuery]);
+  }, [missions, activeMissions, expressMissionQuery, recentMissionIds]);
 
   const expressSelectedMission = useMemo(
     () => missions.find((m) => m.id === expressMissionId) || null,
@@ -484,7 +513,8 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
         </div>
       </div>
 
-      {/* Barre de Pointage Express (enchaînement ultra-rapide sans ouvrir de fenêtre) */}
+      {/* Barre de Pointage Express (masquée en mode Feuille hebdo pour éviter le doublon visuel) */}
+      {viewMode !== 'weekly' && (
       <form
         onSubmit={handleExpressSubmit}
         className="bg-white rounded-2xl border border-[#0f3854]/20 p-3.5 shadow-2xs space-y-2.5"
@@ -523,6 +553,18 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
               onChange={(e) => {
                 setExpressMissionQuery(e.target.value);
                 setShowExpressDropdown(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && showExpressDropdown) {
+                  e.preventDefault();
+                  if (expressFilteredMissions.length > 0) {
+                    setExpressMissionId(expressFilteredMissions[0].id);
+                    setExpressMissionQuery('');
+                    setShowExpressDropdown(false);
+                  }
+                } else if (e.key === 'Escape') {
+                  setShowExpressDropdown(false);
+                }
               }}
               placeholder="Choisir un dossier (tapez n° ou client)..."
               className="w-full pl-8 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:bg-white focus:border-[#0f3854] font-semibold text-slate-900"
@@ -624,6 +666,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
           </div>
         </div>
       </form>
+      )}
 
       {/* Filters & View Switch */}
       <div className="bg-white rounded-2xl border border-slate-200 p-3.5 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -632,7 +675,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
           <div className="inline-flex rounded-xl bg-slate-100 p-0.5 border border-slate-200">
             <button
               type="button"
-              onClick={() => setViewMode('weekly')}
+              onClick={() => selectViewMode('weekly')}
               className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                 viewMode === 'weekly'
                   ? 'bg-[#0f3854] text-white shadow-2xs'
@@ -644,7 +687,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('by_mission')}
+              onClick={() => selectViewMode('by_mission')}
               className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                 viewMode === 'by_mission'
                   ? 'bg-white text-[#0f3854] shadow-2xs'
@@ -656,7 +699,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('chronological')}
+              onClick={() => selectViewMode('chronological')}
               className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                 viewMode === 'chronological'
                   ? 'bg-white text-[#0f3854] shadow-2xs'
@@ -932,6 +975,10 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                                           <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
                                             Facturé
                                           </span>
+                                        ) : (act.status === 'reserve' || act.status === 'brouillon_facture') ? (
+                                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                                            En brouillon
+                                          </span>
                                         ) : (
                                           <div className="inline-flex items-center gap-1">
                                             <button
@@ -1036,6 +1083,10 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                       {act.status === 'facture' ? (
                         <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
                           Facturé
+                        </span>
+                      ) : (act.status === 'reserve' || act.status === 'brouillon_facture') ? (
+                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                          En brouillon
                         </span>
                       ) : (
                         <div className="inline-flex items-center gap-1">
