@@ -621,6 +621,33 @@ export interface MissingReceiptExpense {
   is_refacturable: boolean;
 }
 
+export interface DashboardUnpaidInvoice {
+  id: string;
+  invoice_number: string;
+  mission_id: string;
+  mission_code: string;
+  client_name: string;
+  date: string;
+  total_ht: number;
+  total_ttc: number;
+  net_payable: number;
+  paid_amount: number;
+  remaining_ttc: number;
+  days_since_issued: number;
+  status: 'emis' | 'regle_partiel';
+}
+
+export interface DashboardDormantMission {
+  id: string;
+  code: string;
+  title: string;
+  insurance_client: string;
+  status: MissionStatus;
+  last_movement_date: string;
+  days_inactive: number;
+  unbilled_ht: number;
+}
+
 export interface DashboardSummary {
   urgent_actions: Array<{
     id: string;
@@ -639,6 +666,11 @@ export interface DashboardSummary {
   latest_invoices: Invoice[];
   upcoming_travels: TravelOrder[];
   missing_receipts?: MissingReceiptExpense[];
+  unpaid_invoices?: DashboardUnpaidInvoice[];
+  unpaid_invoices_count?: number;
+  unpaid_total_ttc?: number;
+  dormant_missions?: DashboardDormantMission[];
+  dormant_missions_count?: number;
 }
 
 export type DeliverableType =

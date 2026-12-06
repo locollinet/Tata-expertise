@@ -283,6 +283,116 @@ apiRouter.get('/dashboard', (_req, res) => {
     ORDER BY e.date DESC
   `).all() as any[];
 
+  // 7. Factures émises en attente de règlement (suivi relances / trésorerie)
+  const todayDateObj = new Date();
+  todayDateObj.setHours(0, 0, 0, 0);
+  const diffDaysFromToday = (isoDate?: string | null): number => {
+    if (!isoDate || !/^\d{4}-\d{2}-\d{2}/.test(isoDate)) return 0;
+    const [y, mo, d] = isoDate.slice(0, 10).split('-').map(Number);
+    const parsed = new Date(y, mo - 1, d);
+    const diff = Math.floor((todayDateObj.getTime() - parsed.getTime()) / (1000 * 60 * 60 * 24));
+    return Number.isFinite(diff) ? Math.max(0, diff) : 0;
+  };
+
+  const unpaidRaw = db.prepare(`
+    SELECT id, invoice_number, mission_id, mission_code, client_name, date, total_ht, total_ttc, net_payable, paid_amount, status
+    FROM invoices
+    WHERE status IN ('emis', 'regle_partiel')
+    ORDER BY date ASC, total_ttc DESC
+  `).all() as any[];
+
+  const unpaidAll = unpaidRaw
+    .map((inv) => {
+      const net = Number(inv.net_payable ?? inv.total_ttc ?? 0);
+      const paid = Number(inv.paid_amount || 0);
+      const remaining = Math.round(Math.max(0, net - paid) * 100) / 100;
+      return {
+        id: inv.id,
+        invoice_number: inv.invoice_number,
+        mission_id: inv.mission_id,
+        mission_code: inv.mission_code,
+        client_name: inv.client_name || '',
+        date: inv.date || '',
+        total_ht: Number(inv.total_ht || 0),
+        total_ttc: Number(inv.total_ttc || 0),
+        net_payable: net,
+        paid_amount: paid,
+        remaining_ttc: remaining,
+        days_since_issued: diffDaysFromToday(inv.date),
+        status: inv.status as 'emis' | 'regle_partiel',
+      };
+    })
+    .filter((inv) => inv.remaining_ttc > 0.01)
+    .sort((a, b) => {
+      // Prioriser les factures récentes (<= 365 j) déjà échues (>= 30 j), puis les plus récentes, puis les reliquats anciens
+      const rank = (inv: { days_since_issued: number }) => {
+        if (inv.days_since_issued >= 30 && inv.days_since_issued <= 365) return 0;
+        if (inv.days_since_issued < 30) return 1;
+        return 2;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      if (ra === 0) return b.days_since_issued - a.days_since_issued;
+      return b.date.localeCompare(a.date);
+    });
+
+  const unpaidTotalTTC = Math.round(unpaidAll.reduce((s, inv) => s + inv.remaining_ttc, 0) * 100) / 100;
+
+  // 8. Dossiers actifs sans mouvement depuis plus de 30 jours (pièces en attente / dossiers endormis)
+  const lastActRows = db.prepare(`
+    SELECT mission_id, MAX(date) as last_date FROM activities GROUP BY mission_id
+  `).all() as Array<{ mission_id: string; last_date: string | null }>;
+  const lastInvRows = db.prepare(`
+    SELECT mission_id, MAX(date) as last_date FROM invoices WHERE status != 'annule' GROUP BY mission_id
+  `).all() as Array<{ mission_id: string; last_date: string | null }>;
+
+  const lastActMap = new Map(lastActRows.map((r) => [r.mission_id, r.last_date || '']));
+  const lastInvMap = new Map(lastInvRows.map((r) => [r.mission_id, r.last_date || '']));
+  const todayIsoStr = `${todayDateObj.getFullYear()}-${String(todayDateObj.getMonth() + 1).padStart(2, '0')}-${String(todayDateObj.getDate()).padStart(2, '0')}`;
+
+  const dormantAll = missions
+    .map((m) => {
+      const candidates = [
+        lastActMap.get(m.id) || '',
+        lastInvMap.get(m.id) || '',
+        m.reception_date || '',
+      ].filter((d) => /^\d{4}-\d{2}-\d{2}/.test(d) && d.slice(0, 10) <= todayIsoStr);
+      if (candidates.length === 0) return null;
+      candidates.sort();
+      const lastMovement = candidates[candidates.length - 1].slice(0, 10);
+      const daysInactive = diffDaysFromToday(lastMovement);
+      if (daysInactive < 30) return null;
+      const stats = getMissionUnbilledStats(m.id);
+      return {
+        id: m.id,
+        code: m.code,
+        title: m.title,
+        insurance_client: m.insurance_client || '',
+        status: m.status,
+        last_movement_date: lastMovement,
+        days_inactive: daysInactive,
+        unbilled_ht: Math.round((stats.total_unbilled_ht || 0) * 100) / 100,
+      };
+    })
+    .filter((d): d is NonNullable<typeof d> => d !== null)
+    .sort((a, b) => {
+      // Prioriser les dossiers récents (<= 365 j) ayant des honoraires non facturés ou en attente de pièces
+      const tier = (d: { days_inactive: number; unbilled_ht: number; status: string }) => {
+        const recent = d.days_inactive <= 365;
+        if (recent && d.unbilled_ht > 0) return 0;
+        if (recent && d.status === 'attente_pieces') return 1;
+        if (recent) return 2;
+        if (d.unbilled_ht > 0) return 3;
+        return 4;
+      };
+      const ta = tier(a);
+      const tb = tier(b);
+      if (ta !== tb) return ta - tb;
+      if (a.unbilled_ht !== b.unbilled_ht) return b.unbilled_ht - a.unbilled_ht;
+      return a.days_inactive - b.days_inactive;
+    });
+
   res.json({
     urgent_actions: urgentActions,
     total_unbilled_ht: Math.round(totalUnbilledHT * 100) / 100,
@@ -294,6 +404,11 @@ apiRouter.get('/dashboard', (_req, res) => {
     latest_invoices: latestInvoices,
     upcoming_travels: upcomingTravels.map(t => ({ ...t, checklist: JSON.parse(t.checklist || '[]') })),
     missing_receipts: missingReceipts,
+    unpaid_invoices: unpaidAll.slice(0, 6),
+    unpaid_invoices_count: unpaidAll.length,
+    unpaid_total_ttc: unpaidTotalTTC,
+    dormant_missions: dormantAll.slice(0, 6),
+    dormant_missions_count: dormantAll.length,
   });
 });
 

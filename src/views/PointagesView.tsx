@@ -140,7 +140,16 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
     }
   }, [initialViewMode, weeklyTrigger]);
   const [statusFilter, setStatusFilter] = useState<'a_facturer' | 'all'>('a_facturer');
-  const [periodFilter, setPeriodFilter] = useState<'all' | '30d' | '2026' | 'reste2025'>('all');
+  const [periodFilter, setPeriodFilter] = useState<
+    'all' | 'this_week' | 'this_month' | 'last_month' | '30d' | '2026' | 'reste2025' | 'custom'
+  >('all');
+  const [customDateFrom, setCustomDateFrom] = useState<string>(() => {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    return `${y}-${m}-01`;
+  });
+  const [customDateTo, setCustomDateTo] = useState<string>(getTodayLocalIso);
   const [sortBy, setSortBy] = useState<'last_date' | 'total_ht' | 'hours' | 'code'>('last_date');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedCodes, setExpandedCodes] = useState<Record<string, boolean>>({});
@@ -262,15 +271,41 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
 
   const filteredActivities = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const cutoff30 = new Date();
-    cutoff30.setDate(cutoff30.getDate() - 30);
-    const cutoff30Iso = cutoff30.toISOString().slice(0, 10);
+    const now = new Date();
+    now.setHours(0, 0, 0, 0);
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+    const cutoff30 = new Date(now);
+    cutoff30.setDate(now.getDate() - 30);
+    const cutoff30Iso = fmt(cutoff30);
+
+    const day = now.getDay();
+    const mon = new Date(now);
+    mon.setDate(now.getDate() + (day === 0 ? -6 : 1 - day));
+    const sun = new Date(mon);
+    sun.setDate(mon.getDate() + 6);
+    const weekStartIso = fmt(mon);
+    const weekEndIso = fmt(sun);
+
+    const monthStartIso = fmt(new Date(now.getFullYear(), now.getMonth(), 1));
+    const monthEndIso = fmt(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+    const lastMonthStartIso = fmt(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+    const lastMonthEndIso = fmt(new Date(now.getFullYear(), now.getMonth(), 0));
 
     return activities.filter((a) => {
+      const dt = (a.date || '').slice(0, 10);
       if (statusFilter === 'a_facturer' && a.status !== 'a_facturer') return false;
-      if (periodFilter === '30d' && a.date < cutoff30Iso) return false;
-      if (periodFilter === '2026' && !a.date.startsWith('2026-')) return false;
-      if (periodFilter === 'reste2025' && a.date !== '2025-12-31') return false;
+      if (periodFilter === 'this_week' && (dt < weekStartIso || dt > weekEndIso)) return false;
+      if (periodFilter === 'this_month' && (dt < monthStartIso || dt > monthEndIso)) return false;
+      if (periodFilter === 'last_month' && (dt < lastMonthStartIso || dt > lastMonthEndIso)) return false;
+      if (periodFilter === '30d' && dt < cutoff30Iso) return false;
+      if (periodFilter === '2026' && !dt.startsWith('2026-')) return false;
+      if (periodFilter === 'reste2025' && dt !== '2025-12-31') return false;
+      if (periodFilter === 'custom') {
+        if (customDateFrom && dt < customDateFrom) return false;
+        if (customDateTo && dt > customDateTo) return false;
+      }
 
       if (q) {
         const hay = `${a.mission_code || ''} ${a.mission_title || ''} ${a.insurance_client || ''} ${a.insured_party || ''} ${a.label || ''} ${a.date || ''}`.toLowerCase();
@@ -278,7 +313,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
       }
       return true;
     });
-  }, [activities, statusFilter, periodFilter, searchQuery]);
+  }, [activities, statusFilter, periodFilter, customDateFrom, customDateTo, searchQuery]);
 
   const groupedByMission = useMemo(() => {
     const map = new Map<
@@ -717,14 +752,50 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
               {/* Period filter */}
               <select
                 value={periodFilter}
-                onChange={(e) => setPeriodFilter(e.target.value as 'all' | '30d' | '2026' | 'reste2025')}
+                onChange={(e) =>
+                  setPeriodFilter(
+                    e.target.value as
+                      | 'all'
+                      | 'this_week'
+                      | 'this_month'
+                      | 'last_month'
+                      | '30d'
+                      | '2026'
+                      | 'reste2025'
+                      | 'custom'
+                  )
+                }
                 className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
               >
                 <option value="all">Toutes périodes</option>
+                <option value="this_week">Cette semaine</option>
+                <option value="this_month">Ce mois</option>
+                <option value="last_month">Mois dernier</option>
                 <option value="30d">30 derniers jours</option>
                 <option value="2026">2026 uniquement</option>
                 <option value="reste2025">Report Reste 2025</option>
+                <option value="custom">Dates libres…</option>
               </select>
+
+              {periodFilter === 'custom' && (
+                <div className="inline-flex items-center gap-1.5 text-xs">
+                  <input
+                    type="date"
+                    value={customDateFrom}
+                    onChange={(e) => setCustomDateFrom(e.target.value)}
+                    aria-label="Date de début"
+                    className="bg-slate-50 border border-slate-200 rounded-xl px-2 py-1.5 text-xs font-mono text-slate-700"
+                  />
+                  <span className="text-slate-400">→</span>
+                  <input
+                    type="date"
+                    value={customDateTo}
+                    onChange={(e) => setCustomDateTo(e.target.value)}
+                    aria-label="Date de fin"
+                    className="bg-slate-50 border border-slate-200 rounded-xl px-2 py-1.5 text-xs font-mono text-slate-700"
+                  />
+                </div>
+              )}
 
               {viewMode === 'by_mission' && (
                 <select

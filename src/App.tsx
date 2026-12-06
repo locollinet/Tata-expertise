@@ -561,6 +561,7 @@ export function App() {
             onNavigateToBilling={handleNavigateToBilling}
             onOpenQuickAdd={() => handleOpenQuickAdd()}
             onNavigateToMissions={() => handleTabChange('missions')}
+            onNavigateToPointages={() => handleTabChange('pointages')}
             onNavigateToCompta={() => handleTabChange('compta')}
             onOpenCreateMission={() => setIsCreateMissionOpen(true)}
             onRefreshData={() => refreshData(true)}
