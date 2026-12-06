@@ -59,7 +59,7 @@ export const api = {
     method: 'POST',
     body: JSON.stringify(data),
   }),
-  updateMission: (id: string, data: Partial<Mission> & { stake_note?: string; stake_date?: string }) => fetchJSON<{ message: string; stake_history?: any[]; adverse_parties?: any[] }>(`/missions/${id}`, {
+  updateMission: (id: string, data: Partial<Mission> & { stake_note?: string; stake_date?: string }) => fetchJSON<{ message: string; code?: string; stake_history?: any[]; adverse_parties?: any[] }>(`/missions/${id}`, {
     method: 'PUT',
     body: JSON.stringify(data),
   }),

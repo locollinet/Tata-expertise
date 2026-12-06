@@ -40,7 +40,7 @@ import {
 } from '../utils/localFolderSync.js';
 import { CloudFileAnchor, CloudMediaImg, useResolvedUploadUrl } from '../components/CloudFileLink.js';
 import { uploadFileToCloudStorage, restoreMissingUploadsToServer } from '../utils/storageSync.js';
-import { scheduleAutoSyncToFirestore } from '../utils/firestoreSync.js';
+import { scheduleAutoSyncToFirestore, flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 
 interface MissionDetailViewProps {
   missionId: string;
@@ -245,6 +245,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
 
   // Volet 1 (Page de garde — Synthesis Table)
   const [editingParties, setEditingParties] = useState(false);
+  const [savingParties, setSavingParties] = useState(false);
   const [selectedGuaranteesEdit, setSelectedGuaranteesEdit] = useState<string[]>(['RC']);
   const [assignedModeEdit, setAssignedModeEdit] = useState<'Valentine' | 'Collaborateur'>('Valentine');
   const [collabNameEdit, setCollabNameEdit] = useState('');
@@ -463,9 +464,9 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
     }
   };
 
-  const loadData = async () => {
+  const loadData = async (overrideId?: string) => {
     try {
-      const data = await api.getMission(missionId);
+      const data = await api.getMission(overrideId || mission?.id || missionId);
       setMission(data);
       onCacheMission?.(data);
       syncFormStateFromMission(data);
@@ -734,6 +735,12 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
 
   const handleSavePartiesAndRefs = async (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedCode = missionCodeEdit.trim();
+    if (!trimmedCode) {
+      showToast('La référence interne (Code VP) est obligatoire.', 'error');
+      return;
+    }
+    setSavingParties(true);
     try {
       const cleanedParties = adverseParties.filter(
         (p) =>
@@ -743,7 +750,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
           (p.expert_name && p.expert_name.trim())
       );
       await api.updateMission(mission.id, {
-        code: missionCodeEdit.trim(),
+        code: trimmedCode,
         title: missionTitleEdit.trim(),
         guarantee_type: formatGuaranteeTypes(selectedGuaranteesEdit),
         assigned_to: assignedModeEdit === 'Valentine' ? 'Valentine' : collabNameEdit.trim() || 'Collaborateur',
@@ -772,14 +779,18 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
         adverse_parties: cleanedParties,
       });
       void ensureMissionFolderOnMac(
-        missionCodeEdit.trim(),
+        trimmedCode,
         isJudicialEdit || Boolean(courtReferenceEdit.trim() || judicialExpertEdit.trim())
       );
+      await loadData(mission.id);
+      onDataChanged?.();
+      void flushPendingSyncToFirestore();
       setEditingParties(false);
       showToast('Fiche de présentation enregistrée.');
-      loadData();
     } catch (err: any) {
       showToast(err.message, 'error');
+    } finally {
+      setSavingParties(false);
     }
   };
 
@@ -2629,9 +2640,10 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                       </button>
                       <button
                         type="submit"
-                        className="px-4 py-1.5 bg-[#0f3854] text-white rounded-lg font-semibold"
+                        disabled={savingParties}
+                        className="px-4 py-1.5 bg-[#0f3854] text-white rounded-lg font-semibold disabled:opacity-60 cursor-pointer"
                       >
-                        Enregistrer la Synthesis Table
+                        {savingParties ? 'Enregistrement...' : 'Enregistrer la Synthesis Table'}
                       </button>
                     </div>
                   </form>

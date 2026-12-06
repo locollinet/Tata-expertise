@@ -594,11 +594,20 @@ export function App() {
                 missions.find(m => m.id === selectedMissionId || m.code.toLowerCase() === selectedMissionId.toLowerCase())
               }
               onCacheMission={(fullData) => {
-                setMissionsCache(prev => ({
-                  ...prev,
-                  [fullData.id]: fullData,
-                  [fullData.code.toLowerCase()]: fullData,
-                }));
+                setMissionsCache(prev => {
+                  const next: Record<string, any> = {};
+                  for (const [k, v] of Object.entries(prev)) {
+                    if (v?.id !== fullData.id) next[k] = v;
+                  }
+                  next[fullData.id] = fullData;
+                  if (fullData.code) {
+                    next[fullData.code.toLowerCase()] = fullData;
+                  }
+                  return next;
+                });
+                if (activeTab === 'missions' && fullData.code) {
+                  updateURL('missions', fullData.code, true, selectedMissionVolet);
+                }
               }}
               onBack={handleBackFromMission}
               onOpenQuickAdd={(mId, tab) => handleOpenQuickAdd(mId, tab)}

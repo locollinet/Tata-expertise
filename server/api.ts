@@ -765,7 +765,7 @@ apiRouter.post('/missions', (req, res) => {
 });
 
 apiRouter.get('/missions/:id', (req, res) => {
-  const mission = db.prepare('SELECT * FROM missions WHERE id = ?').get(req.params.id) as any;
+  const mission = db.prepare('SELECT * FROM missions WHERE id = ? OR LOWER(code) = LOWER(?)').get(req.params.id, req.params.id) as any;
   if (!mission) {
     return res.status(404).json({ error: "Dossier non trouvé" });
   }
@@ -828,11 +828,30 @@ apiRouter.get('/missions/:id', (req, res) => {
 });
 
 apiRouter.put('/missions/:id', (req, res) => {
-  const existing = db.prepare('SELECT * FROM missions WHERE id = ?').get(req.params.id) as any;
+  const existing = db.prepare('SELECT * FROM missions WHERE id = ? OR LOWER(code) = LOWER(?)').get(req.params.id, req.params.id) as any;
   if (!existing) return res.status(404).json({ error: "Dossier introuvable" });
 
   const m = req.body;
   try {
+    let resolvedCode = existing.code;
+    if (m.code !== undefined) {
+      const requestedCode = String(m.code).trim();
+      if (!requestedCode) {
+        return res.status(400).json({ error: "La référence interne (Code VP) ne peut pas être vide." });
+      }
+      if (requestedCode !== existing.code) {
+        const conflict = db
+          .prepare('SELECT id, code, title FROM missions WHERE LOWER(code) = LOWER(?) AND id != ?')
+          .get(requestedCode, existing.id) as any;
+        if (conflict) {
+          return res.status(409).json({
+            error: `La référence « ${requestedCode} » est déjà utilisée par un autre dossier (${conflict.code} — ${conflict.title}).`,
+          });
+        }
+        resolvedCode = requestedCode;
+      }
+    }
+
     const parsedAdverse = m.adverse_parties !== undefined
       ? (Array.isArray(m.adverse_parties) ? m.adverse_parties : parseJsonSafe<any[]>(m.adverse_parties, []))
       : parseJsonSafe<any[]>(existing.adverse_parties, []);
@@ -885,65 +904,94 @@ apiRouter.put('/missions/:id', (req, res) => {
       ? (String(m.assigned_to || 'Valentine').trim() || 'Valentine')
       : (existing.assigned_to || 'Valentine');
 
-    db.prepare(`
-      UPDATE missions SET
-        title = ?, case_reference = ?, guarantee_type = ?, status = ?, insurance_client = ?, client_contact = ?,
-        insurer_company = ?, insured_party = ?, insured_contact = ?, insured_reference = ?, broker_name = ?, broker_reference = ?,
-        client_lawyer = ?, third_parties = ?, adverse_parties = ?,
-        stake_amount = ?, initial_stake_amount = ?, stake_history = ?,
-        court_reference = ?, judicial_expert = ?, is_judicial = ?, co_signer = ?, assigned_to = ?, incident_date = ?, reception_date = ?,
-        description = ?, preliminary_analysis = ?, pv_dommages_date = ?, expertise_operations = ?,
-        current_step = ?, next_action = ?, next_deadline = ?, billing_contact_name = ?,
-        billing_address = ?, custom_hourly_rate = ?, custom_travel_rate = ?, custom_km_rate = ?,
-        custom_billing_threshold = ?, custom_vat_rate = ?, updated_at = datetime('now')
-      WHERE id = ?
-    `).run(
-      m.title ?? existing.title,
-      m.case_reference ?? existing.case_reference,
-      m.guarantee_type !== undefined ? m.guarantee_type : (existing.guarantee_type || 'RC'),
-      m.status ?? existing.status,
-      resolvedClient,
-      resolvedClientContact,
-      resolvedInsurer,
-      m.insured_party !== undefined ? m.insured_party : existing.insured_party,
-      m.insured_contact !== undefined ? m.insured_contact : existing.insured_contact,
-      m.insured_reference !== undefined ? m.insured_reference : existing.insured_reference,
-      m.broker_name !== undefined ? m.broker_name : existing.broker_name,
-      m.broker_reference !== undefined ? m.broker_reference : existing.broker_reference,
-      m.client_lawyer !== undefined ? m.client_lawyer : existing.client_lawyer,
-      derivedThirdParties,
-      JSON.stringify(parsedAdverse),
-      stakeAmount,
-      initialStake,
-      JSON.stringify(stakeHistory),
-      m.court_reference !== undefined ? m.court_reference : existing.court_reference,
-      m.judicial_expert !== undefined ? m.judicial_expert : existing.judicial_expert,
-      m.is_judicial !== undefined ? (m.is_judicial ? 1 : 0) : (existing.is_judicial ? 1 : 0),
-      m.co_signer !== undefined ? m.co_signer : (existing.co_signer || ''),
-      resolvedAssignedTo,
-      m.incident_date !== undefined ? m.incident_date : existing.incident_date,
-      m.reception_date ?? existing.reception_date,
-      m.description !== undefined ? m.description : existing.description,
-      m.preliminary_analysis !== undefined ? m.preliminary_analysis : (existing.preliminary_analysis || ''),
-      m.pv_dommages_date !== undefined ? m.pv_dommages_date : (existing.pv_dommages_date || ''),
-      JSON.stringify(expertiseOps),
-      m.current_step !== undefined ? m.current_step : existing.current_step,
-      m.next_action !== undefined ? m.next_action : existing.next_action,
-      m.next_deadline !== undefined ? m.next_deadline : existing.next_deadline,
-      m.billing_contact_name !== undefined ? m.billing_contact_name : existing.billing_contact_name,
-      resolvedBillingAddr,
-      m.custom_hourly_rate ?? existing.custom_hourly_rate,
-      m.custom_travel_rate ?? existing.custom_travel_rate,
-      m.custom_km_rate ?? existing.custom_km_rate,
-      m.custom_billing_threshold ?? existing.custom_billing_threshold,
-      m.custom_vat_rate ?? existing.custom_vat_rate,
-      req.params.id
-    );
+    const updateMissionTx = db.transaction(() => {
+      db.prepare(`
+        UPDATE missions SET
+          code = ?, title = ?, case_reference = ?, guarantee_type = ?, status = ?, insurance_client = ?, client_contact = ?,
+          insurer_company = ?, insured_party = ?, insured_contact = ?, insured_reference = ?, broker_name = ?, broker_reference = ?,
+          client_lawyer = ?, third_parties = ?, adverse_parties = ?,
+          stake_amount = ?, initial_stake_amount = ?, stake_history = ?,
+          court_reference = ?, judicial_expert = ?, is_judicial = ?, co_signer = ?, assigned_to = ?, incident_date = ?, reception_date = ?,
+          description = ?, preliminary_analysis = ?, pv_dommages_date = ?, expertise_operations = ?,
+          current_step = ?, next_action = ?, next_deadline = ?, billing_contact_name = ?,
+          billing_address = ?, custom_hourly_rate = ?, custom_travel_rate = ?, custom_km_rate = ?,
+          custom_billing_threshold = ?, custom_vat_rate = ?, updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        resolvedCode,
+        m.title ?? existing.title,
+        m.case_reference ?? existing.case_reference,
+        m.guarantee_type !== undefined ? m.guarantee_type : (existing.guarantee_type || 'RC'),
+        m.status ?? existing.status,
+        resolvedClient,
+        resolvedClientContact,
+        resolvedInsurer,
+        m.insured_party !== undefined ? m.insured_party : existing.insured_party,
+        m.insured_contact !== undefined ? m.insured_contact : existing.insured_contact,
+        m.insured_reference !== undefined ? m.insured_reference : existing.insured_reference,
+        m.broker_name !== undefined ? m.broker_name : existing.broker_name,
+        m.broker_reference !== undefined ? m.broker_reference : existing.broker_reference,
+        m.client_lawyer !== undefined ? m.client_lawyer : existing.client_lawyer,
+        derivedThirdParties,
+        JSON.stringify(parsedAdverse),
+        stakeAmount,
+        initialStake,
+        JSON.stringify(stakeHistory),
+        m.court_reference !== undefined ? m.court_reference : existing.court_reference,
+        m.judicial_expert !== undefined ? m.judicial_expert : existing.judicial_expert,
+        m.is_judicial !== undefined ? (m.is_judicial ? 1 : 0) : (existing.is_judicial ? 1 : 0),
+        m.co_signer !== undefined ? m.co_signer : (existing.co_signer || ''),
+        resolvedAssignedTo,
+        m.incident_date !== undefined ? m.incident_date : existing.incident_date,
+        m.reception_date ?? existing.reception_date,
+        m.description !== undefined ? m.description : existing.description,
+        m.preliminary_analysis !== undefined ? m.preliminary_analysis : (existing.preliminary_analysis || ''),
+        m.pv_dommages_date !== undefined ? m.pv_dommages_date : (existing.pv_dommages_date || ''),
+        JSON.stringify(expertiseOps),
+        m.current_step !== undefined ? m.current_step : existing.current_step,
+        m.next_action !== undefined ? m.next_action : existing.next_action,
+        m.next_deadline !== undefined ? m.next_deadline : existing.next_deadline,
+        m.billing_contact_name !== undefined ? m.billing_contact_name : existing.billing_contact_name,
+        resolvedBillingAddr,
+        m.custom_hourly_rate ?? existing.custom_hourly_rate,
+        m.custom_travel_rate ?? existing.custom_travel_rate,
+        m.custom_km_rate ?? existing.custom_km_rate,
+        m.custom_billing_threshold ?? existing.custom_billing_threshold,
+        m.custom_vat_rate ?? existing.custom_vat_rate,
+        existing.id
+      );
 
-    upsertClientDirectory(resolvedClient, resolvedBillingAddr, resolvedClientContact, resolvedInsurer);
+      // Cascade mission code change atomically to all linked records
+      if (resolvedCode !== existing.code) {
+        const missionIdLinkedTables = [
+          'activities',
+          'expenses',
+          'credit_notes',
+          'documents',
+          'damage_lines',
+          'issued_reports',
+          'report_drafts',
+          'communications',
+          'travel_orders',
+          'registered_mails',
+        ];
+        for (const tbl of missionIdLinkedTables) {
+          db.prepare(`UPDATE ${tbl} SET mission_code = ? WHERE mission_id = ?`).run(resolvedCode, existing.id);
+        }
+        db.prepare(
+          'UPDATE invoices SET mission_code = ?, our_ref = CASE WHEN our_ref = ? THEN ? ELSE our_ref END WHERE mission_id = ?'
+        ).run(resolvedCode, existing.code, resolvedCode, existing.id);
+        db.prepare('UPDATE accounting_entries SET mission_code = ? WHERE mission_code = ?').run(resolvedCode, existing.code);
+      }
+
+      upsertClientDirectory(resolvedClient, resolvedBillingAddr, resolvedClientContact, resolvedInsurer);
+    });
+
+    updateMissionTx();
 
     res.json({
       message: "Dossier mis à jour avec succès",
+      code: resolvedCode,
       stake_history: stakeHistory,
       adverse_parties: parsedAdverse,
       expertise_operations: expertiseOps,
