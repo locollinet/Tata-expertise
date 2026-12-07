@@ -6,6 +6,7 @@ import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import { GoogleGenAI, ThinkingLevel, createPartFromUri } from '@google/genai';
+import { buildRoccoCompactSnapshot } from './roccoSnapshot.ts';
 import { generateInvoiceDocx, generateReportDocx, generateDeliverableDocx, buildDeliverableDefaults, getDeliverableTypeLabel } from './docx.ts';
 import { generateMonthlyComptaWorkbook } from './excel.ts';
 import type { Invoice, InvoiceLine, ReportDraft, Attendee, Photo, DamageLine, DeliverableType, DeliverableRequestPayload } from '../shared/types.ts';
@@ -14,6 +15,142 @@ import { BASE_VALENTINE_FOLDERS, JUDICIAL_VALENTINE_FOLDERS, VALENTINE_FOLDERS, 
 import JSZip from 'jszip';
 
 export const apiRouter = Router();
+
+export function createGeminiClient(apiKey: string): GoogleGenAI {
+  if (String(process.env.AI_BACKEND || '').toLowerCase() === 'vertex') {
+    return new GoogleGenAI({
+      vertexai: true,
+      project: process.env.GOOGLE_CLOUD_PROJECT,
+      location: process.env.GOOGLE_CLOUD_LOCATION || 'europe-west1',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function getCandidateGeminiModels(): string[] {
+  return Array.from(
+    new Set(
+      [process.env.GEMINI_MODEL, 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'].filter(Boolean) as string[]
+    )
+  ).slice(0, 2);
+}
+
+function applyGeminiThinkingConfig(config: Record<string, any>, model: string) {
+  const lower = model.toLowerCase();
+  if (lower.includes('flash-lite') || lower.startsWith('gemini-3.5') || lower.startsWith('gemini-3.6')) {
+    config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+  } else if (lower.startsWith('gemini-3') || lower.startsWith('gemini-4')) {
+    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+  }
+}
+
+export function getGeminiStatusCode(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const anyErr = err as any;
+  const direct = anyErr.status ?? anyErr.statusCode ?? anyErr.code ?? anyErr?.error?.code ?? anyErr?.response?.status;
+  if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+  if (typeof direct === 'string' && /^\d{3}$/.test(direct.trim())) return Number(direct.trim());
+
+  const msg = String(anyErr.message || anyErr?.error?.message || '');
+  if (/API_KEY_INVALID|invalid api key/i.test(msg)) return 401;
+  if (/PERMISSION_DENIED|\b403\b/i.test(msg)) return 403;
+  if (/\b401\b|UNAUTHENTICATED/i.test(msg)) return 401;
+  if (/RESOURCE_EXHAUSTED|\b429\b|quota|rate[- ]limit/i.test(msg)) return 429;
+  if (/Timeout|ETIMEDOUT|AbortError|DEADLINE_EXCEEDED|\b504\b/i.test(msg)) return 504;
+  if (/UNAVAILABLE|\b503\b|high demand|overloaded|service unavailable/i.test(msg)) return 503;
+  const m = msg.match(/\b(401|403|429|500|502|503|504)\b/);
+  if (m) return Number(m[1]);
+  return undefined;
+}
+
+export function formatRoccoGeminiError(err: unknown): {
+  status: number;
+  message: string;
+  retryable: boolean;
+  raw: string;
+} {
+  const raw = err instanceof Error ? err.message : String((err as any)?.message || err || 'Erreur inconnue');
+  const code = getGeminiStatusCode(err);
+
+  if (code === 401 || code === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(raw)) {
+    return {
+      status: code === 403 ? 403 : 401,
+      message: "Clé API Gemini invalide ou non autorisée. Vérifiez la variable GEMINI_API_KEY dans les secrets du serveur.",
+      retryable: false,
+      raw,
+    };
+  }
+
+  if (code === 429 || /RESOURCE_EXHAUSTED|quota|rate[- ]limit/i.test(raw)) {
+    const delayMatch =
+      raw.match(/retry\s+in\s+([0-9]+(?:[.,][0-9]+)?)\s*s/i) ||
+      raw.match(/retryDelay["']?\s*[:=]\s*["']?([0-9]+(?:\.[0-9]+)?)s/i);
+    const delaySec = delayMatch ? Math.ceil(Number(delayMatch[1].replace(',', '.'))) : null;
+    const isDaily = /perday|daily|requestsperday|rpd|day\b|journalier/i.test(raw);
+    const message = isDaily
+      ? `Quota journalier Gemini atteint pour aujourd'hui${delaySec ? ` (réessai possible dans ~${delaySec} s)` : ''}. Réessayez plus tard ou vérifiez la facturation du projet Google AI.`
+      : `Limite de débit Gemini atteinte (trop de requêtes par minute)${delaySec ? ` — réessayez dans ${delaySec} s` : ' — patientez quelques secondes puis cliquez sur Réessayer'}.`;
+    return {
+      status: 429,
+      message,
+      retryable: !isDaily,
+      raw,
+    };
+  }
+
+  if (code === 504 || /Timeout|ETIMEDOUT|AbortError|DEADLINE_EXCEEDED/i.test(raw)) {
+    return {
+      status: 504,
+      message: "Délai d'attente dépassé auprès de Gemini. Cliquez sur Réessayer.",
+      retryable: true,
+      raw,
+    };
+  }
+
+  if (code === 503 || code === 502 || /UNAVAILABLE|high demand|overloaded/i.test(raw)) {
+    return {
+      status: 503,
+      message: "Les serveurs Gemini sont temporairement saturés (forte demande). Cliquez sur Réessayer dans quelques secondes.",
+      retryable: true,
+      raw,
+    };
+  }
+
+  return {
+    status: 500,
+    message: `Erreur Gemini : ${raw.slice(0, 180)}`,
+    retryable: true,
+    raw,
+  };
+}
+
+export function pickPrimaryGeminiError(errors: unknown[]): unknown {
+  if (!Array.isArray(errors) || errors.length === 0) {
+    return new Error('Erreur Gemini inconnue');
+  }
+  const priorityOf = (err: unknown): number => {
+    const code = getGeminiStatusCode(err);
+    if (code === 401 || code === 403) return 5;
+    if (code === 429) return 4;
+    if (code === 504) return 3;
+    if (code === 503 || code === 502) return 2;
+    return 1;
+  };
+  let best = errors[0];
+  let bestPrio = priorityOf(best);
+  for (let i = 1; i < errors.length; i++) {
+    const p = priorityOf(errors[i]);
+    if (p > bestPrio) {
+      best = errors[i];
+      bestPrio = p;
+    }
+  }
+  return best;
+}
 
 // Configure multer for file uploads (stored in data/uploads)
 const uploadsDir = process.env.UPLOADS_DIR || path.resolve(process.cwd(), 'data/uploads');
@@ -2555,13 +2692,9 @@ apiRouter.post('/missions/:id/parse-attendance-sheet', upload.single('file'), as
   }
 
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENAI_API_KEY || process.env.API_KEY;
-  if (apiKey && file) {
-    const candidateModels = [
-      process.env.GEMINI_MODEL,
-      'gemini-3.1-flash-lite',
-      'gemini-4-hydrogen',
-      'gemini-flash-latest',
-    ].filter(Boolean) as string[];
+  const hasGeminiAuth = Boolean(apiKey) || String(process.env.AI_BACKEND || '').toLowerCase() === 'vertex';
+  if (hasGeminiAuth && file) {
+    const candidateModels = getCandidateGeminiModels();
     const mimeType = file.mimetype || (file.originalname.endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
     const prompt = `Tu extrais les participants d'une feuille d'émargement ou liste de présence pour VP EXPERTISE (dossier ${mission.code}).
 Pour chaque ligne lisible, extrais :
@@ -2573,7 +2706,7 @@ Extrais aussi si visible la date de réunion (YYYY-MM-DD ou "") et un libellé c
 Renvoie UNIQUEMENT un JSON valide :
 {"meeting_date": "", "meeting_label": "", "attendees": [{"name": "...", "role": "...", "organization": "...", "email": ""}]}`;
 
-    const ai = new GoogleGenAI({ apiKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } });
+    const ai = createGeminiClient(apiKey || '');
     let mediaPart: any = null;
     let cleanupMedia = async () => {};
     try {
@@ -2588,14 +2721,19 @@ Renvoie UNIQUEMENT un JSON valide :
       const timeoutMs = file.size > INLINE_GEMINI_MEDIA_MAX_BYTES ? 45000 : 20000;
       try {
         for (const mName of candidateModels) {
+          let timer: ReturnType<typeof setTimeout> | null = null;
           try {
+            const config: any = { responseMimeType: 'application/json' };
+            applyGeminiThinkingConfig(config, mName);
             const resAi: any = await Promise.race([
               ai.models.generateContent({
                 model: mName,
                 contents: [{ role: 'user', parts: [{ text: prompt }, mediaPart] }],
-                config: { responseMimeType: 'application/json' },
+                config,
               }),
-              new Promise((_, rej) => setTimeout(() => rej(new Error('Timeout')), timeoutMs)),
+              new Promise((_, rej) => {
+                timer = setTimeout(() => rej(new Error('Timeout')), timeoutMs);
+              }),
             ]);
             const cleaned = String(resAi.text || '').replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
             const parsed = JSON.parse(cleaned);
@@ -2609,6 +2747,8 @@ Renvoie UNIQUEMENT un JSON valide :
             }
           } catch (e: any) {
             console.warn('[Attendance OCR] Fallback next model:', e.message);
+          } finally {
+            if (timer) clearTimeout(timer);
           }
         }
       } finally {
@@ -2651,14 +2791,10 @@ apiRouter.post('/missions/:id/clean-notes', async (req, res) => {
   if (!rawNotes) return res.status(400).json({ error: "Aucune note brute fournie." });
 
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENAI_API_KEY || process.env.API_KEY;
-  if (apiKey) {
-    const candidateModels = [
-      process.env.GEMINI_MODEL,
-      'gemini-3.1-flash-lite',
-      'gemini-4-hydrogen',
-      'gemini-flash-latest',
-    ].filter(Boolean) as string[];
-    const ai = new GoogleGenAI({ apiKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } });
+  const hasGeminiAuth = Boolean(apiKey) || String(process.env.AI_BACKEND || '').toLowerCase() === 'vertex';
+  if (hasGeminiAuth) {
+    const candidateModels = getCandidateGeminiModels();
+    const ai = createGeminiClient(apiKey || '');
     const prompt = `Tu assistes Valentine Pécheux (experte ferroviaire VP EXPERTISE) pour remettre au propre ses notes brutes / dictées vocales de terrain sur le dossier ${mission.code}.
 RÈGLE IMPÉRATIVE :
 - Corrige uniquement l'orthographe, la ponctuation et organise en puces claires et factuelles.
@@ -2670,10 +2806,15 @@ ${rawNotes}
 Renvoie UNIQUEMENT le texte mis au propre en français professionnel.`;
 
     for (const mName of candidateModels) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
       try {
+        const config: any = {};
+        applyGeminiThinkingConfig(config, mName);
         const result: any = await Promise.race([
-          ai.models.generateContent({ model: mName, contents: [{ role: 'user', parts: [{ text: prompt }] }] }),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('Timeout')), 15000)),
+          ai.models.generateContent({ model: mName, contents: [{ role: 'user', parts: [{ text: prompt }] }], config }),
+          new Promise((_, rej) => {
+            timer = setTimeout(() => rej(new Error('Timeout')), 15000);
+          }),
         ]);
         const cleaned = String(result.text || '').trim();
         if (cleaned) {
@@ -2681,6 +2822,8 @@ Renvoie UNIQUEMENT le texte mis au propre en français professionnel.`;
         }
       } catch (e: any) {
         console.warn('[Clean Notes] Fallback:', e.message);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
   }
@@ -3345,13 +3488,9 @@ apiRouter.post('/compta/bank-reconciliation', upload.single('statement'), async 
       suggested_category?: string;
     }> = [];
 
-    if (apiKey && file) {
-      const candidateModels = [
-        process.env.GEMINI_MODEL,
-        'gemini-3.1-flash-lite',
-        'gemini-4-hydrogen',
-        'gemini-flash-latest',
-      ].filter(Boolean) as string[];
+    const hasGeminiAuth = Boolean(apiKey) || String(process.env.AI_BACKEND || '').toLowerCase() === 'vertex';
+    if (hasGeminiAuth && file) {
+      const candidateModels = getCandidateGeminiModels();
 
       const fileBuffer = fs.readFileSync(file.path);
       const isRealPdf = fileBuffer.length >= 4 && fileBuffer.subarray(0, 4).toString() === '%PDF';
@@ -3380,14 +3519,7 @@ Renvoie UNIQUEMENT un JSON valide au format :
   }
 ]`;
 
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
+      const ai = createGeminiClient(apiKey || '');
 
       // Construction des parties selon la nature réelle du fichier
       let parts: any[] = [];
@@ -3417,17 +3549,16 @@ Renvoie UNIQUEMENT un JSON valide au format :
         const timeoutMs = file.size > INLINE_GEMINI_MEDIA_MAX_BYTES ? 45000 : 25000;
         try {
           for (const mName of candidateModels) {
+            let timer: ReturnType<typeof setTimeout> | null = null;
             try {
-              const timeoutPromise = new Promise<never>((_, reject) =>
-                setTimeout(() => reject(new Error(`Timeout Gemini Bank Statement ${mName} (> ${timeoutMs}ms)`)), timeoutMs)
-              );
+              const timeoutPromise = new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`Timeout Gemini Bank Statement ${mName} (> ${timeoutMs}ms)`)), timeoutMs);
+              });
 
               const config: any = {
                 responseMimeType: 'application/json',
               };
-              if (mName.startsWith('gemini-3') || mName.startsWith('gemini-4')) {
-                config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-              }
+              applyGeminiThinkingConfig(config, mName);
 
               const generatePromise = ai.models.generateContent({
                 model: mName,
@@ -3450,6 +3581,8 @@ Renvoie UNIQUEMENT un JSON valide au format :
               }
             } catch (err: any) {
               console.warn(`[Bank Reconciliation] Modèle ${mName} indisponible :`, err.message);
+            } finally {
+              if (timer) clearTimeout(timer);
             }
           }
         } finally {
@@ -4382,19 +4515,10 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
   const newestCreated = latestCreatedMissions[0] || null;
   const newestReceived = latestReceivedUpToToday[0] || null;
 
-  const contextSections: string[] = [];
-  contextSections.push(
-    `=== REPÈRES CABINET VP EXPERTISE (Date du jour : ${todayIso}) ===\n` +
-    `- Dossiers : ${totalMissionsCount} total (${activeMissionsCount} actifs, ${closedMissionsCount} clôturés, ${judicialCount} judiciaires)\n` +
-    `- Dernier dossier créé dans l'app (par created_at) : ${newestCreated ? `[${newestCreated.code}] ${newestCreated.title} (${newestCreated.insurance_client || 'N/A'}) — Créé le ${newestCreated.created_at} | Date de réception : ${newestCreated.reception_date || 'N/A'}` : 'Aucun'}\n` +
-    `- Dernier dossier ouvert/reçu (reception_date <= ${todayIso}) : ${newestReceived ? `[${newestReceived.code}] ${newestReceived.title} (${newestReceived.insurance_client || 'N/A'}) — Réception : ${newestReceived.reception_date} | Créé le : ${newestReceived.created_at || 'N/A'}` : 'Aucun'}\n` +
-    `- Factures (2017–2026) : ${totalInvoicesAll} factures (${formatEurFr(cumulativeHT)} € HT) | Impayés : ${unpaidSummary.c} fact. (${formatEurFr(unpaidSummary.total_ttc)} € TTC)\n` +
-    `- Pointages à facturer : ${unbilledActivitiesTotalHours} h (${globalNatureSummary}) sur ${unbilledActivitiesByMission.length} dossiers (${formatEurFr(unbilledActivitiesTotalHT)} € HT honoraires, ${formatEurFr(totalUnbilledHT)} € HT avec frais) | ${unbilledActivitiesLinesCount} lignes à facturer (${totalActivitiesCount} au total)\n` +
-    `- Dernier pointage en base : ${latestActivityRow ? `${latestActivityRow.date} [${latestActivityRow.mission_code}] ${latestActivityRow.label} (${latestActivityRow.hours}h)` : 'Aucun'}`
-  );
+  const dynamicFocusSections: string[] = [];
 
   if (wantsPointages || wantsGeneral) {
-    contextSections.push(
+    dynamicFocusSections.push(
       `=== SYNTHÈSE MENSUELLE & HEBDOMADAIRE EXACTE DES POINTAGES (CALCULÉE SUR TOUTE LA BASE SQL — SOURCE DE VÉRITÉ ABSOLUE) ===\n` +
       `- Semaine en cours (${currentWeekBounds.start} au ${currentWeekBounds.end}) : ${currentWeekSummary.total_hours} h (${currentWeekSummary.lines_count} lignes, ${formatEurFr(currentWeekSummary.total_ht)} € HT) | Détail : ${formatNatureBreakdown(currentWeekSummary)}\n` +
       `- Semaine précédente (${prevWeekBounds.start} au ${prevWeekBounds.end}) : ${prevWeekSummary.total_hours} h (${prevWeekSummary.lines_count} lignes, ${formatEurFr(prevWeekSummary.total_ht)} € HT) | Détail : ${formatNatureBreakdown(prevWeekSummary)}\n` +
@@ -4411,76 +4535,32 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
 
     if (requestedMonthKey && requestedMonthActivities.length > 0) {
       const mTotalH = Math.round(requestedMonthActivities.reduce((s, a) => s + Number(a.hours || 0), 0) * 100) / 100;
-      contextSections.push(
+      dynamicFocusSections.push(
         `=== DÉTAIL COMPLET DES POINTAGES DU MOIS DEMANDÉ (${formatMonthLabelFr(requestedMonthKey)} : ${requestedMonthActivities.length} lignes, EXACTEMENT ${mTotalH} h) ===\n` +
         requestedMonthActivities
           .map((a) => `* ${a.date} | [${a.mission_code}] | ${a.category} | ${a.label} | ${a.hours}h | ${formatEurFr(a.total_ht)} € HT | ${a.status}`)
           .join('\n')
       );
     }
-
-    contextSections.push(
-      `=== TABLEAU DE POINTAGE PAR DOSSIER (TOUS LES DOSSIERS À FACTURER : ${unbilledActivitiesByMission.length} dossiers, triés par dernier pointage) ===\n` +
-      (unbilledActivitiesByMission.length > 0
-        ? unbilledActivitiesByMission
-            .map(
-              (r) =>
-                `* [${r.mission_code}] ${String(r.mission_title || '').slice(0, 40)} | Dernier: ${r.last_date} | ${r.total_hours}h | Nature: ${r.nature_summary} | ${formatEurFr(r.total_ht)} € HT`
-            )
-            .join('\n')
-        : 'Aucun pointage à facturer')
-    );
-    contextSections.push(
-      `=== 40 DERNIERS POINTAGES CHRONOLOGIQUES (ÉCHANTILLON PARTIEL sur ${totalActivitiesCount} au total — NE PAS ADDITIONNER POUR UN TOTAL MENSUEL) ===\n` +
-      (recentActivities.slice(0, 40).length > 0
-        ? recentActivities
-            .slice(0, 40)
-            .map((a) => `* ${a.date} | [${a.mission_code}] | ${a.category} | ${a.label} | ${a.hours}h | ${formatEurFr(a.total_ht)} € HT | ${a.status}`)
-            .join('\n')
-        : 'Aucun')
-    );
-  }
-
-  if (wantsBillingOrCompta || wantsGeneral) {
-    contextSections.push(
-      `=== FACTURATION, PALIERS & COMPTA (2017–2026) ===\n` +
-      `- CA annuel HT : ${invoicesByYear.map(r => `${r.year}: ${formatEurFr(r.total_ht)} € (${r.inv_count} fact.${r.unpaid_count > 0 ? `, ${r.unpaid_count} impayées=${formatEurFr(r.unpaid_ttc)} € TTC` : ''})`).join(' | ')}\n` +
-      `- Dernier mois facturé (${formatMonthLabelFr(latestInvoiceMonth)}) : ${formatEurFr(latestMonthRev.rev_ht)} € HT (${latestMonthRev.c} fact.) | Avoirs : ${creditNotesStats.c} (${formatEurFr(creditNotesStats.total_ht)} € HT)\n` +
-      `- Top dossiers prêts à facturer (par montant HT) :\n` +
-      (unbilledMissions.slice(0, 20).map(m => `  * [${m.code}] ${String(m.title || '').slice(0, 40)} (${m.insurance_client}) : ${formatEurFr(m.total_unbilled_ht)} € HT (${m.unbilled_hours}h) — Seuil: ${m.billing_threshold} €`).join('\n') || '  Aucun') +
-      `\n- Factures en attente de règlement (${unpaidSummary.c}) :\n` +
-      (topUnpaidInvoices.map(i => `  * ${i.invoice_number} [${i.mission_code}] (${i.resolved_client}) ${i.date} : ${formatEurFr(i.total_ht)} € HT / ${formatEurFr(i.total_ttc)} € TTC`).join('\n') || '  Aucune') +
-      `\n- 10 dernières factures émises :\n` +
-      latestInvoices.map(i => `  * ${i.invoice_number} [${i.mission_code}] (${i.resolved_client}) ${i.date} : ${formatEurFr(i.total_ht)} € HT (${i.status})`).join('\n') +
-      `\n- Top 15 clients (2017–2026) : ${topClients.map((c, idx) => `${idx + 1}.${c.client} (${formatEurFr(c.total_ht)} €)`).join(' | ')}\n` +
-      `- Compta par année (${totalAccountingCount} écritures) : ${accountingByYear.map(a => `${a.year}: Rec ${formatEurFr(a.recettes_ht)} € / Dép ${formatEurFr(a.depenses_ht)} € / TVA ${formatEurFr(a.tva_nette)} €`).join(' | ')}\n` +
-      (recentExpenses.length > 0 ? `- Frais récents (${recentExpenses.length}) : ${recentExpenses.slice(0, 15).map(e => `${e.date} [${e.mission_code}] ${e.label} (${formatEurFr(e.total_ht)} € HT, ${e.status})`).join(' | ')}\n` : '') +
-      (recentBilledLines.length > 0 ? `- Lignes des 5 dernières factures :\n${recentBilledLines.map(l => `  * ${l.invoice_number} (${l.invoice_date}, [${l.mission_code}]): ${l.description} (${l.time_spent || 0}h, ${formatEurFr(l.total_ht)} € HT)`).join('\n')}` : '')
-    );
   }
 
   if (wantsDeadlinesOrMissions || wantsGeneral) {
-    contextSections.push(
-      `=== DERNIERS DOSSIERS CRÉÉS & OUVERTS ===\n` +
-      `- 10 derniers dossiers créés dans l'app (triés par date de création created_at DESC) :\n` +
-      latestCreatedMissions.map(m => `  * [${m.code}] ${String(m.title || '').slice(0, 50)} (${m.insurance_client || 'N/A'}) | Réception: ${m.reception_date || 'N/A'} | Créé le: ${m.created_at || 'N/A'} | Suivi: ${m.assigned_to || 'Valentine'} | Garantie: ${m.guarantee_type || 'RC'} | Statut: ${m.status}`).join('\n') +
-      `\n- 10 derniers dossiers par date de réception <= ${todayIso} :\n` +
-      latestReceivedUpToToday.map(m => `  * [${m.code}] ${String(m.title || '').slice(0, 50)} (${m.insurance_client || 'N/A'}) | Réception: ${m.reception_date} | Créé le: ${m.created_at || 'N/A'} | Statut: ${m.status}`).join('\n') +
+    dynamicFocusSections.push(
+      `=== FOCUS DERNIERS DOSSIERS CRÉÉS & OUVERTS ===\n` +
+      `- Dernier dossier créé dans l'app (created_at) : ${newestCreated ? `[${newestCreated.code}] ${newestCreated.title} (${newestCreated.insurance_client || 'N/A'}) | Réception: ${newestCreated.reception_date || 'N/A'} | Créé le: ${newestCreated.created_at || 'N/A'}` : 'Aucun'}\n` +
+      `- Dernier dossier ouvert/reçu (reception_date <= ${todayIso}) : ${newestReceived ? `[${newestReceived.code}] ${newestReceived.title} (${newestReceived.insurance_client || 'N/A'}) | Réception: ${newestReceived.reception_date} | Créé le: ${newestReceived.created_at || 'N/A'}` : 'Aucun'}` +
       (futureReceptionMissions.length > 0
-        ? `\n- Note : dossier(s) avec une date de réception future (> ${todayIso}, probable erreur de saisie de date) : ` +
-          futureReceptionMissions.map(m => `[${m.code}] ${String(m.title || '').slice(0, 40)} (réception saisie: ${m.reception_date}, créé le: ${m.created_at || 'N/A'})`).join(' | ')
-        : '') +
-      `\n- Répartition par année : ${missionsByYear.map(r => `${r.year}:${r.total}(${r.active_count}act/${r.closed_count}clos)`).join(' | ')}\n` +
-      `- Échéances (${deadlinesMissions.length}) : ${deadlinesMissions.map(d => `${d.next_deadline} [${d.code}] ${d.next_action}`).join(' | ') || 'Aucune'}\n` +
-      `- Déplacements prévus (${upcomingTravels.length}) : ${upcomingTravels.map(t => `${t.start_date} [${t.mission_code}] ${t.destination}`).join(' | ') || 'Aucun'}`
+        ? `\n- Date(s) de réception future (> ${todayIso}, probable erreur de saisie) : ` +
+          futureReceptionMissions.map(m => `[${m.code}] ${String(m.title || '').slice(0, 40)} (réception: ${m.reception_date})`).join(' | ')
+        : '')
     );
   }
 
-  if (yearSpecificContext) contextSections.push(yearSpecificContext.trim());
-  if (specificInvoicesContext) contextSections.push(specificInvoicesContext.trim());
-  if (specificMissionContext) contextSections.push(specificMissionContext.trim());
+  if (yearSpecificContext) dynamicFocusSections.push(yearSpecificContext.trim());
+  if (specificInvoicesContext) dynamicFocusSections.push(specificInvoicesContext.trim());
+  if (specificMissionContext) dynamicFocusSections.push(specificMissionContext.trim());
   if (matchedMissionsList.length > 0 && !focusMissionDetails) {
-    contextSections.push(
+    dynamicFocusSections.push(
       `=== DOSSIERS CORRESPONDANT À LA RECHERCHE ===\n` +
       matchedMissionsList
         .map(m => `* [${m.code}] (${m.status}) ${m.title} — ${m.insurance_client || 'N/A'} | Réception: ${m.reception_date || 'N/A'} | Créé: ${m.created_at || 'N/A'} | Suivi: ${m.assigned_to || 'Valentine'} | Facturé: ${formatEurFr(m.total_billed_ht)} € HT | À facturer: ${formatEurFr(m.total_unbilled_ht)} € HT (${m.unbilled_hours}h)`)
@@ -4488,29 +4568,15 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
     );
   }
   if (matchedReports.length > 0) {
-    contextSections.push(
+    dynamicFocusSections.push(
       `=== EXTRAITS DE RAPPORTS ===\n` +
       matchedReports.map(r => `* [${r.mission_code}] ${r.title} — ${r.facts || r.obs || ''}`).join('\n')
     );
   }
 
-  const contextPrompt = `Tu es **Rocco**, l'assistant exécutif de Valentine Pécheux (Cabinet VP EXPERTISE).
-
-STYLE DE RÉPONSE OBLIGATOIRE :
-- **Court, direct, précis, facile à lire en 5 secondes.**
-- **Zéro bavardage** : pas de formule d'introduction longue (*"Avec grand plaisir..."*, *"Je suis ravi..."*) ni de paragraphe de conclusion inutile.
-- Utilise un **tableau Markdown** propre pour les listes/tableaux, ou **3 à 5 puces courtes** avec les chiffres en gras.
-- Si elle demande son **dernier dossier ouvert / créé / le plus récent** : réponds d'abord avec le dossier le plus récent à la date du jour (${todayIso}) en distinguant clairement la **date de réception/ouverture** (\`reception_date\`, <= ${todayIso}) et la **date de création dans l'app** (\`created_at\`). Ne cite PAS un dossier dont la \`reception_date\` est dans le futur (> ${todayIso}) comme « le plus récent » (signale-le au maximum en 1 ligne comme date future à vérifier).
-- Si elle demande son **tableau de pointage global** (sans viser un seul dossier), donne un **tableau par dossier** des 15 à 20 dossiers les plus récents ou prioritaires avec les colonnes exactes : \`| Dossier | Dernier pointage | Heures | Détail par nature | Montant HT |\` (en recopiant fidèlement le détail par nature : Expertise, Trajet, Visio, Rédac, Étude et éventuels frais) + la ligne **Total général exact** des ${unbilledActivitiesByMission.length} dossiers, et mentionne en 1 ligne l'onglet **Pointages** pour le détail complet.
-- Si elle demande un **total sur un mois ou une semaine** (ex. novembre 2026, cette semaine, la semaine dernière), utilise **OBLIGATOIREMENT** les chiffres exacts pré-calculés dans \`=== SYNTHÈSE MENSUELLE & HEBDOMADAIRE EXACTE DES POINTAGES ===\` (ne recalcule JAMAIS en additionnant l'échantillon des 40 derniers pointages).
-- Si elle vise **un dossier précis** ou demande la liste détaillée d'une période précise, affiche les lignes exactes datées avec leur nature (\`| Date | Dossier | Nature | Libellé | Heures | Montant HT |\`) + total exact.
-- Ne confonds jamais la date de réception d'un dossier avec une date de pointage. N'invente jamais un chiffre.
-- Ne prétends jamais avoir enregistré un pointage en base via une simple réponse texte (pour enregistrer, il faut utiliser la carte de validation via « Pointe 2h sur [code] ... » ou le micro 🎙️).
-
-${contextSections.join('\n\n')}`;
-
   // 3. Intentions purement didacticiels / aide UI (uniquement si pas de question métier/donnée combinée)
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENAI_API_KEY || process.env.API_KEY;
+  const hasGeminiAuth = Boolean(apiKey) || String(process.env.AI_BACKEND || '').toLowerCase() === 'vertex';
 
   const hasDataOrDraftIntent =
     Boolean(focusMissionDetails) ||
@@ -4538,7 +4604,7 @@ ${contextSections.join('\n\n')}`;
     return res.json({
       reply: `🏦 **Rapprochement bancaire** :\n* Glissez votre relevé bancaire (PDF/photo) dans **Compta ➔ Rapprochement Bancaire IA**.\n* Je rapproche automatiquement vos virements avec vos **${totalInvoicesAll} factures** et vos frais.`,
       model: 'Rocco (Rapprochement)',
-      hasKey: Boolean(apiKey),
+      hasKey: hasGeminiAuth,
     });
   }
 
@@ -4546,7 +4612,7 @@ ${contextSections.join('\n\n')}`;
     return res.json({
       reply: `🎙️ **Dictée & Pièces jointes** :\n* **Micro 🎙️** : dictez un ou **plusieurs pointages sur plusieurs dossiers d'un coup** (ex. *"2h de visio sur BF50 et 1h30 de rédaction sur 916"*), je prépare chaque ligne à valider en 1 clic.\n* **Photos / Reçus / PDF** : glissez-les ici, je propose le bon dossier et la bonne catégorie.`,
       model: 'Rocco (Multimodal)',
-      hasKey: Boolean(apiKey),
+      hasKey: hasGeminiAuth,
     });
   }
 
@@ -4554,79 +4620,137 @@ ${contextSections.join('\n\n')}`;
     return res.json({
       reply: `Voici ce que je fais en direct sur vos **${totalMissionsCount} dossiers** et **${totalInvoicesAll} factures** :\n* ⏱️ **Pointer vos heures** (au micro ou en texte, même plusieurs dossiers d'un coup) avec validation en 1 clic.\n* 📋 **Tableau de pointage** : derniers pointages, heures à facturer par dossier, paliers atteints.\n* 📊 **Chiffres & dossiers** : CA annuel, impayés, synthèse d'un dossier actif ou clôturé.\n* ✉️ **Courriers** : brouillons de mails / relances prêts à copier.`,
       model: 'Rocco (Aide)',
-      hasKey: Boolean(apiKey),
+      hasKey: hasGeminiAuth,
     });
   }
 
   // 4. Appel Gemini (prioritaire pour TOUTES les questions métier, analytiques, multi-critères et rédactionnelles)
-  if (apiKey) {
-    const candidateModels = [
-      process.env.GEMINI_MODEL,
-      'gemini-4-hydrogen',
-      'gemini-3.1-flash-lite',
-    ].filter(Boolean) as string[];
+  if (hasGeminiAuth) {
+    const candidateModels = getCandidateGeminiModels();
+    const ai = createGeminiClient(apiKey || '');
+    const baseTimeout = Math.max(500, Number(process.env.GEMINI_ASSISTANT_TIMEOUT_MS) || 45_000);
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    const roccoSnapshot = buildRoccoCompactSnapshot(db, todayIso);
+    const roccoSystemInstruction = `Tu es **Rocco**, l'assistant exécutif de Valentine Pécheux (Cabinet VP EXPERTISE — Ingénierie Mécanique & Matériels Ferroviaires).
 
-    let conversationContext = '';
+STYLE DE RÉPONSE OBLIGATOIRE :
+- **Court, direct, précis, facile à lire en 5 secondes.**
+- **Zéro bavardage** : pas de formule d'introduction longue (*"Avec grand plaisir..."*, *"Je suis ravi..."*) ni de paragraphe de conclusion inutile.
+- Utilise un **tableau Markdown** propre pour les listes/tableaux, ou **3 à 5 puces courtes** avec les chiffres en gras.
+- Appuie-toi STRICTEMENT sur la base temps réel ci-dessous et les éventuels focus joints au message, sans jamais rien inventer.
+- Si elle demande son **dernier dossier ouvert / créé / le plus récent** : réponds d'abord avec le dossier le plus récent à la date du jour (${todayIso}) en distinguant clairement la **date de réception/ouverture** (\`reception\`, <= ${todayIso}) et la **date de création dans l'app** (\`creation\`). Ne cite PAS un dossier dont la date de réception est dans le futur (> ${todayIso}) comme « le plus récent » (signale-le au maximum en 1 ligne comme date future à vérifier).
+- Si elle demande son **tableau de pointage global** (sans viser un seul dossier), donne un **tableau par dossier** des 15 à 20 dossiers les plus récents ou prioritaires avec les colonnes exactes : \`| Dossier | Dernier pointage | Heures | Détail par nature | Montant HT |\` (en recopiant fidèlement le détail par nature : Exp, Trajet, Visio, Assuré, Rédac, Étude et éventuels frais) + la ligne **Total général exact** de la section \`SYNTHESE POINTAGES NON FACTURES PAR DOSSIER\`, et mentionne en 1 ligne l'onglet **Pointages** pour le détail complet.
+- Si elle demande un **total sur un mois ou une semaine** (ex. novembre 2026, cette semaine, la semaine dernière), utilise **OBLIGATOIREMENT** les chiffres exacts pré-calculés dans \`SYNTHÈSE MENSUELLE & HEBDOMADAIRE EXACTE DES POINTAGES\` (ne recalcule JAMAIS en additionnant l'échantillon des pointages récents).
+- Si elle vise **un dossier précis** ou demande la liste détaillée d'une période précise, affiche les lignes exactes datées avec leur nature (\`| Date | Dossier | Nature | Libellé | Heures | Montant HT |\`) + total exact.
+- Ne confonds jamais la date de réception d'un dossier avec une date de pointage. N'invente jamais un chiffre.
+- Ne prétends jamais avoir enregistré un pointage en base via une simple réponse texte (pour enregistrer, il faut utiliser la carte de validation via « Pointe 2h sur [code] ... » ou le micro 🎙️).
+
+${roccoSnapshot}`;
+
+    const geminiContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
     if (Array.isArray(history) && history.length > 0) {
-      const recentHistory = history.slice(-4);
-      conversationContext = `Historique récent :\n` +
-        recentHistory.map((h: any) => `${(h.sender === 'user' || h.role === 'user') ? 'Valentine' : 'Rocco'} : ${String(h.text || '').slice(0, 400)}`).join('\n') + '\n\n';
+      for (const h of history.slice(-6)) {
+        const text = String(h?.text || '').trim();
+        if (!text) continue;
+        const role: 'user' | 'model' = (h?.sender === 'user' || h?.role === 'user') ? 'user' : 'model';
+        if (geminiContents.length === 0 && role === 'model') continue;
+        const clipped = text.slice(0, 1500);
+        const prev = geminiContents[geminiContents.length - 1];
+        if (prev && prev.role === role) {
+          prev.parts[0].text += `\n\n${clipped}`;
+        } else {
+          geminiContents.push({ role, parts: [{ text: clipped }] });
+        }
+      }
     }
 
-    const fullPrompt = `${contextPrompt}\n\n${conversationContext}Question de Valentine :\n${message}`;
+    const dynamicUserText = dynamicFocusSections.length > 0
+      ? `${dynamicFocusSections.join('\n\n')}\n\nQuestion de Valentine :\n${message}`
+      : `Question de Valentine :\n${message}`;
 
-    for (const model of candidateModels) {
+    const lastTurn = geminiContents[geminiContents.length - 1];
+    if (lastTurn && lastTurn.role === 'user') {
+      lastTurn.parts[0].text += `\n\n${dynamicUserText}`;
+    } else {
+      geminiContents.push({ role: 'user', parts: [{ text: dynamicUserText }] });
+    }
+
+    const attemptErrors: Array<{ model: string; error: unknown }> = [];
+
+    for (let idx = 0; idx < candidateModels.length; idx++) {
+      const model = candidateModels[idx];
+      const isLastModel = idx === candidateModels.length - 1;
+      const modelTimeoutMs = isLastModel ? baseTimeout : Math.min(baseTimeout, 25_000);
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const startedAt = Date.now();
+
       try {
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`Timeout Gemini ${model} (> 15000ms)`)), 15000)
-        );
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timeout Gemini ${model} (> ${modelTimeoutMs}ms)`)), modelTimeoutMs);
+        });
 
         const config: any = {
-          systemInstruction:
-            "Tu es Rocco, l'assistant exécutif de Valentine Pécheux (VP EXPERTISE). " +
-            "Réponds en français de façon COURTE, DIRECTE et ULTRA-LISIBLE (zéro blabla d'intro ou de conclusion, tableaux Markdown propres ou puces chiffrées). " +
-            "Appuie-toi STRICTEMENT sur les chiffres exacts du contexte, sans jamais rien inventer.",
+          systemInstruction: roccoSystemInstruction,
         };
-        if (model.startsWith('gemini-3.5') || model.startsWith('gemini-3.1') || model.startsWith('gemini-3.6')) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
-        } else if (model.startsWith('gemini-3') || model.startsWith('gemini-4')) {
-          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-        }
+        applyGeminiThinkingConfig(config, model);
 
         const generatePromise = ai.models.generateContent({
           model,
-          contents: [{ role: 'user', parts: [{ text: fullPrompt }] }],
+          contents: geminiContents,
           config,
         });
 
         const response: any = await Promise.race([generatePromise, timeoutPromise]);
         const replyText = response.text?.trim();
         if (replyText && replyText.length > 0) {
+          const usage = response.usageMetadata || {};
+          console.info('[Rocco /assistant/chat] OK', {
+            model,
+            durationMs: Date.now() - startedAt,
+            promptTokens: usage.promptTokenCount ?? null,
+            cachedTokens: usage.cachedContentTokenCount ?? null,
+            outputTokens: usage.candidatesTokenCount ?? null,
+          });
           return res.json({
             reply: replyText,
             model: `Rocco (${model})`,
             hasKey: true,
           });
         }
+        attemptErrors.push({ model, error: new Error(`Réponse vide du modèle ${model}`) });
       } catch (err: any) {
-        console.warn(`Modèle Gemini ${model} indisponible (${err.message})...`);
-        if (err.message && (err.message.includes('API_KEY_INVALID') || err.message.includes('401') || err.message.includes('403'))) {
+        attemptErrors.push({ model, error: err });
+        console.warn(`[Rocco /assistant/chat] ${model} échoué (${Date.now() - startedAt}ms): ${err?.message || err}`);
+        const statusCode = getGeminiStatusCode(err);
+        if (statusCode === 401 || statusCode === 403) {
           break;
         }
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
+
+    const primaryErr = pickPrimaryGeminiError(attemptErrors.map((a) => a.error));
+    const formatted = formatRoccoGeminiError(primaryErr);
+    console.error('[Rocco /assistant/chat] Échec tous modèles', {
+      attempts: attemptErrors.map((a) => ({
+        model: a.model,
+        status: getGeminiStatusCode(a.error) ?? 500,
+        message: String((a.error as any)?.message || a.error),
+      })),
+      primaryStatus: formatted.status,
+    });
+    return res.status(200).json({
+      kind: 'error',
+      status: formatted.status,
+      error: formatted.message,
+      retryable: formatted.retryable,
+      reply: formatted.message,
+      hasKey: true,
+    });
   }
 
-  // 5. Fallback déterministe concis et 100% fidèle (si hors-ligne ou sans clé API)
+  // 5. Fallback déterministe concis et 100% fidèle (uniquement si sans clé API)
   const parts: string[] = [];
 
   if (focusMissionDetails) {
@@ -4812,12 +4936,9 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
     );
 
     // 2. Multimodal or text-command analysis via Gemini if API key is present
-    if (apiKey && (file || instruction)) {
-      const candidateModels = [
-        process.env.GEMINI_MODEL,
-        'gemini-4-hydrogen',
-        'gemini-3.1-flash-lite',
-      ].filter(Boolean) as string[];
+    const hasGeminiAuth = Boolean(apiKey) || String(process.env.AI_BACKEND || '').toLowerCase() === 'vertex';
+    if (hasGeminiAuth && (file || instruction)) {
+      const candidateModels = getCandidateGeminiModels();
 
       const fileBuffer = file ? fs.readFileSync(file.path) : null;
       const isRealPdf = Boolean(fileBuffer && fileBuffer.length >= 4 && fileBuffer.subarray(0, 4).toString() === '%PDF');
@@ -4916,14 +5037,7 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
   ]
 }`;
 
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
+      const ai = createGeminiClient(apiKey || '');
 
       let parts: any[] = [];
       let cleanupMedia = async () => {};
@@ -4950,17 +5064,16 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
         const timeoutMs = file && file.size > INLINE_GEMINI_MEDIA_MAX_BYTES ? 45000 : 25000;
         try {
           for (const mName of candidateModels) {
+            let timer: ReturnType<typeof setTimeout> | null = null;
             try {
-              const timeoutPromise = new Promise<never>((_, reject) =>
-                setTimeout(() => reject(new Error(`Timeout Gemini Ingest ${mName} (> ${timeoutMs}ms)`)), timeoutMs)
-              );
+              const timeoutPromise = new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`Timeout Gemini Ingest ${mName} (> ${timeoutMs}ms)`)), timeoutMs);
+              });
 
               const config: any = {
                 responseMimeType: 'application/json',
               };
-              if (mName.startsWith('gemini-3') || mName.startsWith('gemini-4')) {
-                config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-              }
+              applyGeminiThinkingConfig(config, mName);
 
               const generatePromise = ai.models.generateContent({
                 model: mName,
@@ -5001,9 +5114,12 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
             } catch (modelErr: any) {
               lastModelError = modelErr?.message || String(modelErr);
               console.warn(`[Ingest] Modèle ${mName} indisponible :`, lastModelError);
-              if (lastModelError.includes('API_KEY_INVALID') || lastModelError.includes('401') || lastModelError.includes('403')) {
+              const statusCode = getGeminiStatusCode(modelErr);
+              if (statusCode === 401 || statusCode === 403) {
                 break;
               }
+            } finally {
+              if (timer) clearTimeout(timer);
             }
           }
         } finally {

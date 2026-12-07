@@ -616,14 +616,47 @@ export const api = {
   }),
 
   // AI Assistant (Gemini Flash & Ingestion Terrain)
-  askAssistant: (data: { message: string; history?: any[]; missionId?: string }) => fetchJSON<{
+  askAssistant: async (data: { message: string; history?: any[]; missionId?: string }): Promise<{
+    kind?: 'error';
+    status?: number;
+    error?: string;
+    retryable?: boolean;
     reply: string;
-    model: string;
+    model?: string;
     hasKey: boolean;
-  }>('/assistant/chat', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  }),
+  }> => {
+    const res = await fetch(`${BASE_URL}/assistant/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    const rawText = await res.text();
+    let parsed: any = null;
+    if (contentType.includes('application/json') || rawText.trim().startsWith('{')) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      console.error('[askAssistant] Réponse non-JSON reçue', {
+        status: res.status,
+        contentType,
+        snippet: rawText.slice(0, 200),
+      });
+      throw new Error(
+        res.status >= 500
+          ? `Le serveur IA a renvoyé une réponse invalide (HTTP ${res.status}). Cliquez sur Réessayer.`
+          : `Réponse inattendue du serveur (HTTP ${res.status}).`
+      );
+    }
+    if (!res.ok) {
+      throw new Error(parsed.error || parsed.message || `Erreur HTTP ${res.status}`);
+    }
+    return parsed;
+  },
   ingestDocument: async (formData: FormData) => {
     const res = await fetch('/api/assistant/ingest', {
       method: 'POST',

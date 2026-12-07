@@ -1,7 +1,7 @@
 {
   "name": "VP EXPERTISE",
   "description": "Cabinet d'Ingénierie Mécanique & Matériels Ferroviaires — Valentine Pécheux : suivi des missions d'expertise ferroviaire, temps, frais, facturation et comptabilité.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

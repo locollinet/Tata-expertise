@@ -62,6 +62,9 @@ interface Message {
   timestamp: string;
   model?: string;
   hasKey?: boolean;
+  isError?: boolean;
+  retryable?: boolean;
+  retryPrompt?: string;
   attachedFile?: { name: string; size: number; url?: string };
   actionCard?: ActionCardData;
   actionCards?: ActionCardData[];
@@ -415,6 +418,23 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
               text: m.text,
             })),
           });
+          if (chatRes.kind === 'error') {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `err-${Date.now()}`,
+                sender: 'assistant',
+                text: chatRes.error || chatRes.reply || "Erreur de communication avec Gemini.",
+                timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                model: chatRes.status ? `Gemini ${chatRes.status}` : undefined,
+                hasKey: chatRes.hasKey,
+                isError: true,
+                retryable: chatRes.retryable !== false,
+                retryPrompt: chatQuery,
+              },
+            ]);
+            return;
+          }
           const assistantMsg: Message = {
             id: `a-${Date.now()}`,
             sender: 'assistant',
@@ -494,6 +514,24 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
           })),
         });
 
+        if (res.kind === 'error') {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `err-${Date.now()}`,
+              sender: 'assistant',
+              text: res.error || res.reply || "Erreur de communication avec Gemini.",
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              model: res.status ? `Gemini ${res.status}` : undefined,
+              hasKey: res.hasKey,
+              isError: true,
+              retryable: res.retryable !== false,
+              retryPrompt: query,
+            },
+          ]);
+          return;
+        }
+
         const assistantMsg: Message = {
           id: `a-${Date.now()}`,
           sender: 'assistant',
@@ -511,8 +549,11 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         {
           id: `err-${Date.now()}`,
           sender: 'assistant',
-          text: `⚠️ Erreur : ${err.message || "Impossible de contacter l'assistant."}`,
+          text: err.message || "Impossible de contacter l'assistant.",
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          isError: true,
+          retryable: true,
+          retryPrompt: !fileToUpload && query ? query : undefined,
         },
       ]);
     } finally {
@@ -1114,6 +1155,8 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                   className={`max-w-[95%] sm:max-w-[90%] rounded-2xl px-4 py-3 shadow-xs ${
                     isUser
                       ? 'bg-[#0f3854] text-white rounded-br-xs'
+                      : m.isError
+                      ? 'bg-rose-50 border border-rose-200 text-rose-900 rounded-bl-xs'
                       : 'bg-white border border-slate-200 text-slate-800 rounded-bl-xs'
                   }`}
                 >
@@ -1140,6 +1183,26 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
 
                   {isUser ? (
                     <p className="text-sm whitespace-pre-wrap">{m.text}</p>
+                  ) : m.isError ? (
+                    <div className="space-y-2.5 text-sm">
+                      <div className="flex items-start space-x-2">
+                        <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <p className="text-xs sm:text-sm text-rose-900 leading-relaxed whitespace-pre-wrap">{m.text}</p>
+                      </div>
+                      {m.retryPrompt && m.retryable !== false && (
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => void handleSend(m.retryPrompt)}
+                            className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-semibold transition-colors cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Réessayer</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   ) : (
                     <>
                       {renderFormattedText(m.text)}
