@@ -9,6 +9,8 @@ import { GoogleGenAI, ThinkingLevel, createPartFromUri } from '@google/genai';
 import { buildRoccoCompactSnapshot } from './roccoSnapshot.ts';
 import { generateInvoiceDocx, generateReportDocx, generateDeliverableDocx, buildDeliverableDefaults, getDeliverableTypeLabel } from './docx.ts';
 import { generateMonthlyComptaWorkbook } from './excel.ts';
+import { extractReadableDocumentText, extractTextFromDocxBuffer } from './docxExtract.ts';
+import { registerAiFieldRoutes } from './aiFieldRoutes.ts';
 import type { Invoice, InvoiceLine, ReportDraft, Attendee, Photo, DamageLine, DeliverableType, DeliverableRequestPayload } from '../shared/types.ts';
 import { parseGuaranteeTypes } from '../shared/types.ts';
 import { BASE_VALENTINE_FOLDERS, JUDICIAL_VALENTINE_FOLDERS, VALENTINE_FOLDERS, resolveValentineExportFolder } from '../shared/folderMapping.ts';
@@ -304,6 +306,18 @@ function parseJsonSafe<T>(val: any, fallback: T): T {
   }
 }
 
+registerAiFieldRoutes(apiRouter, {
+  upload,
+  uploadsDir,
+  createGeminiClient,
+  getCandidateGeminiModels,
+  applyGeminiThinkingConfig,
+  formatRoccoGeminiError,
+  pickPrimaryGeminiError,
+  getGeminiStatusCode,
+  parseJsonSafe,
+});
+
 // ---------------- DASHBOARD / AUJOURD'HUI ----------------
 apiRouter.get('/dashboard', (_req, res) => {
   seedData();
@@ -530,6 +544,88 @@ apiRouter.get('/dashboard', (_req, res) => {
       return a.days_inactive - b.days_inactive;
     });
 
+  // 9. Échéancier multi-dossiers unifié + rappels post-déplacement à facturer + boîte de réception terrain
+  const rawStructuredDeadlines = db.prepare(`
+    SELECT d.*, m.title as mission_title, m.insurance_client
+    FROM mission_deadlines d
+    JOIN missions m ON d.mission_id = m.id
+    WHERE d.status = 'a_venir' AND d.due_date != ''
+    ORDER BY d.due_date ASC, d.created_at ASC
+  `).all() as any[];
+
+  const signedDaysUntil = (isoDate: string): number => {
+    if (!isoDate || !/^\d{4}-\d{2}-\d{2}/.test(isoDate)) return 0;
+    const [y, mo, d] = isoDate.slice(0, 10).split('-').map(Number);
+    const parsed = new Date(y, mo - 1, d);
+    return Math.floor((parsed.getTime() - todayDateObj.getTime()) / (1000 * 60 * 60 * 24));
+  };
+
+  const deadlineMissionDateKeys = new Set<string>(
+    rawStructuredDeadlines.map((d) => `${d.mission_id}|${d.due_date}`)
+  );
+
+  const upcomingDeadlinesMerged: any[] = rawStructuredDeadlines.map((d) => ({
+    ...d,
+    days_until: signedDaysUntil(d.due_date),
+  }));
+
+  // Inclure aussi les éventuelles next_deadline héritées qui n'ont pas encore de ligne mission_deadlines
+  for (const m of missions) {
+    if (m.next_deadline && /^\d{4}-\d{2}-\d{2}/.test(String(m.next_deadline))) {
+      const iso = String(m.next_deadline).slice(0, 10);
+      if (!deadlineMissionDateKeys.has(`${m.id}|${iso}`)) {
+        upcomingDeadlinesMerged.push({
+          id: `legacy-dl-${m.id}`,
+          mission_id: m.id,
+          mission_code: m.code,
+          mission_title: m.title,
+          insurance_client: m.insurance_client || '',
+          due_date: iso,
+          label: m.next_action || 'Échéance dossier',
+          type: 'autre',
+          status: 'a_venir',
+          source: 'manual',
+          created_at: m.created_at,
+          days_until: signedDaysUntil(iso),
+        });
+      }
+    }
+  }
+  upcomingDeadlinesMerged.sort((a, b) => a.due_date.localeCompare(b.due_date));
+
+  // Rappels de facturation après un déplacement passé dans les 21 derniers jours
+  const pastTravelDeadlines = db.prepare(`
+    SELECT d.id, d.mission_id, d.mission_code, d.due_date, d.label, m.title as mission_title
+    FROM mission_deadlines d
+    JOIN missions m ON d.mission_id = m.id
+    WHERE d.type = 'deplacement' AND d.status != 'annule' AND d.due_date <= ? AND d.due_date >= date(?, '-21 days')
+    ORDER BY d.due_date DESC
+  `).all(todayIsoStr, todayIsoStr) as any[];
+
+  const postTravelReminders: any[] = [];
+  const seenTravelMission = new Set<string>();
+  for (const tr of pastTravelDeadlines) {
+    if (seenTravelMission.has(tr.mission_id)) continue;
+    const stats = getMissionUnbilledStats(tr.mission_id);
+    const hasInvoiceSinceTravel = Boolean(stats.last_invoice_date && stats.last_invoice_date >= tr.due_date);
+    if (stats.total_unbilled_ht > 0 || !hasInvoiceSinceTravel) {
+      seenTravelMission.add(tr.mission_id);
+      postTravelReminders.push({
+        id: tr.id,
+        mission_id: tr.mission_id,
+        mission_code: tr.mission_code,
+        mission_title: tr.mission_title,
+        due_date: tr.due_date,
+        label: tr.label,
+        unbilled_ht: Math.round((stats.total_unbilled_ht || 0) * 100) / 100,
+      });
+    }
+  }
+
+  const inboxFieldNotesCount = (
+    db.prepare("SELECT COUNT(*) as c FROM field_notes WHERE mission_id IS NULL OR mission_id = ''").get() as { c: number }
+  ).c;
+
   res.json({
     urgent_actions: urgentActions,
     total_unbilled_ht: Math.round(totalUnbilledHT * 100) / 100,
@@ -546,6 +642,9 @@ apiRouter.get('/dashboard', (_req, res) => {
     unpaid_total_ttc: unpaidTotalTTC,
     dormant_missions: dormantAll.slice(0, 6),
     dormant_missions_count: dormantAll.length,
+    upcoming_deadlines: upcomingDeadlinesMerged,
+    post_travel_billing_reminders: postTravelReminders,
+    inbox_field_notes_count: inboxFieldNotesCount,
   });
 });
 
@@ -933,11 +1032,20 @@ apiRouter.get('/missions/:id', (req, res) => {
   const communications = db.prepare('SELECT * FROM communications WHERE mission_id = ? ORDER BY date DESC').all(mission.id);
   const travels = db.prepare('SELECT * FROM travel_orders WHERE mission_id = ? ORDER BY start_date DESC').all(mission.id) as any[];
   const lrar = db.prepare('SELECT * FROM registered_mails WHERE mission_id = ? ORDER BY created_at DESC').all(mission.id);
+  const rawFieldNotes = db.prepare('SELECT * FROM field_notes WHERE mission_id = ? ORDER BY visit_date DESC, created_at DESC').all(mission.id) as any[];
+  const field_notes = rawFieldNotes.map((fn) => ({
+    ...fn,
+    tags: parseJsonSafe<string[]>(fn.tags, []),
+    inbox_photos: parseJsonSafe<any[]>(fn.inbox_photos_json, []),
+    photos: (photos as any[]).filter((p) => p.field_note_id === fn.id),
+  }));
+  const deadlines = db.prepare('SELECT * FROM mission_deadlines WHERE mission_id = ? ORDER BY due_date ASC, created_at ASC').all(mission.id);
 
   res.json({
     ...mission,
     guarantee_type: mission.guarantee_type || 'RC',
     assigned_to: mission.assigned_to || 'Valentine',
+    memo_notes: mission.memo_notes || '',
     is_judicial: Boolean(mission.is_judicial || mission.court_reference || mission.judicial_expert),
     adverse_parties: parseJsonSafe<any[]>(mission.adverse_parties, []),
     stake_history: parseJsonSafe<any[]>(mission.stake_history, []),
@@ -961,6 +1069,8 @@ apiRouter.get('/missions/:id', (req, res) => {
     communications,
     travels: travels.map(t => ({ ...t, checklist: parseJsonSafe(t.checklist, []) })),
     registered_mails: lrar,
+    field_notes,
+    deadlines,
   });
 });
 
@@ -1052,7 +1162,7 @@ apiRouter.put('/missions/:id', (req, res) => {
           description = ?, preliminary_analysis = ?, pv_dommages_date = ?, expertise_operations = ?,
           current_step = ?, next_action = ?, next_deadline = ?, billing_contact_name = ?,
           billing_address = ?, custom_hourly_rate = ?, custom_travel_rate = ?, custom_km_rate = ?,
-          custom_billing_threshold = ?, custom_vat_rate = ?, updated_at = datetime('now')
+          custom_billing_threshold = ?, custom_vat_rate = ?, memo_notes = ?, updated_at = datetime('now')
         WHERE id = ?
       `).run(
         resolvedCode,
@@ -1095,6 +1205,7 @@ apiRouter.put('/missions/:id', (req, res) => {
         m.custom_km_rate ?? existing.custom_km_rate,
         m.custom_billing_threshold ?? existing.custom_billing_threshold,
         m.custom_vat_rate ?? existing.custom_vat_rate,
+        m.memo_notes !== undefined ? m.memo_notes : (existing.memo_notes || ''),
         existing.id
       );
 
@@ -1111,6 +1222,8 @@ apiRouter.put('/missions/:id', (req, res) => {
           'communications',
           'travel_orders',
           'registered_mails',
+          'field_notes',
+          'mission_deadlines',
         ];
         for (const tbl of missionIdLinkedTables) {
           db.prepare(`UPDATE ${tbl} SET mission_code = ? WHERE mission_id = ?`).run(resolvedCode, existing.id);
@@ -2172,7 +2285,7 @@ apiRouter.get('/missions/:id/report-docx', (req, res) => {
 
 // ---------------- PHOTOS & TERRAIN ----------------
 apiRouter.post('/photos', upload.single('photo'), (req, res) => {
-  const { mission_id, caption = '' } = req.body;
+  const { mission_id, caption = '', photo_group = '', field_note_id = '', sub_section = 'terrain' } = req.body;
   if (!mission_id || !req.file) {
     return res.status(400).json({ error: "Mission et fichier image requis" });
   }
@@ -2181,22 +2294,31 @@ apiRouter.post('/photos', upload.single('photo'), (req, res) => {
   const id = `photo-${uuidv4().slice(0, 8)}`;
 
   db.prepare(`
-    INSERT INTO photos (id, mission_id, filename, original_name, caption, order_index, is_selected_for_report)
-    VALUES (?, ?, ?, ?, ?, ?, 1)
-  `).run(id, mission_id, req.file.filename, req.file.originalname, caption || req.file.originalname, count.c);
+    INSERT INTO photos (id, mission_id, filename, original_name, caption, order_index, sub_section, photo_group, field_note_id, is_selected_for_report)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+  `).run(id, mission_id, req.file.filename, req.file.originalname, caption || req.file.originalname, count.c, sub_section || 'terrain', String(photo_group || '').trim(), String(field_note_id || '').trim());
 
-  res.json({ id, filename: req.file.filename, message: "Photo ajoutée avec succès" });
+  res.json({ id, filename: req.file.filename, original_name: req.file.originalname, photo_group: String(photo_group || '').trim(), field_note_id: String(field_note_id || '').trim(), message: "Photo ajoutée avec succès" });
 });
 
 apiRouter.put('/photos/:id', (req, res) => {
-  const { caption, order_index, is_selected_for_report } = req.body;
+  const { caption, order_index, is_selected_for_report, photo_group, field_note_id } = req.body;
   db.prepare(`
     UPDATE photos SET
       caption = COALESCE(?, caption),
       order_index = COALESCE(?, order_index),
-      is_selected_for_report = COALESCE(?, is_selected_for_report)
+      is_selected_for_report = COALESCE(?, is_selected_for_report),
+      photo_group = COALESCE(?, photo_group),
+      field_note_id = COALESCE(?, field_note_id)
     WHERE id = ?
-  `).run(caption, order_index, is_selected_for_report !== undefined ? (is_selected_for_report ? 1 : 0) : null, req.params.id);
+  `).run(
+    caption !== undefined ? caption : null,
+    order_index !== undefined ? order_index : null,
+    is_selected_for_report !== undefined ? (is_selected_for_report ? 1 : 0) : null,
+    photo_group !== undefined ? String(photo_group || '').trim() : null,
+    field_note_id !== undefined ? String(field_note_id || '').trim() : null,
+    req.params.id
+  );
 
   res.json({ message: "Photo mise à jour" });
 });
@@ -4480,6 +4602,23 @@ apiRouter.post('/assistant/chat', upload.single('file'), async (req, res) => {
       const smPhotosCount = smDocs.filter((d: any) => d.category === 'photo' || String(d.mime_type || '').startsWith('image/')).length;
       const smAtt = db.prepare("SELECT name, organization, role FROM attendees WHERE mission_id = ?").all(sm.id) as any[];
       const advList = parseJsonSafe<any[]>(sm.adverse_parties, []);
+      const smFieldNotes = db.prepare("SELECT visit_date, location, title, raw_text, cleaned_text FROM field_notes WHERE mission_id = ? ORDER BY visit_date DESC LIMIT 10").all(sm.id) as any[];
+      const smPhotos = db.prepare("SELECT id, original_name, caption, photo_group, is_selected_for_report FROM photos WHERE mission_id = ? ORDER BY order_index ASC LIMIT 30").all(sm.id) as any[];
+      const smDeadlines = db.prepare("SELECT due_date, type, label, status FROM mission_deadlines WHERE mission_id = ? ORDER BY due_date ASC LIMIT 20").all(sm.id) as any[];
+
+      const docxSnippets: string[] = [];
+      const docxCandidates = smDocs.filter((d: any) => String(d.original_name || '').toLowerCase().endsWith('.docx')).slice(-2);
+      for (const dd of docxCandidates) {
+        const rawDoc = db.prepare("SELECT filename FROM documents WHERE mission_id = ? AND original_name = ? LIMIT 1").get(sm.id, dd.original_name) as any;
+        const safeD = rawDoc?.filename ? sanitizeUploadBasename(rawDoc.filename) : '';
+        const dPath = safeD ? path.join(uploadsDir, safeD) : '';
+        if (dPath && fs.existsSync(dPath)) {
+          try {
+            const txt = await extractTextFromDocxBuffer(fs.readFileSync(dPath));
+            if (txt) docxSnippets.push(`  * ${dd.original_name} :\n    ${txt.slice(0, 4000).replace(/\n/g, '\n    ')}`);
+          } catch {}
+        }
+      }
 
       focusMissionDetails = { mission: sm, invoices: smInvs, activities: smActs, expenses: smExps, draft: smDraft, docs: smDocs, attendees: smAtt, adverse: advList };
 
@@ -4488,15 +4627,20 @@ apiRouter.post('/assistant/chat', upload.single('file'), async (req, res) => {
 - Statut : ${sm.status} | Judiciaire : ${sm.is_judicial ? 'Oui' : 'Non'} | Réception : ${sm.reception_date || 'N/A'} | Réf. : ${sm.case_reference || 'N/A'}
 - Mandant : ${sm.insurance_client || 'N/A'} | Assuré : ${sm.insured_party || 'N/A'} | Avocat : ${sm.client_lawyer || 'N/A'} | Enjeu : ${sm.stake_amount ? `${formatEurFr(sm.stake_amount)} €` : 'N/A'}
 - Déjà facturé : ${formatEurFr(sm.total_billed_ht)} € HT (${sm.invoices_count} fact.) | À facturer : ${formatEurFr(sm.total_unbilled_ht)} € HT (${sm.unbilled_hours} h) | Seuil : ${sm.custom_billing_threshold || 3500} € HT
-- Échéance : ${sm.next_deadline || 'Aucune'} — ${sm.next_action || 'Aucune'}
-- Pièces & Photos : ${smPhotosCount} photo(s) terrain enregistrée(s) | ${smDocs.length} document(s)/pièce(s) au total
+- Pense-bête dossier : ${sm.memo_notes ? String(sm.memo_notes).slice(0, 1200) : 'Aucun'}
+- Échéance principale : ${sm.next_deadline || 'Aucune'} — ${sm.next_action || 'Aucune'}
+${smDeadlines.length > 0 ? `- Échéancier détaillé (${smDeadlines.length}) :\n${smDeadlines.map((dl: any) => `  * ${dl.due_date} [${dl.type}] (${dl.status}) : ${dl.label}`).join('\n')}` : ''}
+- Pièces & Photos : ${Math.max(smPhotosCount, smPhotos.length)} photo(s) terrain | ${smDocs.length} document(s)/pièce(s) au total
 - Factures (${smInvs.length}) : ${smInvs.length > 0 ? smInvs.map((i: any) => `${i.invoice_number} (${i.date}, ${formatEurFr(i.total_ht)} € HT, ${i.status}${i.payment_date ? `, réglée ${i.payment_date}` : ''})`).join(' | ') : 'Aucune'}
 - Pointages (${smActs.length}) :
 ${smActs.length > 0 ? smActs.map((a: any) => `  * ${a.date} | ${a.category} | ${a.label} | ${a.hours}h | ${formatEurFr(a.total_ht)} € HT | ${a.status}`).join('\n') : '  Aucun'}
 - Frais (${smExps.length}) : ${smExps.length > 0 ? smExps.map((e: any) => `${e.date}: ${e.label} (${formatEurFr(e.total_ht)} € HT, ${e.status})`).join(' | ') : 'Aucun'}
 ${smAtt.length > 0 ? `- Participants (${smAtt.length}) : ${smAtt.map((a: any) => `${a.name} (${a.organization})`).join(', ')}` : ''}
+${smFieldNotes.length > 0 ? `- Notes de visite terrain (${smFieldNotes.length}) :\n${smFieldNotes.map((fn: any) => `  * ${fn.visit_date}${fn.location ? ` (${fn.location})` : ''} — ${fn.title} : ${String(fn.cleaned_text || fn.raw_text || '').slice(0, 700)}`).join('\n')}` : ''}
+${smPhotos.length > 0 ? `- Photos terrain (${smPhotos.length}) :\n${smPhotos.map((ph: any, idx: number) => `  * Photo ${idx + 1} [${ph.photo_group || 'Non classée'}] (${ph.is_selected_for_report ? 'incluse rapport' : 'hors rapport'}) : ${ph.caption || ph.original_name}`).join('\n')}` : ''}
 ${smDocs.length > 0 ? `- Détail pièces (10 premières) : ${smDocs.slice(0, 10).map((d: any) => `P${d.piece_number || '-'}: ${d.original_name} (${d.category || 'doc'})`).join(', ')}` : ''}
-${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0, 220)} | Constats=${(smDraft.section_observations || '').slice(0, 220)}` : ''}
+${docxSnippets.length > 0 ? `- Extraits Word (.docx) du dossier :\n${docxSnippets.join('\n')}` : ''}
+${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0, 500)} | Constats=${(smDraft.section_observations || '').slice(0, 800)} | Analyse=${(smDraft.section_analysis || '').slice(0, 500)}` : ''}
 `;
     }
   }
@@ -4549,8 +4693,12 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
     /\b(chiffre|ca\b|factur|impay|relanc|tva|compta|recette|depense|bilan|client|top|avoir|regl|encaisse|frais|palier|seuil)\b/i.test(normalizedQuery) ||
     mentionedYears.length > 0 ||
     mentionedInvoiceNums.length > 0;
-  const wantsDeadlinesOrMissions = /\b(echeance|delai|dire|deplacement|voyage|clotur|actif|judiciaire|combien|dossier|dossiers|mission|missions|ouvert|ouverte|cree|creee|recent|recents|recente|nouveau|nouvelle|dernier|derniere|garantie|collab|photo|piece)\b/i.test(normalizedQuery);
-  const wantsGeneral = !wantsPointages && !wantsBillingOrCompta && !wantsDeadlinesOrMissions && !focusMissionDetails;
+  const wantsDeadlinesOrMissions = /\b(echeance|delai|dire|deplacement|voyage|clotur|actif|judiciaire|combien|dossier|dossiers|mission|missions|ouvert|ouverte|cree|creee|recent|recents|recente|nouveau|nouvelle|dernier|derniere|garantie|collab|photo|piece|pense[- ]?bete|calendrier)\b/i.test(normalizedQuery);
+  const wantsDraftOrTechnical =
+    Boolean(focusMissionDetails) ||
+    chatAttachedFiles.length > 0 ||
+    /\b(redig|ecri|rapport|constat|note\s+technique|note\s+de\s+situation|clause|reserve|modele|pense[- ]?bete|check[- ]?list|essieu|bogie|chassis|longeron|tampon|attelage|piece\s+a\s+reclamer|demontage|analyser|decortiquer|style)\b/i.test(normalizedQuery);
+  const wantsGeneral = !wantsPointages && !wantsBillingOrCompta && !wantsDeadlinesOrMissions && !wantsDraftOrTechnical && !focusMissionDetails;
 
   // Distinguish actual creation timestamp (created_at) vs reception_date (<= today) vs future/typo reception dates
   const isValidNonFutureReception = (m: any) => Boolean(m.reception_date && String(m.reception_date) <= todayIso);
@@ -4623,6 +4771,18 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
   if (yearSpecificContext) dynamicFocusSections.push(yearSpecificContext.trim());
   if (specificInvoicesContext) dynamicFocusSections.push(specificInvoicesContext.trim());
   if (specificMissionContext) dynamicFocusSections.push(specificMissionContext.trim());
+  if (wantsDraftOrTechnical) {
+    const activeKnowledge = db
+      .prepare('SELECT category, title, tags, content FROM knowledge_items WHERE is_active = 1 ORDER BY category ASC, title ASC')
+      .all() as any[];
+    if (activeKnowledge.length > 0) {
+      const fullKnBlock = activeKnowledge
+        .map((k) => `### [${k.category}] ${k.title}\n${String(k.content || '')}`)
+        .join('\n\n')
+        .slice(0, 12_000);
+      dynamicFocusSections.push(`=== MÉMOIRE MÉTIER VP EXPERTISE (BIBLIOTHÈQUE COMPLÈTE) ===\n${fullKnBlock}`);
+    }
+  }
   if (matchedMissionsList.length > 0 && !focusMissionDetails) {
     dynamicFocusSections.push(
       `=== DOSSIERS CORRESPONDANT À LA RECHERCHE ===\n` +
@@ -4703,7 +4863,8 @@ STYLE DE RÉPONSE OBLIGATOIRE :
 - **Court, direct, précis, facile à lire en 5 secondes.** (Si un document technique / PDF est joint et qu'on te demande de le décortiquer ou l'expliquer, donne une analyse structurée, claire et directement exploitable sans blabla d'introduction.)
 - **Zéro bavardage** : pas de formule d'introduction longue (*"Avec grand plaisir..."*, *"Je suis ravi..."*) ni de paragraphe de conclusion inutile.
 - Utilise un **tableau Markdown** propre pour les listes/tableaux, ou **3 à 5 puces courtes** avec les chiffres en gras.
-- Appuie-toi STRICTEMENT sur la base temps réel ci-dessous, les éventuels focus joints ET les **documents/PDF/images joints directement dans la conversation**, sans jamais rien inventer.
+- Appuie-toi STRICTEMENT sur la base temps réel ci-dessous, la **Bibliothèque métier VP Expertise** (penses-bêtes, clauses de réserves, modèles de rédaction), les éventuels focus joints (notes terrain, photos légendées/groupées, échéances) ET les **documents/PDF/Word/images joints directement dans la conversation**, sans jamais rien inventer.
+- En matière technique/rédactionnelle : adopte le ton sobre, rigoureux et factuel de Valentine Pécheux (sépare strictement faits constatés, dires attribués et points à vérifier ; n'invente jamais une cause ou responsabilité ; cite les renvois [Photo N] ou [Pièce n°X] disponibles).
 - Si un ou plusieurs documents (PDF, image, fichier texte) sont joints au message, **lis-les intégralement** et réponds directement à partir de leur contenu réel (même si l'onglet Pièces/Documents du dossier affiche 0 pièce enregistrée en base — le fichier est bien joint dans ce message).
 - Si elle demande son **dernier dossier ouvert / créé / le plus récent** : réponds d'abord avec le dossier le plus récent à la date du jour (${todayIso}) en distinguant clairement la **date de réception/ouverture** (\`reception\`, <= ${todayIso}) et la **date de création dans l'app** (\`creation\`). Ne cite PAS un dossier dont la date de réception est dans le futur (> ${todayIso}) comme « le plus récent » (signale-le au maximum en 1 ligne comme date future à vérifier).
 - Si elle demande son **tableau de pointage global** (sans viser un seul dossier), donne un **tableau par dossier** des 15 à 20 dossiers les plus récents ou prioritaires avec les colonnes exactes : \`| Dossier | Dernier pointage | Heures | Détail par nature | Montant HT |\` (en recopiant fidèlement le détail par nature : Exp, Trajet, Visio, Assuré, Rédac, Étude et éventuels frais) + la ligne **Total général exact** de la section \`SYNTHESE POINTAGES NON FACTURES PAR DOSSIER\`, et mentionne en 1 ligne l'onglet **Pointages** pour le détail complet.
@@ -4750,8 +4911,12 @@ ${roccoSnapshot}`;
           mediaParts.push(prepared.part);
           mediaCleanups.push(prepared.cleanup);
         } else {
-          const textContent = buf.toString('utf-8').slice(0, 120_000);
-          attachedTextSnippets.push(`--- Contenu du fichier ${att.original_name} ---\n${textContent}`);
+          const extracted = await extractReadableDocumentText(buf, att.original_name, att.mime_type);
+          if (extracted.kind !== 'binary' && extracted.text) {
+            attachedTextSnippets.push(`--- Contenu extrait du fichier ${att.original_name} (${extracted.kind === 'docx' ? 'Word .docx' : 'texte'}) ---\n${extracted.text}`);
+          } else {
+            attachedTextSnippets.push(`--- Fichier ${att.original_name} : format binaire non lisible directement (convertir en .docx, PDF ou image pour lecture complète) ---`);
+          }
         }
       } catch (prepErr: any) {
         console.warn(`[Rocco /assistant/chat] Préparation pièce jointe ${att.original_name} échouée :`, prepErr?.message || prepErr);
@@ -5072,6 +5237,9 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
       const fileBuffer = file ? fs.readFileSync(file.path) : null;
       const isRealPdf = Boolean(fileBuffer && fileBuffer.length >= 4 && fileBuffer.subarray(0, 4).toString() === '%PDF');
       const isBinaryMedia = Boolean(file && (isAudio || isRealPdf || isImage));
+      const extractedDocText = !isBinaryMedia && file && fileBuffer
+        ? await extractReadableDocumentText(fileBuffer, file.originalname, file.mimetype)
+        : null;
 
       let mimeType = (file?.mimetype || 'text/plain').split(';')[0].trim().toLowerCase();
       if (file && isAudio) {
@@ -5097,7 +5265,7 @@ Tous les dossiers actifs (${promptMissions.length}) :
 ${promptMissions.map(m => `- [${m.code}] (${m.id}) ${String(m.title || '').slice(0, 55)} | ${m.insurance_client || ''}${m.insured_party ? ` / ${m.insured_party}` : ''}`).join('\n')}
 
 Consigne de Valentine : "${instruction || 'Écoute attentivement cet enregistrement audio ou analyse ce fichier.'}"
-Fichier : "${file ? file.originalname : 'Saisie textuelle directe'}" (${!file ? 'Texte' : (isAudio ? 'Note vocale audio' : (isImage ? 'Image' : 'Document PDF'))})
+Fichier : "${file ? file.originalname : 'Saisie textuelle directe'}" (${!file ? 'Texte' : (isAudio ? 'Note vocale audio' : (isImage ? 'Image' : (extractedDocText?.kind === 'docx' ? 'Document Word (.docx)' : 'Document PDF')))})
 
 RÈGLE N°1 — QUESTION / ANALYSE DE DOCUMENT vs ACTION À ENREGISTRER (CRITIQUE) :
 - Pour un audio, commence TOUJOURS par transcrire fidèlement mot pour mot ce que Valentine dit dans "transcript".
@@ -5180,9 +5348,12 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
           console.warn('[Ingest] Préparation média ignorée :', lastModelError);
         }
       } else if (file && fileBuffer) {
+        const readableBody = extractedDocText && extractedDocText.kind !== 'binary' && extractedDocText.text
+          ? extractedDocText.text
+          : '[Format binaire non lisible directement — utiliser PDF, .docx ou image]';
         parts = [
           {
-            text: `${systemPrompt}\n\n=== CONTENU DU FICHIER FOURNI ===\n${fileBuffer.toString('utf-8')}`,
+            text: `${systemPrompt}\n\n=== CONTENU DU FICHIER FOURNI (${file.originalname}) ===\n${readableBody}`,
           },
         ];
       } else {
@@ -6240,6 +6411,17 @@ apiRouter.get('/sync/export-state', (_req, res) => {
       documents: db.prepare('SELECT * FROM documents').all(),
       photos: db.prepare('SELECT * FROM photos').all(),
       client_directory: db.prepare('SELECT * FROM client_directory ORDER BY name ASC').all(),
+      field_notes: (db.prepare('SELECT * FROM field_notes ORDER BY visit_date DESC, created_at DESC').all() as any[]).map((fn) => ({
+        ...fn,
+        tags: parseJsonSafe<string[]>(fn.tags, []),
+        inbox_photos: parseJsonSafe<any[]>(fn.inbox_photos_json, []),
+      })),
+      mission_deadlines: db.prepare('SELECT * FROM mission_deadlines ORDER BY due_date ASC, created_at ASC').all(),
+      knowledge_items: (db.prepare('SELECT * FROM knowledge_items ORDER BY category ASC, title ASC').all() as any[]).map((k) => ({
+        ...k,
+        tags: parseJsonSafe<string[]>(k.tags, []),
+        is_active: Boolean(k.is_active),
+      })),
     });
   } catch (err: any) {
     console.error('[Export State Error]:', err);
@@ -6263,7 +6445,7 @@ apiRouter.post('/sync/import-state', (req, res) => {
         description, preliminary_analysis, pv_dommages_date, expertise_operations,
         current_step, next_action, next_deadline, billing_contact_name, billing_address,
         custom_hourly_rate, custom_travel_rate, custom_km_rate, custom_billing_threshold, custom_vat_rate,
-        created_at, updated_at
+        memo_notes, created_at, updated_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
@@ -6272,7 +6454,7 @@ apiRouter.post('/sync/import-state', (req, res) => {
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
-        COALESCE(?, datetime('now')), COALESCE(?, datetime('now'))
+        ?, COALESCE(?, datetime('now')), COALESCE(?, datetime('now'))
       )
     `);
 
@@ -6386,8 +6568,8 @@ apiRouter.post('/sync/import-state', (req, res) => {
     const insertPhoto = db.prepare(`
       INSERT INTO photos (
         id, mission_id, filename, original_name, caption, taken_at,
-        order_index, piece_number, sub_section, is_selected_for_report
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        order_index, piece_number, sub_section, photo_group, field_note_id, is_selected_for_report
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const insertClientDirectory = db.prepare(`
@@ -6396,15 +6578,36 @@ apiRouter.post('/sync/import-state', (req, res) => {
       ) VALUES (?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
     `);
 
+    const insertFieldNote = db.prepare(`
+      INSERT INTO field_notes (
+        id, mission_id, mission_code, title, visit_date, location, raw_text, cleaned_text, tags, inbox_photos_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), COALESCE(?, datetime('now')))
+    `);
+
+    const insertMissionDeadline = db.prepare(`
+      INSERT INTO mission_deadlines (
+        id, mission_id, mission_code, due_date, label, type, status, source, source_excerpt, notes, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), COALESCE(?, datetime('now')))
+    `);
+
+    const insertKnowledgeItem = db.prepare(`
+      INSERT INTO knowledge_items (
+        id, category, title, tags, content, source_filename, is_active, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), COALESCE(?, datetime('now')))
+    `);
+
     const tx = db.transaction(() => {
       const clearTables = [
         'invoice_lines', 'credit_notes', 'activities', 'expenses', 'invoices',
         'accounting_entries', 'report_drafts', 'damage_lines', 'issued_reports',
         'attendees', 'photos', 'documents', 'communications', 'travel_orders',
-        'registered_mails', 'missions',
+        'registered_mails', 'field_notes', 'mission_deadlines', 'missions',
       ];
       for (const tbl of clearTables) {
         db.prepare(`DELETE FROM ${tbl}`).run();
+      }
+      if (Array.isArray(payload.knowledge_items) && payload.knowledge_items.length > 0) {
+        db.prepare('DELETE FROM knowledge_items').run();
       }
       if (Array.isArray(payload.recurring_expenses) && payload.recurring_expenses.length > 0) {
         db.prepare('DELETE FROM recurring_expenses').run();
@@ -6433,7 +6636,7 @@ apiRouter.post('/sync/import-state', (req, res) => {
           m.billing_contact_name || '', m.billing_address || '',
           m.custom_hourly_rate ?? 190, m.custom_travel_rate ?? 135, m.custom_km_rate ?? 0.95,
           m.custom_billing_threshold ?? 3500, m.custom_vat_rate ?? 0.20,
-          m.created_at || null, m.updated_at || null
+          m.memo_notes || '', m.created_at || null, m.updated_at || null
         );
       }
 
@@ -6618,7 +6821,61 @@ apiRouter.post('/sync/import-state', (req, res) => {
           ph.id, ph.mission_id, ph.filename || '', ph.original_name || '',
           ph.caption || '', ph.taken_at ?? null, ph.order_index ?? 0,
           ph.piece_number ?? null, ph.sub_section || 'terrain',
+          ph.photo_group || '', ph.field_note_id || '',
           ph.is_selected_for_report ? 1 : 0
+        );
+      }
+
+      for (const fn of payload.field_notes || []) {
+        const resolvedMissionId = fn.mission_id && validMissionIds.has(fn.mission_id) ? fn.mission_id : null;
+        if (fn.mission_id && !resolvedMissionId) continue;
+        insertFieldNote.run(
+          fn.id,
+          resolvedMissionId,
+          fn.mission_code || '',
+          fn.title || 'Note de visite',
+          fn.visit_date || new Date().toISOString().slice(0, 10),
+          fn.location || '',
+          fn.raw_text || '',
+          fn.cleaned_text || '',
+          typeof fn.tags === 'string' ? fn.tags : JSON.stringify(fn.tags || []),
+          typeof fn.inbox_photos_json === 'string'
+            ? fn.inbox_photos_json
+            : JSON.stringify(fn.inbox_photos || []),
+          fn.created_at || null,
+          fn.updated_at || null
+        );
+      }
+
+      for (const dl of payload.mission_deadlines || []) {
+        if (!validMissionIds.has(dl.mission_id)) continue;
+        insertMissionDeadline.run(
+          dl.id,
+          dl.mission_id,
+          dl.mission_code || '',
+          dl.due_date || '',
+          dl.label || '',
+          dl.type || 'autre',
+          dl.status || 'a_venir',
+          dl.source || 'manual',
+          dl.source_excerpt || '',
+          dl.notes || '',
+          dl.created_at || null,
+          dl.updated_at || null
+        );
+      }
+
+      for (const kn of payload.knowledge_items || []) {
+        insertKnowledgeItem.run(
+          kn.id,
+          kn.category || 'pense_bete',
+          kn.title || 'Fiche métier',
+          typeof kn.tags === 'string' ? kn.tags : JSON.stringify(kn.tags || []),
+          kn.content || '',
+          kn.source_filename || '',
+          kn.is_active === false || kn.is_active === 0 ? 0 : 1,
+          kn.created_at || null,
+          kn.updated_at || null
         );
       }
 

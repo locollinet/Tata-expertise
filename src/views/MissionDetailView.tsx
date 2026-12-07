@@ -41,6 +41,10 @@ import {
 import { CloudFileAnchor, CloudMediaImg, useResolvedUploadUrl } from '../components/CloudFileLink.js';
 import { uploadFileToCloudStorage, restoreMissingUploadsToServer } from '../utils/storageSync.js';
 import { scheduleAutoSyncToFirestore, flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
+import { compressPhotoForUpload } from '../utils/imageCompression.js';
+import { SmartMemoDeadlinesCard } from '../components/SmartMemoDeadlinesCard.js';
+import { FieldNotesPanel } from '../components/FieldNotesPanel.js';
+import { ReportAIStudioPanel } from '../components/ReportAIStudioPanel.js';
 
 interface MissionDetailViewProps {
   missionId: string;
@@ -662,8 +666,13 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
       if (docGroupLabel.trim()) formData.append('document_group_label', docGroupLabel.trim());
       if (docSourceOrigin.trim()) formData.append('source_origin', docSourceOrigin.trim());
 
+      const preparedFiles: File[] = [];
       for (let i = 0; i < files.length; i++) {
-        formData.append('files', files[i]);
+        const rawF = files[i];
+        const isImg = rawF.type.startsWith('image/') || /\.(jpe?g|png|webp|heic)$/i.test(rawF.name);
+        const f = isImg ? await compressPhotoForUpload(rawF) : rawF;
+        preparedFiles.push(f);
+        formData.append('files', f, f.name);
       }
 
       const res = await fetch(`/api/missions/${mission.id}/documents`, {
@@ -678,8 +687,8 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
       const createdDocs: MissionDocument[] = result.documents || [];
 
       const defaultVoletFolder = VOLET_TO_MAC_FOLDER[targetVolet] || VALENTINE_FOLDERS.rci_photos;
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
+      for (let i = 0; i < preparedFiles.length; i++) {
+        const f = preparedFiles[i];
         const created = createdDocs[i];
         const pieceNum = created?.piece_number;
         const prefix = pieceNum ? `Piece_${String(pieceNum).padStart(2, '0')}_` : '';
@@ -2156,6 +2165,15 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                 </form>
               )}
 
+              {/* PENSE-BÊTE INTELLIGENT & ÉCHÉANCIER DU DOSSIER */}
+              <SmartMemoDeadlinesCard
+                mission={mission}
+                onDataChanged={async () => {
+                  await loadData();
+                  onDataChanged?.();
+                }}
+              />
+
               {/* FICHE DE GARDE COMPLÈTE — SYNTHESIS TABLE (Fidèle à Expertise File Register_2026) */}
               <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-5 space-y-4">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -3605,6 +3623,15 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
              ===================================================================== */}
           {activeVolet === 'constatations' && (
             <div className="space-y-5">
+              {/* CARNET DE VISITES TERRAIN + MULTI-PHOTOS + VISION IA */}
+              <FieldNotesPanel
+                mission={mission}
+                onDataChanged={async () => {
+                  await loadData();
+                  onDataChanged?.();
+                }}
+              />
+
               <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-6 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
@@ -4853,6 +4880,31 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
              ===================================================================== */}
           {activeVolet === 'rapports' && (
             <div className="space-y-5">
+              {/* STUDIO IA DE CO-RÉDACTION VP EXPERTISE */}
+              <ReportAIStudioPanel
+                mission={mission}
+                activeDeliverableType={delivType}
+                onApplyToWordStudio={async (draft) => {
+                  setDelivType(draft.deliverable_type);
+                  setReportFacts(draft.section_facts);
+                  setReportObs(draft.section_observations);
+                  setReportAnalysis(draft.section_analysis);
+                  setReportConc(draft.section_conclusions);
+                  if (!delivSubject) {
+                    await loadDeliverableDefaults(draft.deliverable_type);
+                  }
+                  setDelivFactsText(draft.section_facts);
+                  setDelivObsText(draft.section_observations);
+                  setDelivAnalysisText(draft.section_analysis);
+                  setDelivConclusionText(draft.section_conclusions);
+                  showToast('Brouillon IA injecté dans le Studio Word ci-dessous !');
+                }}
+                onDataChanged={async () => {
+                  await loadData();
+                  onDataChanged?.();
+                }}
+              />
+
               {/* CARTE 1 : PRÉPARER UN COURRIER OU RAPPORT WORD (.docx) PRÊT POUR MICROSOFT WORD */}
               <div className="bg-white rounded-2xl border border-[#0f3854]/20 shadow-2xs p-6 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">

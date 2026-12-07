@@ -7,7 +7,7 @@ interface RecentMissionsBarProps {
   recentMissionIds: string[];
   pinnedMissionIds: string[];
   activeMissionId: string | null;
-  activeTab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta';
+  activeTab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta' | 'knowledge';
   onSelectMission: (mission: Mission) => void;
   onTogglePin: (missionId: string) => void;
   onOpenWeeklySheet: () => void;

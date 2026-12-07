@@ -22,6 +22,7 @@ import { Mission, Activity, ACTIVITY_CATEGORY_LABELS, ActivityCategory } from '@
 import { api } from '../api.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac, mirrorEvidenceToFirestore } from '../utils/localFolderSync.js';
 import { uploadFileToCloudStorage } from '../utils/storageSync.js';
+import { compressPhotoForUpload } from '../utils/imageCompression.js';
 import { scheduleAutoSyncToFirestore, flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 
 interface QuickAddModalProps {
@@ -945,11 +946,15 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
             ? 'Justificatif de note de frais'
             : 'Photo de constatation terrain';
 
+      const uploadFile = photoFile.type.startsWith('image/') || /\.(jpe?g|png|webp|heic)$/i.test(photoFile.name)
+        ? await compressPhotoForUpload(photoFile)
+        : photoFile;
+
       const formData = new FormData();
       formData.append('mission_id', photoMissionId);
       formData.append('caption', photoCaption.trim() || defaultCaption);
       formData.append('is_selected_for_report', photoForReport ? '1' : '0');
-      formData.append('photo', photoFile);
+      formData.append('photo', uploadFile);
 
       const res = await fetch('/api/photos', { method: 'POST', body: formData });
       if (!res.ok) {
@@ -958,8 +963,8 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
       }
       const photoJson = await res.json();
       const cloudPhotoUrl = photoJson.filename
-        ? await uploadFileToCloudStorage(photoJson.filename, photoFile, {
-            originalName: photoFile.name,
+        ? await uploadFileToCloudStorage(photoJson.filename, uploadFile, {
+            originalName: uploadFile.name,
             missionCode: mObj?.code,
           })
         : null;
@@ -967,7 +972,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
       await mirrorEvidenceToFirestore({
         missionId: photoMissionId,
         missionCode: mObj?.code || 'VP_Dossier',
-        file: photoFile,
+        file: uploadFile,
         title: photoCaption.trim() || defaultCaption,
         caption: photoCaption.trim() || defaultCaption,
         type: photoType === 'emargement' ? 'document' : 'photo',

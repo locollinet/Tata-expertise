@@ -1565,43 +1565,81 @@ export async function generateDeliverableDocx({
       }
     };
 
-    // Build 2-column borderless photo grid (4535 twips per col matching VP2026649_Constatations_V3VP.docx)
-    const gridRows: string[] = [];
-    const colWidthEmu = 2784475; // exact width from VP2026649 (~292 px)
-    for (let i = 0; i < selectedPhotos.length; i += 2) {
-      const pair = [selectedPhotos[i], selectedPhotos[i + 1]];
-      const cellsXml = pair.map((ph) => {
-        if (!ph) {
-          return `<w:tc><w:tcPr><w:tcW w:w="4535" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:pStyle w:val="VPETexte"/></w:pPr></w:p></w:tc>`;
-        }
-        const buf = resolvePhotoBufferOnDisk(ph);
-        if (!buf) {
-          return `<w:tc><w:tcPr><w:tcW w:w="4535" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:pStyle w:val="VPETexte"/><w:jc w:val="center"/></w:pPr><w:r><w:t>[Photo : ${escapeXml(ph.original_name)}]</w:t></w:r></w:p></w:tc>`;
-        }
-        const dims = readImageDimensionsPx(buf);
-        const ext = dims.ext === 'png' ? 'png' : 'jpeg';
-        ensureExtInCt(ext);
-        nextPhotoId++;
-        const rId = `rIdPhoto${nextPhotoId}`;
-        const mediaName = `photo_${nextPhotoId}.${ext}`;
-        zip.file(`word/media/${mediaName}`, buf);
-        relsXml = relsXml.replace(
-          '</Relationships>',
-          `<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${mediaName}"/></Relationships>`
-        );
-        const cy = Math.round((colWidthEmu * dims.height) / Math.max(1, dims.width));
-        const imgXml = `<w:p><w:pPr><w:pStyle w:val="VPETexte"/><w:spacing w:after="40"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:noProof/></w:rPr><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${colWidthEmu}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="${nextPhotoId}" name="${escapeXml(mediaName)}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${nextPhotoId}" name="${escapeXml(mediaName)}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}" cstate="print"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${colWidthEmu}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
-        const captionXml = isUsefulPhotoCaption(ph.caption)
-          ? `<w:p><w:pPr><w:pStyle w:val="VPETexte"/><w:spacing w:after="120"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:i/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(ph.caption)}</w:t></w:r></w:p>`
-          : `<w:p><w:pPr><w:pStyle w:val="VPETexte"/><w:spacing w:after="120"/></w:pPr></w:p>`;
-        return `<w:tc><w:tcPr><w:tcW w:w="4535" w:type="dxa"/><w:tcMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="120" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tcMar><w:vAlign w:val="top"/></w:tcPr>${imgXml}${captionXml}</w:tc>`;
-      });
-      gridRows.push(`<w:tr><w:trPr><w:jc w:val="center"/></w:trPr>${cellsXml.join('')}</w:tr>`);
+    const hasPhotoGroups = selectedPhotos.some((p) => String(p.photo_group || '').trim().length > 0);
+    const photoGroups: Array<{ groupLabel: string | null; items: Photo[] }> = [];
+    if (hasPhotoGroups) {
+      const bucketMap = new Map<string, Photo[]>();
+      for (const ph of selectedPhotos) {
+        const grp = String(ph.photo_group || '').trim() || 'Autres photographies terrain';
+        const arr = bucketMap.get(grp);
+        if (arr) arr.push(ph);
+        else bucketMap.set(grp, [ph]);
+      }
+      for (const [groupLabel, items] of bucketMap.entries()) {
+        photoGroups.push({ groupLabel, items });
+      }
+    } else {
+      photoGroups.push({ groupLabel: null, items: selectedPhotos });
     }
 
-    bodyParts.push(
-      `<w:tbl><w:tblPr><w:tblStyle w:val="Grilledutableau"/><w:tblW w:w="9070" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4535"/><w:gridCol w:w="4535"/></w:tblGrid>${gridRows.join('')}</w:tbl>`
-    );
+    const colWidthEmu = 2784475; // exact width from VP2026649 (~292 px)
+    let photoNumberSeq = 0;
+
+    for (const grp of photoGroups) {
+      if (grp.groupLabel) {
+        bodyParts.push(
+          makeReportParagraphXml(grp.groupLabel, 'VPETexte', {
+            bold: true,
+            spaceBefore: 160,
+            spaceAfter: 80,
+          })
+        );
+      }
+
+      const numberedItems = grp.items.map((ph) => {
+        photoNumberSeq++;
+        return { ph, num: photoNumberSeq };
+      });
+
+      // Build 2-column borderless photo grid (4535 twips per col matching VP2026649_Constatations_V3VP.docx)
+      const gridRows: string[] = [];
+      for (let i = 0; i < numberedItems.length; i += 2) {
+        const pair = [numberedItems[i], numberedItems[i + 1]];
+        const cellsXml = pair.map((entry) => {
+          if (!entry) {
+            return `<w:tc><w:tcPr><w:tcW w:w="4535" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:pStyle w:val="VPETexte"/></w:pPr></w:p></w:tc>`;
+          }
+          const { ph, num } = entry;
+          const buf = resolvePhotoBufferOnDisk(ph);
+          if (!buf) {
+            return `<w:tc><w:tcPr><w:tcW w:w="4535" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:pStyle w:val="VPETexte"/><w:jc w:val="center"/></w:pPr><w:r><w:t>[Photo ${num} : ${escapeXml(ph.original_name)}]</w:t></w:r></w:p></w:tc>`;
+          }
+          const dims = readImageDimensionsPx(buf);
+          const ext = dims.ext === 'png' ? 'png' : 'jpeg';
+          ensureExtInCt(ext);
+          nextPhotoId++;
+          const rId = `rIdPhoto${nextPhotoId}`;
+          const mediaName = `photo_${nextPhotoId}.${ext}`;
+          zip.file(`word/media/${mediaName}`, buf);
+          relsXml = relsXml.replace(
+            '</Relationships>',
+            `<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${mediaName}"/></Relationships>`
+          );
+          const cy = Math.round((colWidthEmu * dims.height) / Math.max(1, dims.width));
+          const imgXml = `<w:p><w:pPr><w:pStyle w:val="VPETexte"/><w:spacing w:after="40"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:noProof/></w:rPr><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${colWidthEmu}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="${nextPhotoId}" name="${escapeXml(mediaName)}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${nextPhotoId}" name="${escapeXml(mediaName)}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}" cstate="print"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${colWidthEmu}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
+          const captionLabel = isUsefulPhotoCaption(ph.caption)
+            ? `Photo ${num} — ${ph.caption}`
+            : `Photo ${num}`;
+          const captionXml = `<w:p><w:pPr><w:pStyle w:val="VPETexte"/><w:spacing w:after="120"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:i/><w:sz w:val="18"/></w:rPr><w:t>${escapeXml(captionLabel)}</w:t></w:r></w:p>`;
+          return `<w:tc><w:tcPr><w:tcW w:w="4535" w:type="dxa"/><w:tcMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="120" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tcMar><w:vAlign w:val="top"/></w:tcPr>${imgXml}${captionXml}</w:tc>`;
+        });
+        gridRows.push(`<w:tr><w:trPr><w:jc w:val="center"/></w:trPr>${cellsXml.join('')}</w:tr>`);
+      }
+
+      bodyParts.push(
+        `<w:tbl><w:tblPr><w:tblStyle w:val="Grilledutableau"/><w:tblW w:w="9070" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4535"/><w:gridCol w:w="4535"/></w:tblGrid>${gridRows.join('')}</w:tbl>`
+      );
+    }
   }
 
   // 5. ANALYSE – DISCUSSION (Espace réservé à l'experte dans Word)

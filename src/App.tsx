@@ -9,9 +9,11 @@ import { MissionDetailView } from './views/MissionDetailView.js';
 import { PointagesView } from './views/PointagesView.js';
 import { BillingView } from './views/BillingView.js';
 import { ComptaView } from './views/ComptaView.js';
+import { KnowledgeLibraryView } from './views/KnowledgeLibraryView.js';
 import { QuickAddModal } from './components/QuickAddModal.js';
 import { CreateMissionModal } from './components/CreateMissionModal.js';
 import { AIAssistantDrawer } from './components/AIAssistantDrawer.js';
+import { CaptureExpressModal } from './components/CaptureExpressModal.js';
 import { CabinetAuthGate } from './components/CabinetAuthGate.js';
 import { Mission, Activity, ActivityCategory, ACTIVITY_CATEGORY_LABELS, DashboardSummary, DossierVoletKey } from '@shared/types.js';
 import { api } from './api.js';
@@ -48,7 +50,7 @@ function getTodayLocalIso(): string {
 }
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<'today' | 'missions' | 'pointages' | 'billing' | 'compta'>('today');
+  const [activeTab, setActiveTab] = useState<'today' | 'missions' | 'pointages' | 'billing' | 'compta' | 'knowledge'>('today');
   const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
   const [selectedMissionVolet, setSelectedMissionVolet] = useState<DossierVoletKey | undefined>(undefined);
   const [sourceTab, setSourceTab] = useState<'today' | 'missions' | 'pointages' | 'billing'>('missions');
@@ -90,11 +92,12 @@ export function App() {
   // Deep linking via URL query parameters & browser Back button support
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const tab = params.get('tab') as 'today' | 'missions' | 'pointages' | 'billing' | 'compta' | null;
+    const tab = params.get('tab') as 'today' | 'missions' | 'pointages' | 'billing' | 'compta' | 'knowledge' | null;
     const missionId = params.get('mission');
     const volet = params.get('volet') as DossierVoletKey | null;
     const assistant = params.get('assistant');
-    if (tab && ['today', 'missions', 'pointages', 'billing', 'compta'].includes(tab)) {
+    const capture = params.get('capture');
+    if (tab && ['today', 'missions', 'pointages', 'billing', 'compta', 'knowledge'].includes(tab)) {
       setActiveTab(tab);
     }
     if (missionId) {
@@ -104,6 +107,9 @@ export function App() {
     }
     if (assistant === 'open' || assistant === 'true' || assistant === '1') {
       setIsAssistantOpen(true);
+    }
+    if (capture === '1' || capture === 'true') {
+      setIsCaptureExpressOpen(true);
     }
 
     const handlePopState = (e: PopStateEvent) => {
@@ -128,6 +134,7 @@ export function App() {
   const [isCreateMissionOpen, setIsCreateMissionOpen] = useState(false);
   const [createMissionInitialData, setCreateMissionInitialData] = useState<any>(null);
   const [isAssistantOpen, setIsAssistantOpen] = useState(false);
+  const [isCaptureExpressOpen, setIsCaptureExpressOpen] = useState(false);
 
   // Couche vitesse : Dossiers récents & épinglés + Palette universelle + Pointage flash (+30m / +1h)
   const [recentMissionIds, setRecentMissionIds] = useState<string[]>(() => loadStoredIdList(RECENT_MISSIONS_KEY));
@@ -472,7 +479,7 @@ export function App() {
     updateURL('billing', null);
   };
 
-  const handleTabChange = (tab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta') => {
+  const handleTabChange = (tab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta' | 'knowledge') => {
     if (tab !== 'pointages') {
       setPointagesInitialMode(undefined);
     }
@@ -531,6 +538,8 @@ export function App() {
         activeTab={activeTab}
         setActiveTab={handleTabChange}
         onOpenQuickAdd={() => handleOpenQuickAdd(activeTab === 'missions' && selectedMissionId ? selectedMissionId : undefined)}
+        onOpenCaptureExpress={() => setIsCaptureExpressOpen(true)}
+        inboxFieldNotesCount={summary?.inbox_field_notes_count || 0}
         onOpenAssistant={() => setIsAssistantOpen(true)}
         onOpenPalette={() => setIsPaletteOpen(true)}
         onCloudDataChanged={() => refreshData(false, true)}
@@ -564,6 +573,7 @@ export function App() {
             onNavigateToPointages={() => handleTabChange('pointages')}
             onNavigateToCompta={() => handleTabChange('compta')}
             onOpenCreateMission={() => setIsCreateMissionOpen(true)}
+            onOpenCaptureExpress={() => setIsCaptureExpressOpen(true)}
             onRefreshData={() => refreshData(true)}
             onFlashLogHours={handleFlashLogHours}
             flashingKey={flashingKey}
@@ -664,6 +674,10 @@ export function App() {
 
         {activeTab === 'compta' && (
           <ComptaView />
+        )}
+
+        {activeTab === 'knowledge' && (
+          <KnowledgeLibraryView onDataChanged={() => refreshData(true)} />
         )}
       </main>
 
@@ -777,6 +791,15 @@ export function App() {
           setIsCreateMissionOpen(true);
         }}
         onRefreshData={() => refreshData(true, true)}
+      />
+
+      {/* Capture Express Terrain (Mobile / PWA) */}
+      <CaptureExpressModal
+        isOpen={isCaptureExpressOpen}
+        onClose={() => setIsCaptureExpressOpen(false)}
+        missions={missions}
+        defaultMissionId={activeTab === 'missions' ? selectedMissionId : null}
+        onDataChanged={() => refreshData(true, true)}
       />
 
       {/* Quick Add Modal */}

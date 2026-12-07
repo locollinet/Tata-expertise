@@ -410,10 +410,41 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
     `)
     .all() as any[];
 
+  const existingTables = new Set(
+    (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name)
+  );
+
+  const structuredDeadlines = existingTables.has('mission_deadlines')
+    ? (db
+        .prepare(`
+          SELECT due_date, mission_code, type, label
+          FROM mission_deadlines
+          WHERE status = 'a_venir' AND due_date != ''
+          ORDER BY due_date ASC
+          LIMIT 30
+        `)
+        .all() as any[])
+    : [];
+
+  const knowledgeItemsRows = existingTables.has('knowledge_items')
+    ? (db
+        .prepare(`
+          SELECT category, title, tags, content
+          FROM knowledge_items
+          WHERE is_active = 1
+          ORDER BY category ASC, title ASC
+          LIMIT 25
+        `)
+        .all() as any[])
+    : [];
+
   const opsLines = [
     `## ECHEANCES, DEPLACEMENTS & FRAIS RECENTS`,
     `Échéances (${deadlinesRows.length}): ${
       deadlinesRows.map((d) => `${d.next_deadline} [${sanitizeField(d.code, 18)}] ${sanitizeField(d.next_action, 45)}`).join(' ; ') || 'Aucune'
+    }`,
+    `Échéancier détaillé multi-dossiers (${structuredDeadlines.length}): ${
+      structuredDeadlines.map((d) => `${d.due_date} [${sanitizeField(d.mission_code, 18)}] (${d.type}) ${sanitizeField(d.label, 50)}`).join(' ; ') || 'Aucune'
     }`,
     `Déplacements prévus (${travelRows.length}): ${
       travelRows.map((t) => `${t.start_date} [${sanitizeField(t.mission_code, 18)}] ${sanitizeField(t.destination, 30)}`).join(' ; ') || 'Aucun'
@@ -421,6 +452,15 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
     `Frais récents (${expenseRows.length}): ${
       expenseRows.map((e) => `${e.date} [${sanitizeField(e.mission_code, 18)}] ${sanitizeField(e.category, 16)}: ${sanitizeField(e.label, 35)} (${fmtNum(e.total_ht)}€ HT, ${e.status})`).join(' ; ') || 'Aucun'
     }`,
+  ];
+
+  const knowledgeLines = [
+    `## BIBLIOTHEQUE METIER VP EXPERTISE (${knowledgeItemsRows.length} fiches actives)`,
+    ...(knowledgeItemsRows.length > 0
+      ? knowledgeItemsRows.map(
+          (k) => `- [${k.category}] ${sanitizeField(k.title, 70)} : ${sanitizeField(k.content, 260)}`
+        )
+      : ['Aucune fiche']),
   ];
 
   // 7. Pointages récents avec fenêtre glissante 150 -> 80 -> 40 -> 0
@@ -466,6 +506,7 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
       unbilledLines.join('\n'),
       invoicesLines.join('\n'),
       opsLines.join('\n'),
+      knowledgeLines.join('\n'),
       formatActivitiesBlock(actLimit).join('\n'),
     ];
     return sections.join('\n\n');

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Cloud, CloudOff, LogOut, CheckCircle2, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2, Search } from 'lucide-react';
+import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Cloud, CloudOff, LogOut, CheckCircle2, FolderSync, Download, ExternalLink, X, FolderOpen, Laptop, Upload, RefreshCw, Loader2, Search, BookOpen, Camera } from 'lucide-react';
 import {
   auth,
   logOut,
@@ -23,9 +23,11 @@ import {
 import { restoreMissingUploadsToServer } from '../utils/storageSync.js';
 
 interface HeaderProps {
-  activeTab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta';
-  setActiveTab: (tab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta') => void;
+  activeTab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta' | 'knowledge';
+  setActiveTab: (tab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta' | 'knowledge') => void;
   onOpenQuickAdd: () => void;
+  onOpenCaptureExpress?: () => void;
+  inboxFieldNotesCount?: number;
   onOpenAssistant: () => void;
   onOpenPalette?: () => void;
   onCloudDataChanged?: () => void;
@@ -37,6 +39,8 @@ export const Header: React.FC<HeaderProps> = ({
   activeTab,
   setActiveTab,
   onOpenQuickAdd,
+  onOpenCaptureExpress,
+  inboxFieldNotesCount = 0,
   onOpenPalette,
   onCloudDataChanged,
   urgentCount = 0,
@@ -216,7 +220,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   interface NavTab {
-    id: 'today' | 'missions' | 'pointages' | 'billing' | 'compta';
+    id: 'today' | 'missions' | 'pointages' | 'billing' | 'compta' | 'knowledge';
     label: string;
     icon: typeof Calendar;
     badge?: number | string | undefined;
@@ -229,6 +233,7 @@ export const Header: React.FC<HeaderProps> = ({
     { id: 'pointages', label: 'Pointages', icon: Clock },
     { id: 'billing', label: 'Factures', icon: Receipt },
     { id: 'compta', label: 'Compta', icon: Calculator },
+    { id: 'knowledge', label: 'Bibliothèque', icon: BookOpen },
   ];
 
   return (
@@ -351,6 +356,23 @@ export const Header: React.FC<HeaderProps> = ({
                 </button>
               )}
             </div>
+
+            {onOpenCaptureExpress && (
+              <button
+                type="button"
+                onClick={onOpenCaptureExpress}
+                className="relative inline-flex items-center space-x-1.5 bg-sky-50 hover:bg-sky-100 text-[#0f3854] border border-sky-200 px-2.5 py-1.5 lg:py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title="Capture Express Terrain (dictée vocale + photos)"
+              >
+                <Camera className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden lg:inline">Terrain</span>
+                {inboxFieldNotesCount > 0 && (
+                  <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded-full bg-amber-500 text-white">
+                    {inboxFieldNotesCount}
+                  </span>
+                )}
+              </button>
+            )}
 
             {/* Single Primary Action in Header */}
             <button

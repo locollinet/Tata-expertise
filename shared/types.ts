@@ -188,6 +188,86 @@ export interface Mission {
   issued_reports?: IssuedReport[];
   documents?: MissionDocument[];
   photos?: Photo[];
+  report_draft?: ReportDraft;
+  memo_notes?: string;
+  field_notes?: FieldNote[];
+  deadlines?: MissionDeadline[];
+  created_at: string;
+  updated_at: string;
+}
+
+export const PHOTO_GROUP_PRESETS = [
+  'Vue générale',
+  'Plaque constructeur',
+  'Châssis',
+  'Essieux / Bogie',
+  'Freinage / Attelage',
+  'Détail avarie',
+  'Environnement / Voie',
+  'Autre',
+] as const;
+
+export interface InboxPhotoRef {
+  id: string;
+  filename: string;
+  original_name: string;
+  caption: string;
+  photo_group?: string;
+  taken_at?: string;
+}
+
+export interface FieldNote {
+  id: string;
+  mission_id: string | null;
+  mission_code: string;
+  title: string;
+  visit_date: string;
+  location?: string;
+  raw_text: string;
+  cleaned_text?: string;
+  tags: string[];
+  inbox_photos?: InboxPhotoRef[];
+  photos?: Photo[];
+  created_at: string;
+  updated_at: string;
+}
+
+export type DeadlineType =
+  | 'deplacement'
+  | 'reunion'
+  | 'dire'
+  | 'rapport'
+  | 'relance_pieces'
+  | 'facturation'
+  | 'autre';
+
+export type DeadlineStatus = 'a_venir' | 'fait' | 'annule';
+
+export interface MissionDeadline {
+  id: string;
+  mission_id: string;
+  mission_code: string;
+  due_date: string;
+  label: string;
+  type: DeadlineType;
+  status: DeadlineStatus;
+  source?: 'manual' | 'memo_ai' | 'field_note_ai' | 'travel';
+  source_excerpt?: string;
+  notes?: string;
+  created_at: string;
+  updated_at?: string;
+}
+
+export type KnowledgeCategory = 'pense_bete' | 'clause' | 'modele_rapport';
+
+export interface KnowledgeItem {
+  id: string;
+  category: KnowledgeCategory;
+  title: string;
+  tags: string[];
+  content: string;
+  source_filename?: string;
+  is_active: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -414,6 +494,8 @@ export interface Photo {
   order_index: number;
   piece_number?: number;
   sub_section?: 'jour_j' | 'terrain' | 'extractions';
+  photo_group?: string;
+  field_note_id?: string | null;
   is_selected_for_report: boolean;
   created_at: string;
 }
@@ -671,6 +753,17 @@ export interface DashboardSummary {
   unpaid_total_ttc?: number;
   dormant_missions?: DashboardDormantMission[];
   dormant_missions_count?: number;
+  upcoming_deadlines?: Array<MissionDeadline & { mission_title: string; insurance_client: string; days_until: number }>;
+  post_travel_billing_reminders?: Array<{
+    id: string;
+    mission_id: string;
+    mission_code: string;
+    mission_title: string;
+    due_date: string;
+    label: string;
+    unbilled_ht: number;
+  }>;
+  inbox_field_notes_count?: number;
 }
 
 export type DeliverableType =

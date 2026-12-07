@@ -42,6 +42,9 @@ export interface CabinetStatePayload {
   documents?: Record<string, any>[];
   photos?: Record<string, any>[];
   client_directory?: Record<string, any>[];
+  field_notes?: Record<string, any>[];
+  mission_deadlines?: Record<string, any>[];
+  knowledge_items?: Record<string, any>[];
 }
 
 export interface FirestoreCabinetStatus {
@@ -163,6 +166,9 @@ async function readChunksFromWorkspace(
     documents: byOpTable('documents'),
     photos: byOpTable('photos'),
     client_directory: byOpTable('client_directory'),
+    field_notes: byOpTable('field_notes'),
+    mission_deadlines: byOpTable('mission_deadlines'),
+    knowledge_items: byOpTable('knowledge_items'),
   };
 }
 
@@ -299,6 +305,9 @@ export async function pushCabinetStateToFirestore(
     ...(payload.documents || []).map((r) => ({ __table: 'documents', ...r })),
     ...(payload.photos || []).map((r) => ({ __table: 'photos', ...r })),
     ...(payload.client_directory || []).map((r) => ({ __table: 'client_directory', ...r })),
+    ...(payload.field_notes || []).map((r) => ({ __table: 'field_notes', ...r })),
+    ...(payload.mission_deadlines || []).map((r) => ({ __table: 'mission_deadlines', ...r })),
+    ...(payload.knowledge_items || []).map((r) => ({ __table: 'knowledge_items', ...r })),
   ];
 
   const chunkSpecs: Array<{

@@ -11,8 +11,9 @@ if (!fs.existsSync(dbDir)) {
 
 export const db = new Database(dbPath);
 
-// Enable WAL mode and foreign keys for high reliability and concurrency
+// Enable WAL mode, busy timeout, and foreign keys for high reliability and concurrency
 db.pragma('journal_mode = WAL');
+db.pragma('busy_timeout = 5000');
 db.pragma('foreign_keys = ON');
 
 export function initDatabase() {
@@ -327,6 +328,48 @@ export function initDatabase() {
       insurer_company TEXT DEFAULT '',
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS field_notes (
+      id TEXT PRIMARY KEY,
+      mission_id TEXT,
+      mission_code TEXT DEFAULT '',
+      title TEXT NOT NULL,
+      visit_date TEXT NOT NULL,
+      location TEXT DEFAULT '',
+      raw_text TEXT NOT NULL DEFAULT '',
+      cleaned_text TEXT DEFAULT '',
+      tags TEXT NOT NULL DEFAULT '[]',
+      inbox_photos_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS mission_deadlines (
+      id TEXT PRIMARY KEY,
+      mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+      mission_code TEXT NOT NULL,
+      due_date TEXT NOT NULL,
+      label TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT 'autre',
+      status TEXT NOT NULL DEFAULT 'a_venir',
+      source TEXT DEFAULT 'manual',
+      source_excerpt TEXT DEFAULT '',
+      notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS knowledge_items (
+      id TEXT PRIMARY KEY,
+      category TEXT NOT NULL,
+      title TEXT NOT NULL,
+      tags TEXT NOT NULL DEFAULT '[]',
+      content TEXT NOT NULL DEFAULT '',
+      source_filename TEXT DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Safe incremental schema migrations
@@ -369,6 +412,9 @@ export function initDatabase() {
     "ALTER TABLE attendees ADD COLUMN meeting_label TEXT DEFAULT ''",
     "ALTER TABLE attendees ADD COLUMN meeting_date TEXT DEFAULT ''",
     "ALTER TABLE missions ADD COLUMN assigned_to TEXT DEFAULT 'Valentine'",
+    "ALTER TABLE missions ADD COLUMN memo_notes TEXT DEFAULT ''",
+    "ALTER TABLE photos ADD COLUMN photo_group TEXT DEFAULT ''",
+    "ALTER TABLE photos ADD COLUMN field_note_id TEXT DEFAULT ''",
   ];
 
   for (const stmt of alterStatements) {
@@ -384,6 +430,10 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_activities_status_mission ON activities(status, mission_id);
     CREATE INDEX IF NOT EXISTS idx_expenses_status_mission ON expenses(status, mission_id);
     CREATE INDEX IF NOT EXISTS idx_accounting_month ON accounting_entries(month);
+    CREATE INDEX IF NOT EXISTS idx_field_notes_mission ON field_notes(mission_id);
+    CREATE INDEX IF NOT EXISTS idx_deadlines_mission_date ON mission_deadlines(mission_id, due_date);
+    CREATE INDEX IF NOT EXISTS idx_deadlines_status_date ON mission_deadlines(status, due_date);
+    CREATE INDEX IF NOT EXISTS idx_knowledge_category ON knowledge_items(category);
   `);
 
   // Seed default recurring expenses from Valentine's Compta_2026.xlsx if empty
@@ -414,5 +464,87 @@ export function initDatabase() {
       }
     });
     tx();
+  }
+
+  // Seed default VP Expertise knowledge items (checklists, clauses, report guide) if empty
+  const knCount = db.prepare('SELECT COUNT(*) as c FROM knowledge_items').get() as { c: number };
+  if (knCount.c === 0) {
+    const insertKn = db.prepare(`
+      INSERT INTO knowledge_items (id, category, title, tags, content, source_filename, is_active)
+      VALUES (?, ?, ?, ?, ?, '', 1)
+    `);
+    const defaultKnowledge = [
+      [
+        'kn-pb-essieux',
+        'pense_bete',
+        'Check-list Essieux, Bogies & Trains de roues',
+        JSON.stringify(['essieu', 'bogie', 'roue', 'ferroviaire', 'déraillement']),
+        [
+          '• Relevé complet du n° UIC du véhicule / wagon et de la plaque constructeur.',
+          '• Identification de l’essieu concerné (essieu 1..4, côté droit/gauche, sens de marche).',
+          '• Mesure / relevé visuel du boudin, table de roulement (plats, écaillages, fissuration thermique) et côte d’écartement des faces internes.',
+          '• État des boîtes d’essieu (traces de fuite de graisse, échauffement, décoloration, serrage), ressorts de suspension et amortisseurs.',
+          '• Vérifier la date et le lieu de la dernière révision / reprofilage et demander le PV de contrôle géométrique.',
+        ].join('\n'),
+      ],
+      [
+        'kn-pb-chassis',
+        'pense_bete',
+        'Check-list Châssis, Attelage, Tampons & Marquages UIC',
+        JSON.stringify(['châssis', 'longeron', 'tampon', 'attelage', 'UIC']),
+        [
+          '• Photographies d’ensemble 3/4 avant/arrière + plaque constructeur + cartouche UIC (tare, charge, Vmax, régime de freinage).',
+          '• Contrôle visuel des longerons, traverses de tête et soudures d’angle (déformation, flambage, fissure fraîche vs corrosion ancienne).',
+          '• État des tampons (course, enfoncement, faux-équerrage) et de l’attelage à vis / automatique.',
+          '• Relevé des organes de frein (semelles, disques, distributeur, robinet d’isolement, timonerie).',
+          '• Comparaison symétrique côté sain / côté endommagé avec témoin d’échelle ou réglet.',
+        ].join('\n'),
+      ],
+      [
+        'kn-pb-pieces',
+        'pense_bete',
+        'Pièces systématiques à réclamer (RC / Dommages / Judiciaire)',
+        JSON.stringify(['pièces', 'contradictoire', 'ATESS', 'maintenance', 'devis']),
+        [
+          '• Enregistrements de conduite / données ATESS ou Teloc encadrant l’événement.',
+          '• Carnet d’entretien, dernières fiches de visite périodique (VP / VG) et historique de reprofilage ou remplacement d’organes.',
+          '• Constat contradictoire initial, avis de sinistre, plans de voie ou PV d’infrastructure.',
+          '• Devis détaillés de remise en état distinguant strictement pièces, main-d’œuvre, manutention/acheminement et éventuelle vétusté ou maintenance courante.',
+          '• Justificatifs d’immobilisation / perte d’exploitation si réclamée (contrats de location, taux d’utilisation).',
+        ].join('\n'),
+      ],
+      [
+        'kn-cl-reserve-prelim',
+        'clause',
+        'Réserve — Constatations préliminaires sans préjuger des responsabilités',
+        JSON.stringify(['réserve', 'constatations', 'responsabilité']),
+        'Les présentes constatations sont strictement factuelles et matérialisent l’état des matériels examiné lors des opérations d’expertise. Elles ne sauraient en aucun cas valoir prise de position sur les causes techniques définitives ni sur les responsabilités juridiques, lesquelles demeurent réservées jusqu’à communication de l’ensemble des pièces demandées.',
+      ],
+      [
+        'kn-cl-demontage',
+        'clause',
+        'Réserve — Démontage contradictoire préalable aux conclusions techniques',
+        JSON.stringify(['démontage', 'contradictoire', 'essieu', 'organe']),
+        'L’examen visuel externe ne permettant pas d’accéder aux organes internes, toute conclusion technique définitive sur l’origine de l’avarie demeure subordonnée à la réalisation d’un démontage contradictoire en atelier, en présence de l’ensemble des parties convoquées et sous réserve de conservation intacte des pièces déposées.',
+      ],
+      [
+        'kn-mod-charte',
+        'modele_rapport',
+        'Charte rédactionnelle VP Expertise (Constatations & Note technique)',
+        JSON.stringify(['style', 'rapport', 'constatations', 'note_technique']),
+        [
+          '1. Ton sobre, neutre, précis et factuel d’ingénieure mécanicienne / experte ferroviaire.',
+          '2. Toujours séparer : (a) Faits & Contexte (données mandant / date / lieu / matériel identifié), (b) Constatations matérielles directes avec renvois [Photo N] et [Pièce n°X], (c) Dires et déclarations des parties clairement attribués (« Selon l’assuré… »), (d) Points restant à vérifier / pièces manquantes.',
+          '3. Ne jamais affirmer une cause non démontrée ni imputer une faute ou responsabilité sans élément contradictoire établi.',
+          '4. Phrases courtes et structurées, vocabulaire ferroviaire exact (bogie, boîte d’essieu, boudin, table de roulement, longeron, traverse de tête, attelage, timonerie de frein).',
+        ].join('\n'),
+      ],
+    ];
+    const txKn = db.transaction(() => {
+      for (const item of defaultKnowledge) {
+        insertKn.run(...item);
+      }
+    });
+    txKn();
   }
 }

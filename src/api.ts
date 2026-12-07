@@ -1,6 +1,13 @@
-import { Mission, Activity, Expense, Invoice, CreditNote, ReportDraft, Attendee, Photo, Communication, TravelOrder, RegisteredMail, AccountingEntry, DashboardSummary, BankReconciliationReport, DamageLine, IssuedReport, DeliverableType, DeliverableRequestPayload, ClientDirectoryEntry } from '@shared/types.js';
+import {
+  Mission, Activity, Expense, Invoice, CreditNote, ReportDraft, Attendee, Photo, Communication,
+  TravelOrder, RegisteredMail, AccountingEntry, DashboardSummary, BankReconciliationReport,
+  DamageLine, IssuedReport, DeliverableType, DeliverableRequestPayload, ClientDirectoryEntry,
+  FieldNote, MissionDeadline, DeadlineType, DeadlineStatus, KnowledgeItem, KnowledgeCategory,
+  InboxPhotoRef,
+} from '@shared/types.js';
 import { scheduleAutoSyncToFirestore } from './utils/firestoreSync.js';
-import { uploadFileToCloudStorage, deleteFileFromCloudStorage } from './utils/storageSync.js';
+import { uploadFileToCloudStorage, deleteFileFromCloudStorage, restoreMissingUploadsToServer } from './utils/storageSync.js';
+import { compressPhotoForUpload } from './utils/imageCompression.js';
 
 const BASE_URL = '/api';
 
@@ -12,6 +19,11 @@ const READ_ONLY_POST_PATHS = [
   '/clean-notes',
   '/compta/bank-reconciliation',
   '/sync/import-state',
+  '/photos/ai-caption',
+  '/report/ai-draft',
+  '/extract-deadlines',
+  '/field-notes/transcribe',
+  '/knowledge/import-file',
 ];
 
 function shouldAutoSync(url: string, method?: string): boolean {
@@ -271,6 +283,56 @@ export const api = {
   },
 
   // Photos
+  uploadPhotosBatch: async (
+    files: File[],
+    opts: { missionId?: string | null; fieldNoteId?: string; photoGroup?: string; subSection?: string; caption?: string }
+  ): Promise<{ photos: Array<Photo | InboxPhotoRef>; inbox: boolean; count: number }> => {
+    const compressedFiles = await Promise.all(files.map((f) => compressPhotoForUpload(f)));
+    const fd = new FormData();
+    if (opts.missionId) fd.append('mission_id', opts.missionId);
+    if (opts.fieldNoteId) fd.append('field_note_id', opts.fieldNoteId);
+    if (opts.photoGroup) fd.append('photo_group', opts.photoGroup);
+    if (opts.subSection) fd.append('sub_section', opts.subSection);
+    if (opts.caption) fd.append('caption', opts.caption);
+    for (const cf of compressedFiles) {
+      fd.append('photos', cf, cf.name);
+    }
+    const res = await fetch(`${BASE_URL}/photos/batch`, { method: 'POST', body: fd });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Erreur upload photos (${res.status})`);
+    }
+    const json = await res.json();
+    const uploadedList = Array.isArray(json.photos) ? json.photos : [];
+    for (let i = 0; i < uploadedList.length; i++) {
+      const item = uploadedList[i];
+      const cf = compressedFiles[i];
+      if (item?.filename && cf) {
+        await uploadFileToCloudStorage(item.filename, cf, {
+          originalName: item.original_name || cf.name,
+        });
+      }
+    }
+    scheduleAutoSyncToFirestore();
+    return json;
+  },
+  aiCaptionMissionPhotos: async (
+    missionId: string,
+    photoIds: string[],
+    opts?: { contextNotes?: string; filenamesToEnsure?: string[] }
+  ): Promise<{
+    suggestions: Array<{ photo_id: string; photo_group: string; caption: string; order_index: number }>;
+    model: string;
+    analyzed_count: number;
+  }> => {
+    if (opts?.filenamesToEnsure && opts.filenamesToEnsure.length > 0) {
+      await restoreMissingUploadsToServer(opts.filenamesToEnsure);
+    }
+    return fetchJSON(`/missions/${missionId}/photos/ai-caption`, {
+      method: 'POST',
+      body: JSON.stringify({ photo_ids: photoIds, context_notes: opts?.contextNotes || '' }),
+    });
+  },
   updatePhoto: (id: string, data: Partial<Photo>) =>
     fetchJSON<{ message: string }>(`/photos/${id}`, {
       method: 'PUT',
@@ -280,6 +342,143 @@ export const api = {
     const res = await fetchJSON<{ message: string; filename?: string | null }>(`/photos/${id}`, { method: 'DELETE' });
     if (res.filename) await deleteFileFromCloudStorage(res.filename);
     return res;
+  },
+
+  // Notes de visite terrain & Capture Express
+  getFieldNotes: (params?: { missionId?: string; inbox?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (params?.missionId) qs.set('mission_id', params.missionId);
+    if (params?.inbox) qs.set('inbox', '1');
+    const qStr = qs.toString();
+    return fetchJSON<FieldNote[]>(`/field-notes${qStr ? `?${qStr}` : ''}`);
+  },
+  createFieldNote: (data: Partial<FieldNote>) =>
+    fetchJSON<FieldNote & { message?: string }>('/field-notes', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateFieldNote: (id: string, data: Partial<FieldNote>) =>
+    fetchJSON<{ id: string; mission_id: string | null; mission_code: string; promoted_photos?: number; message: string }>(
+      `/field-notes/${id}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(data),
+      }
+    ),
+  deleteFieldNote: (id: string) =>
+    fetchJSON<{ message: string }>(`/field-notes/${id}`, { method: 'DELETE' }),
+  transcribeFieldAudio: async (audioBlob: Blob, missionCode?: string): Promise<{ transcript: string; model: string }> => {
+    const fd = new FormData();
+    const ext = audioBlob.type.includes('mp4') ? 'm4a' : audioBlob.type.includes('ogg') ? 'ogg' : 'webm';
+    fd.append('audio', audioBlob, `dictee_terrain.${ext}`);
+    if (missionCode) fd.append('mission_code', missionCode);
+    const res = await fetch(`${BASE_URL}/field-notes/transcribe`, { method: 'POST', body: fd });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Erreur transcription audio (${res.status})`);
+    }
+    return res.json();
+  },
+
+  // Studio IA de co-rédaction de rapport
+  aiDraftMissionReport: async (
+    missionId: string,
+    payload: {
+      deliverable_type: DeliverableType;
+      field_note_ids?: string[];
+      photo_ids?: string[];
+      document_ids?: string[];
+      extra_instructions?: string;
+      refine_section?: 'section_facts' | 'section_observations' | 'section_analysis' | 'section_conclusions';
+      current_draft?: {
+        section_facts?: string;
+        section_observations?: string;
+        section_analysis?: string;
+        section_conclusions?: string;
+      };
+    },
+    filenamesToEnsure?: string[]
+  ): Promise<{
+    section_facts: string;
+    section_observations: string;
+    section_analysis: string;
+    section_conclusions: string;
+    missing_points: string[];
+    suggested_clauses: Array<{ title: string; content: string }>;
+    ordered_photo_ids: string[];
+    model: string;
+  }> => {
+    if (filenamesToEnsure && filenamesToEnsure.length > 0) {
+      await restoreMissingUploadsToServer(filenamesToEnsure);
+    }
+    return fetchJSON(`/missions/${missionId}/report/ai-draft`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Pense-bête intelligent & Échéances
+  updateMissionMemo: (missionId: string, memoNotes: string) =>
+    fetchJSON<{ memo_notes: string; message: string }>(`/missions/${missionId}/memo`, {
+      method: 'PUT',
+      body: JSON.stringify({ memo_notes: memoNotes }),
+    }),
+  extractMissionDeadlines: (missionId: string, text: string, source?: string) =>
+    fetchJSON<{
+      proposals: Array<{ due_date: string; label: string; type: DeadlineType; source_excerpt: string }>;
+      model: string;
+    }>(`/missions/${missionId}/extract-deadlines`, {
+      method: 'POST',
+      body: JSON.stringify({ text, source }),
+    }),
+  getDeadlines: (params?: { missionId?: string; status?: DeadlineStatus }) => {
+    const qs = new URLSearchParams();
+    if (params?.missionId) qs.set('mission_id', params.missionId);
+    if (params?.status) qs.set('status', params.status);
+    const qStr = qs.toString();
+    return fetchJSON<Array<MissionDeadline & { mission_title?: string; insurance_client?: string }>>(
+      `/deadlines${qStr ? `?${qStr}` : ''}`
+    );
+  },
+  createDeadlines: (
+    items: Array<{ mission_id: string; due_date: string; label: string; type?: DeadlineType; source?: string; source_excerpt?: string; notes?: string }>
+  ) =>
+    fetchJSON<{ created: MissionDeadline[]; count: number }>('/deadlines', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    }),
+  updateDeadline: (id: string, data: Partial<MissionDeadline>) =>
+    fetchJSON<MissionDeadline>(`/deadlines/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  deleteDeadline: (id: string) =>
+    fetchJSON<{ message: string }>(`/deadlines/${id}`, { method: 'DELETE' }),
+
+  // Bibliothèque métier VP Expertise
+  getKnowledgeItems: (category?: KnowledgeCategory) =>
+    fetchJSON<KnowledgeItem[]>(`/knowledge${category ? `?category=${encodeURIComponent(category)}` : ''}`),
+  createKnowledgeItem: (data: { category: KnowledgeCategory; title: string; tags?: string[]; content: string; source_filename?: string; is_active?: boolean }) =>
+    fetchJSON<KnowledgeItem>('/knowledge', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateKnowledgeItem: (id: string, data: Partial<KnowledgeItem>) =>
+    fetchJSON<KnowledgeItem>(`/knowledge/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  deleteKnowledgeItem: (id: string) =>
+    fetchJSON<{ message: string }>(`/knowledge/${id}`, { method: 'DELETE' }),
+  importKnowledgeFile: async (file: File): Promise<{ title: string; content: string; source_filename: string }> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(`${BASE_URL}/knowledge/import-file`, { method: 'POST', body: fd });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Erreur import fichier (${res.status})`);
+    }
+    return res.json();
   },
 
   // Documents

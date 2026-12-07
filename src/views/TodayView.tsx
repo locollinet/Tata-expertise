@@ -35,6 +35,7 @@ import {
 } from '@shared/types.js';
 import { api } from '../api.js';
 import { syncComptaFileToMac } from '../utils/localFolderSync.js';
+import { DeadlinesCalendarWidget } from '../components/DeadlinesCalendarWidget.js';
 
 type DashboardPeriodPreset = 'this_week' | 'this_month' | 'last_month' | '30d' | 'custom';
 
@@ -117,6 +118,7 @@ interface TodayViewProps {
   onNavigateToPointages?: () => void;
   onNavigateToCompta?: () => void;
   onOpenCreateMission?: () => void;
+  onOpenCaptureExpress?: () => void;
   onRefreshData?: () => void;
   onFlashLogHours?: (mission: Mission, hours: number) => void;
   flashingKey?: string | null;
@@ -133,6 +135,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onNavigateToPointages,
   onNavigateToCompta,
   onOpenCreateMission,
+  onOpenCaptureExpress,
   onRefreshData,
   onFlashLogHours,
   flashingKey,
@@ -419,6 +422,23 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <Clock className="w-4 h-4" />
             <span>Pointer une intervention</span>
           </button>
+
+          {onOpenCaptureExpress && (
+            <button
+              type="button"
+              onClick={onOpenCaptureExpress}
+              className="relative inline-flex items-center space-x-1.5 px-3.5 py-2 bg-sky-50 hover:bg-sky-100 text-[#0f3854] border border-sky-200 rounded-lg text-xs font-bold shadow-2xs transition-colors cursor-pointer"
+              title="Dicter une note terrain et importer des photos depuis votre téléphone"
+            >
+              <Camera className="w-4 h-4 text-[#0f3854]" />
+              <span>Capture terrain</span>
+              {(summary?.inbox_field_notes_count || 0) > 0 && (
+                <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded-full bg-amber-500 text-white">
+                  {summary?.inbox_field_notes_count}
+                </span>
+              )}
+            </button>
+          )}
 
           {onOpenCreateMission && (
             <button
@@ -923,7 +943,17 @@ export const TodayView: React.FC<TodayViewProps> = ({
             </div>
           </div>
 
-          {/* Section B : Procédure Contradictoire, Dires & Échéances */}
+          {/* Section B : Échéancier & Calendrier Multi-Dossiers */}
+          <DeadlinesCalendarWidget
+            summary={summary}
+            onNavigateToMission={(code) => onNavigateToMission(code)}
+            onNavigateToBilling={onNavigateToBilling}
+            onDataChanged={() => {
+              onRefreshData?.();
+            }}
+          />
+
+          {/* Section C : Procédure Contradictoire, Dires & Échéances */}
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <div className="flex items-center space-x-2">
