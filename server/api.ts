@@ -3967,14 +3967,78 @@ function formatMonthLabelFr(ym: string): string {
   return `${months[idx] || m} ${y}`;
 }
 
-apiRouter.post('/assistant/chat', async (req, res) => {
+apiRouter.post('/assistant/chat', upload.single('file'), async (req, res) => {
   seedData();
-  const { message, history = [], missionId } = req.body;
-  if (!message || typeof message !== 'string') {
-    return res.status(400).json({ error: "Message requis" });
+  const rawBody = req.body || {};
+  const message = typeof rawBody.message === 'string' ? rawBody.message : '';
+  const missionId = typeof rawBody.missionId === 'string' && rawBody.missionId.trim() ? rawBody.missionId.trim() : undefined;
+
+  let history: any[] = [];
+  if (Array.isArray(rawBody.history)) {
+    history = rawBody.history;
+  } else if (typeof rawBody.history === 'string' && rawBody.history.trim()) {
+    try {
+      const parsedHist = JSON.parse(rawBody.history);
+      if (Array.isArray(parsedHist)) history = parsedHist;
+    } catch {}
   }
 
-  const lower = message.toLowerCase().trim();
+  let requestedAttachedFiles: Array<{ filename: string; original_name?: string; mime_type?: string; size?: number }> = [];
+  if (Array.isArray(rawBody.attachedFiles)) {
+    requestedAttachedFiles = rawBody.attachedFiles;
+  } else if (typeof rawBody.attachedFiles === 'string' && rawBody.attachedFiles.trim()) {
+    try {
+      const parsedFiles = JSON.parse(rawBody.attachedFiles);
+      if (Array.isArray(parsedFiles)) requestedAttachedFiles = parsedFiles;
+    } catch {}
+  }
+
+  const chatAttachedFiles: Array<{
+    filename: string;
+    original_name: string;
+    mime_type: string;
+    size: number;
+    filePath: string;
+  }> = [];
+  const seenAttachedNames = new Set<string>();
+
+  if (req.file && req.file.filename && fs.existsSync(req.file.path)) {
+    seenAttachedNames.add(req.file.filename);
+    chatAttachedFiles.push({
+      filename: req.file.filename,
+      original_name: req.file.originalname || req.file.filename,
+      mime_type: (req.file.mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase(),
+      size: req.file.size || fs.statSync(req.file.path).size,
+      filePath: req.file.path,
+    });
+  }
+
+  for (const item of requestedAttachedFiles) {
+    const safeName = sanitizeUploadBasename(item?.filename);
+    if (!safeName || seenAttachedNames.has(safeName)) continue;
+    const resolvedPath = path.join(uploadsDir, safeName);
+    if (!fs.existsSync(resolvedPath)) continue;
+    const stat = fs.statSync(resolvedPath);
+    if (!stat.isFile()) continue;
+    seenAttachedNames.add(safeName);
+    chatAttachedFiles.push({
+      filename: safeName,
+      original_name: (typeof item?.original_name === 'string' && item.original_name.trim()) ? item.original_name.trim() : safeName,
+      mime_type: (typeof item?.mime_type === 'string' && item.mime_type.trim())
+        ? item.mime_type.split(';')[0].trim().toLowerCase()
+        : (safeName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'),
+      size: stat.size,
+      filePath: resolvedPath,
+    });
+    if (chatAttachedFiles.length >= 3) break;
+  }
+
+  if ((!message || !message.trim()) && chatAttachedFiles.length === 0) {
+    return res.status(400).json({ error: "Message ou document requis" });
+  }
+  const effectiveMessage = message.trim() || `Analyse et décortique clairement ce document (${chatAttachedFiles.map(f => f.original_name).join(', ')}).`;
+
+  const lower = effectiveMessage.toLowerCase().trim();
   const normalizedQuery = lower.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
   // 1. Live global 10-year KPIs across ALL missions (active + closed), invoices, accounting, and reports
@@ -4307,14 +4371,14 @@ apiRouter.post('/assistant/chat', async (req, res) => {
   `).all() as any[];
 
   // Extract explicit year(s), invoice number(s), mission code(s), and meaningful search tokens
-  const mentionedYears = Array.from(new Set((message.match(/\b(201[7-9]|202[0-9])\b/g) || [])));
-  const mentionedInvoiceNums = Array.from(new Set((message.match(/\b20\d{2}-\d{2,4}\b/g) || [])));
-  const invoiceNumSet = new Set(mentionedInvoiceNums.map(n => n.toUpperCase()));
-  const mentionedMissionCodes = Array.from(
+  const mentionedYears: string[] = Array.from(new Set(effectiveMessage.match(/\b(201[7-9]|202[0-9])\b/g) || []));
+  const mentionedInvoiceNums: string[] = Array.from(new Set(effectiveMessage.match(/\b20\d{2}-\d{2,4}\b/g) || []));
+  const invoiceNumSet = new Set(mentionedInvoiceNums.map((n: string) => n.toUpperCase()));
+  const mentionedMissionCodes: string[] = Array.from(
     new Set(
-      (message.match(/\b(?:VP|SD)?20\d{2}[A-Z0-9()_-]{1,10}\b/gi) || [])
-        .map(c => c.toUpperCase())
-        .filter(c => !/^\d{4}$/.test(c) && !invoiceNumSet.has(c))
+      (effectiveMessage.match(/\b(?:VP|SD)?20\d{2}[A-Z0-9()_-]{1,10}\b/gi) || [])
+        .map((c: string) => c.toUpperCase())
+        .filter((c: string) => !/^\d{4}$/.test(c) && !invoiceNumSet.has(c))
     )
   );
 
@@ -4340,7 +4404,7 @@ apiRouter.post('/assistant/chat', async (req, res) => {
   const searchTokens = normalizedQuery
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
-    .filter(t => t.length >= 3 && !stopWords.has(t) && !/^20\d{2}$/.test(t));
+    .filter((t: string) => t.length >= 3 && !stopWords.has(t) && !/^20\d{2}$/.test(t));
 
   // Score every mission across all 393 dossiers (active + closed!)
   const scoredMissions: Array<{ mission: any; score: number }> = [];
@@ -4579,6 +4643,7 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
   const hasGeminiAuth = Boolean(apiKey) || String(process.env.AI_BACKEND || '').toLowerCase() === 'vertex';
 
   const hasDataOrDraftIntent =
+    chatAttachedFiles.length > 0 ||
     Boolean(focusMissionDetails) ||
     mentionedMissionCodes.length > 0 ||
     mentionedInvoiceNums.length > 0 ||
@@ -4628,16 +4693,18 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
   if (hasGeminiAuth) {
     const candidateModels = getCandidateGeminiModels();
     const ai = createGeminiClient(apiKey || '');
-    const baseTimeout = Math.max(500, Number(process.env.GEMINI_ASSISTANT_TIMEOUT_MS) || 45_000);
+    const defaultTimeoutMs = chatAttachedFiles.length > 0 ? 60_000 : 45_000;
+    const baseTimeout = Math.max(500, Number(process.env.GEMINI_ASSISTANT_TIMEOUT_MS) || defaultTimeoutMs);
 
     const roccoSnapshot = buildRoccoCompactSnapshot(db, todayIso);
     const roccoSystemInstruction = `Tu es **Rocco**, l'assistant exécutif de Valentine Pécheux (Cabinet VP EXPERTISE — Ingénierie Mécanique & Matériels Ferroviaires).
 
 STYLE DE RÉPONSE OBLIGATOIRE :
-- **Court, direct, précis, facile à lire en 5 secondes.**
+- **Court, direct, précis, facile à lire en 5 secondes.** (Si un document technique / PDF est joint et qu'on te demande de le décortiquer ou l'expliquer, donne une analyse structurée, claire et directement exploitable sans blabla d'introduction.)
 - **Zéro bavardage** : pas de formule d'introduction longue (*"Avec grand plaisir..."*, *"Je suis ravi..."*) ni de paragraphe de conclusion inutile.
 - Utilise un **tableau Markdown** propre pour les listes/tableaux, ou **3 à 5 puces courtes** avec les chiffres en gras.
-- Appuie-toi STRICTEMENT sur la base temps réel ci-dessous et les éventuels focus joints au message, sans jamais rien inventer.
+- Appuie-toi STRICTEMENT sur la base temps réel ci-dessous, les éventuels focus joints ET les **documents/PDF/images joints directement dans la conversation**, sans jamais rien inventer.
+- Si un ou plusieurs documents (PDF, image, fichier texte) sont joints au message, **lis-les intégralement** et réponds directement à partir de leur contenu réel (même si l'onglet Pièces/Documents du dossier affiche 0 pièce enregistrée en base — le fichier est bien joint dans ce message).
 - Si elle demande son **dernier dossier ouvert / créé / le plus récent** : réponds d'abord avec le dossier le plus récent à la date du jour (${todayIso}) en distinguant clairement la **date de réception/ouverture** (\`reception\`, <= ${todayIso}) et la **date de création dans l'app** (\`creation\`). Ne cite PAS un dossier dont la date de réception est dans le futur (> ${todayIso}) comme « le plus récent » (signale-le au maximum en 1 ligne comme date future à vérifier).
 - Si elle demande son **tableau de pointage global** (sans viser un seul dossier), donne un **tableau par dossier** des 15 à 20 dossiers les plus récents ou prioritaires avec les colonnes exactes : \`| Dossier | Dernier pointage | Heures | Détail par nature | Montant HT |\` (en recopiant fidèlement le détail par nature : Exp, Trajet, Visio, Assuré, Rédac, Étude et éventuels frais) + la ligne **Total général exact** de la section \`SYNTHESE POINTAGES NON FACTURES PAR DOSSIER\`, et mentionne en 1 ligne l'onglet **Pointages** pour le détail complet.
 - Si elle demande un **total sur un mois ou une semaine** (ex. novembre 2026, cette semaine, la semaine dernière), utilise **OBLIGATOIREMENT** les chiffres exacts pré-calculés dans \`SYNTHÈSE MENSUELLE & HEBDOMADAIRE EXACTE DES POINTAGES\` (ne recalcule JAMAIS en additionnant l'échantillon des pointages récents).
@@ -4647,7 +4714,7 @@ STYLE DE RÉPONSE OBLIGATOIRE :
 
 ${roccoSnapshot}`;
 
-    const geminiContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+    const geminiContents: Array<{ role: 'user' | 'model'; parts: any[] }> = [];
     if (Array.isArray(history) && history.length > 0) {
       for (const h of history.slice(-6)) {
         const text = String(h?.text || '').trim();
@@ -4664,70 +4731,132 @@ ${roccoSnapshot}`;
       }
     }
 
-    const dynamicUserText = dynamicFocusSections.length > 0
-      ? `${dynamicFocusSections.join('\n\n')}\n\nQuestion de Valentine :\n${message}`
-      : `Question de Valentine :\n${message}`;
+    const mediaParts: any[] = [];
+    const mediaCleanups: Array<() => Promise<void>> = [];
+    const attachedTextSnippets: string[] = [];
+
+    for (const att of chatAttachedFiles) {
+      try {
+        const buf = fs.readFileSync(att.filePath);
+        const isRealPdf = buf.length >= 4 && buf.subarray(0, 4).toString() === '%PDF';
+        const isImg = att.mime_type.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|heic)$/i.test(att.original_name);
+        const isAud = att.mime_type.startsWith('audio/') || /\.(m4a|mp3|wav|ogg|webm|aac|flac)$/i.test(att.original_name);
+
+        if (isRealPdf || isImg || isAud) {
+          const resolvedMime = isRealPdf
+            ? 'application/pdf'
+            : (isImg ? (att.mime_type.startsWith('image/') ? att.mime_type : 'image/jpeg') : att.mime_type);
+          const prepared = await prepareGeminiMediaPart(ai, att.filePath, resolvedMime);
+          mediaParts.push(prepared.part);
+          mediaCleanups.push(prepared.cleanup);
+        } else {
+          const textContent = buf.toString('utf-8').slice(0, 120_000);
+          attachedTextSnippets.push(`--- Contenu du fichier ${att.original_name} ---\n${textContent}`);
+        }
+      } catch (prepErr: any) {
+        console.warn(`[Rocco /assistant/chat] Préparation pièce jointe ${att.original_name} échouée :`, prepErr?.message || prepErr);
+      }
+    }
+
+    const attachedHeader = chatAttachedFiles.length > 0
+      ? `=== DOCUMENT(S) JOINT(S) DIRECTEMENT DANS CE MESSAGE ===\n` +
+        `Fichier(s) fourni(s) : ${chatAttachedFiles.map(f => `${f.original_name} (${Math.max(1, Math.round(f.size / 1024))} Ko)`).join(', ')}\n` +
+        `Consigne : Tu as bien accès au contenu complet de ce(s) document(s) joint(s). Lis-le(s) attentivement pour décortiquer, expliquer les éléments techniques/chronologiques, relever les points d'attention et proposer des éléments directement réinjectables dans le dossier si pertinent.` +
+        (attachedTextSnippets.length > 0 ? `\n\n${attachedTextSnippets.join('\n\n')}` : '')
+      : '';
+
+    const focusBlock = [
+      ...dynamicFocusSections,
+      ...(attachedHeader ? [attachedHeader] : []),
+    ];
+
+    const dynamicUserText = focusBlock.length > 0
+      ? `${focusBlock.join('\n\n')}\n\nQuestion de Valentine :\n${effectiveMessage}`
+      : `Question de Valentine :\n${effectiveMessage}`;
 
     const lastTurn = geminiContents[geminiContents.length - 1];
     if (lastTurn && lastTurn.role === 'user') {
-      lastTurn.parts[0].text += `\n\n${dynamicUserText}`;
+      if (mediaParts.length > 0) {
+        lastTurn.parts = [...mediaParts, ...lastTurn.parts];
+      }
+      const textPart = lastTurn.parts.find((p: any) => typeof p?.text === 'string');
+      if (textPart) {
+        textPart.text += `\n\n${dynamicUserText}`;
+      } else {
+        lastTurn.parts.push({ text: dynamicUserText });
+      }
     } else {
-      geminiContents.push({ role: 'user', parts: [{ text: dynamicUserText }] });
+      geminiContents.push({ role: 'user', parts: [...mediaParts, { text: dynamicUserText }] });
     }
 
     const attemptErrors: Array<{ model: string; error: unknown }> = [];
+    const primaryAttachedFile = chatAttachedFiles[0]
+      ? {
+          filename: chatAttachedFiles[0].filename,
+          original_name: chatAttachedFiles[0].original_name,
+          mime_type: chatAttachedFiles[0].mime_type,
+          size: chatAttachedFiles[0].size,
+        }
+      : undefined;
 
-    for (let idx = 0; idx < candidateModels.length; idx++) {
-      const model = candidateModels[idx];
-      const isLastModel = idx === candidateModels.length - 1;
-      const modelTimeoutMs = isLastModel ? baseTimeout : Math.min(baseTimeout, 25_000);
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const startedAt = Date.now();
+    try {
+      for (let idx = 0; idx < candidateModels.length; idx++) {
+        const model = candidateModels[idx];
+        const isLastModel = idx === candidateModels.length - 1;
+        const nonLastCap = chatAttachedFiles.length > 0 ? 45_000 : 25_000;
+        const modelTimeoutMs = isLastModel ? baseTimeout : Math.min(baseTimeout, nonLastCap);
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const startedAt = Date.now();
 
-      try {
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Timeout Gemini ${model} (> ${modelTimeoutMs}ms)`)), modelTimeoutMs);
-        });
+        try {
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Timeout Gemini ${model} (> ${modelTimeoutMs}ms)`)), modelTimeoutMs);
+          });
 
-        const config: any = {
-          systemInstruction: roccoSystemInstruction,
-        };
-        applyGeminiThinkingConfig(config, model);
+          const config: any = {
+            systemInstruction: roccoSystemInstruction,
+          };
+          applyGeminiThinkingConfig(config, model);
 
-        const generatePromise = ai.models.generateContent({
-          model,
-          contents: geminiContents,
-          config,
-        });
-
-        const response: any = await Promise.race([generatePromise, timeoutPromise]);
-        const replyText = response.text?.trim();
-        if (replyText && replyText.length > 0) {
-          const usage = response.usageMetadata || {};
-          console.info('[Rocco /assistant/chat] OK', {
+          const generatePromise = ai.models.generateContent({
             model,
-            durationMs: Date.now() - startedAt,
-            promptTokens: usage.promptTokenCount ?? null,
-            cachedTokens: usage.cachedContentTokenCount ?? null,
-            outputTokens: usage.candidatesTokenCount ?? null,
+            contents: geminiContents,
+            config,
           });
-          return res.json({
-            reply: replyText,
-            model: `Rocco (${model})`,
-            hasKey: true,
-          });
+
+          const response: any = await Promise.race([generatePromise, timeoutPromise]);
+          const replyText = response.text?.trim();
+          if (replyText && replyText.length > 0) {
+            const usage = response.usageMetadata || {};
+            console.info('[Rocco /assistant/chat] OK', {
+              model,
+              durationMs: Date.now() - startedAt,
+              attachedFilesCount: chatAttachedFiles.length,
+              promptTokens: usage.promptTokenCount ?? null,
+              cachedTokens: usage.cachedContentTokenCount ?? null,
+              outputTokens: usage.candidatesTokenCount ?? null,
+            });
+            return res.json({
+              reply: replyText,
+              model: `Rocco (${model})`,
+              hasKey: true,
+              attachedFile: primaryAttachedFile,
+            });
+          }
+          attemptErrors.push({ model, error: new Error(`Réponse vide du modèle ${model}`) });
+        } catch (err: any) {
+          attemptErrors.push({ model, error: err });
+          console.warn(`[Rocco /assistant/chat] ${model} échoué (${Date.now() - startedAt}ms): ${err?.message || err}`);
+          const statusCode = getGeminiStatusCode(err);
+          if (statusCode === 401 || statusCode === 403) {
+            break;
+          }
+        } finally {
+          if (timer) clearTimeout(timer);
         }
-        attemptErrors.push({ model, error: new Error(`Réponse vide du modèle ${model}`) });
-      } catch (err: any) {
-        attemptErrors.push({ model, error: err });
-        console.warn(`[Rocco /assistant/chat] ${model} échoué (${Date.now() - startedAt}ms): ${err?.message || err}`);
-        const statusCode = getGeminiStatusCode(err);
-        if (statusCode === 401 || statusCode === 403) {
-          break;
-        }
-      } finally {
-        if (timer) clearTimeout(timer);
       }
+    } finally {
+      await Promise.allSettled(mediaCleanups.map((fn) => fn()));
     }
 
     const primaryErr = pickPrimaryGeminiError(attemptErrors.map((a) => a.error));
@@ -4970,12 +5099,12 @@ ${promptMissions.map(m => `- [${m.code}] (${m.id}) ${String(m.title || '').slice
 Consigne de Valentine : "${instruction || 'Écoute attentivement cet enregistrement audio ou analyse ce fichier.'}"
 Fichier : "${file ? file.originalname : 'Saisie textuelle directe'}" (${!file ? 'Texte' : (isAudio ? 'Note vocale audio' : (isImage ? 'Image' : 'Document PDF'))})
 
-RÈGLE N°1 — QUESTION VOCALE vs ACTION À ENREGISTRER (CRITIQUE) :
+RÈGLE N°1 — QUESTION / ANALYSE DE DOCUMENT vs ACTION À ENREGISTRER (CRITIQUE) :
 - Pour un audio, commence TOUJOURS par transcrire fidèlement mot pour mot ce que Valentine dit dans "transcript".
-- Si Valentine POSE UNE QUESTION ou demande une consultation / un récapitulatif / un tableau / un chiffre / un mail (ex. "Donne-moi mon tableau de pointage", "Quels sont mes derniers pointages ?", "Combien d'heures j'ai sur Fréjus ?", "Où en est le dossier BF50 ?", "Quelles sont mes factures impayées ?"), mets :
+- Si Valentine POSE UNE QUESTION ou demande une consultation / un récapitulatif / un tableau / un chiffre / un mail, OU si elle joint un PDF/document et demande de l'expliquer, le décortiquer, le résumer ou l'éclairer (ex. "je comprends rien au doc, tu peux m'éclairer", "décortique ce PDF", "tu vois le pdf ?", "Donne-moi mon tableau de pointage"), mets :
   "intent": "chat_question", "transcript": "<sa demande exacte>", "actions": [] !
-- Ne crée JAMAIS d'action "field_note" ou "activity" lorsqu'elle pose simplement une question !
-- Si Valentine DICTE des heures à pointer, des constatations terrain à enregistrer, un reçu/frais, une photo, une feuille d'émargement ou un document à classer, mets "intent": "actions" et remplis "actions".
+- Ne crée JAMAIS d'action "field_note" ou "activity" lorsqu'elle pose simplement une question ou demande d'analyser/expliquer un document !
+- Si Valentine DICTE des heures à pointer, des constatations terrain à enregistrer, un reçu/frais, une photo, une feuille d'émargement ou un document à classer directement, mets "intent": "actions" et remplis "actions".
 
 RÈGLE N°2 — MULTI-POINTAGES / MULTI-DOSSIERS :
 - Si Valentine dicte ou écrit PLUSIEURS pointages (sur le même dossier avec des catégories distinctes comme Trajet + Expertise, OU sur PLUSIEURS dossiers différents), renvoie UN ÉLÉMENT PAR POINTAGE dans le tableau "actions" !
@@ -5128,17 +5257,25 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
       }
     }
 
-    // 2b. Voice question routed cleanly to conversational chat (never turns a question into a fake field_note!)
+    // 2b. Voice or document question routed cleanly to conversational chat (preserve non-audio file so chat can read it!)
     if (detectedIntent === 'chat_question') {
       if (file && file.originalname.startsWith('note_vocale_')) {
         try { fs.unlinkSync(file.path); } catch {}
       }
+      const preservedFile = file && !isAudio
+        ? {
+            filename: file.filename,
+            original_name: file.originalname,
+            mime_type: (file.mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase(),
+            size: file.size,
+          }
+        : null;
       return res.json({
         success: true,
         intent: 'chat_question',
         transcript: transcriptText,
         model: modelUsed,
-        file: null,
+        file: preservedFile,
         summary: overallSummary,
         action: null,
         actions: [],
@@ -5677,10 +5814,14 @@ apiRouter.post('/assistant/commit-action', (req, res) => {
         `).run(updatedSection, updatedRaw, mission.id);
       } else {
         const draftId = `rd-${uuidv4().slice(0, 8)}`;
+        const initFacts = targetSection === 'section_facts' ? noteText : '';
+        const initObs = targetSection === 'section_observations' ? noteText : '';
+        const initAnalysis = targetSection === 'section_analysis' ? noteText : '';
+        const initConclusions = targetSection === 'section_conclusions' ? noteText : '';
         db.prepare(`
           INSERT INTO report_drafts (id, mission_id, mission_code, title, version, section_facts, section_observations, section_analysis, section_conclusions, raw_field_notes)
-          VALUES (?, ?, ?, ?, 1, '', ?, '', '', ?)
-        `).run(draftId, mission.id, mission.code, `Rapport d'expertise — ${mission.title}`, noteText, noteEntry);
+          VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+        `).run(draftId, mission.id, mission.code, `Rapport d'expertise — ${mission.title}`, initFacts, initObs, initAnalysis, initConclusions, noteEntry);
       }
 
       // 2. If hours were specified in the note/audio, also record a vacation
@@ -5789,11 +5930,24 @@ apiRouter.post('/assistant/commit-action', (req, res) => {
       const docOriginalName = original_name || payload.document_title || 'Document';
       const cat = payload.document_category || 'autre';
       const caption = (payload.document_title || payload.label || 'Pièce de procédure').trim();
+      const safeDiskName = sanitizeUploadBasename(docFilename);
+      const diskPath = safeDiskName ? path.join(uploadsDir, safeDiskName) : '';
+      const realSize = diskPath && fs.existsSync(diskPath) ? fs.statSync(diskPath).size : 1024;
+      const lowerOrig = docOriginalName.toLowerCase();
+      const realMime = lowerOrig.endsWith('.pdf')
+        ? 'application/pdf'
+        : lowerOrig.endsWith('.png')
+        ? 'image/png'
+        : /\.(jpg|jpeg)$/i.test(lowerOrig)
+        ? 'image/jpeg'
+        : lowerOrig.endsWith('.docx')
+        ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        : 'application/pdf';
 
       db.prepare(`
         INSERT INTO documents (id, mission_id, mission_code, filename, original_name, mime_type, file_size, category, caption, is_selected_for_report)
-        VALUES (?, ?, ?, ?, ?, 'application/pdf', 1024, ?, ?, 0)
-      `).run(id, mission.id, mission.code, docFilename, docOriginalName, cat, caption);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      `).run(id, mission.id, mission.code, docFilename, docOriginalName, realMime, realSize, cat, caption);
 
       if (payload.deadline) {
         db.prepare(`

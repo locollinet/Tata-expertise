@@ -66,6 +66,7 @@ interface Message {
   retryable?: boolean;
   retryPrompt?: string;
   attachedFile?: { name: string; size: number; url?: string };
+  sourceDocument?: { filename: string; original_name: string; mime_type?: string; size?: number };
   actionCard?: ActionCardData;
   actionCards?: ActionCardData[];
   batchCommitted?: boolean;
@@ -102,6 +103,12 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [filePreview, setFilePreview] = useState<string | null>(null);
+  const [activeChatFile, setActiveChatFile] = useState<{
+    filename: string;
+    original_name: string;
+    mime_type: string;
+    size: number;
+  } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [cardMissionSearch, setCardMissionSearch] = useState<Record<string, string>>({});
 
@@ -386,7 +393,69 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       return isPointage || isExpense;
     };
 
+    const isDocumentAnalysisQuestion = (text: string): boolean => {
+      const t = text.trim().toLowerCase();
+      if (!t) return false;
+      const isExplicitFilingOrExpense = /\b(classe|classer|range|ranger|archive|archiver|pointe|pointer|note\s+de\s+frais|enregistre\s+(?:ce|le|la|un|une)|ajoute\s+(?:ce|le|la|un|une)\s+(?:frais|re[cç]u|photo|pi[eè]ce)|feuille\s+d[' ]?[eé]margement|nouveau\s+dossier|cr[eé]e\s+le\s+dossier)\b/i.test(t);
+      if (isExplicitFilingOrExpense) return false;
+      return (
+        t.includes('?') ||
+        /\b(comprends?|comprendre|[eé]clair|analys|d[eé]cortiqu|expliqu|r[eé]sum|synth[eè]s|synth[eé]tis|lis\b|lire\b|vois\b|qu[' ]?est-ce|c[' ]?est\s+quoi|d[eé]taill|chronologi|tradui|extrai|compar|v[eé]rifi|dis-moi|que\s+dit|que\s+contient|points?\s+cl[eé]s?|m[' ]?aider|aide-moi)\b/i.test(t)
+      );
+    };
+
     try {
+      const chatHistoryPayload = messages.slice(-6).map((m) => ({
+        role: m.sender === 'user' ? 'user' : 'model',
+        sender: m.sender,
+        text: m.text,
+      }));
+
+      // Direct multimodal Q&A when a non-audio document (PDF/image/text) is uploaded with an analysis question
+      if (fileToUpload && !isVoiceUpload && isDocumentAnalysisQuestion(query)) {
+        const res = await api.askAssistant({
+          message: query,
+          missionId: selectedMissionId || undefined,
+          file: fileToUpload,
+          history: chatHistoryPayload,
+        });
+
+        if (res.attachedFile?.filename) {
+          pendingIngestFilesRef.current.set(res.attachedFile.filename, fileToUpload);
+          setActiveChatFile(res.attachedFile);
+        }
+
+        if (res.kind === 'error') {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `err-${Date.now()}`,
+              sender: 'assistant',
+              text: res.error || res.reply || "Erreur de communication avec Gemini.",
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              model: res.status ? `Gemini ${res.status}` : undefined,
+              hasKey: res.hasKey,
+              isError: true,
+              retryable: res.retryable !== false,
+              retryPrompt: query,
+            },
+          ]);
+          return;
+        }
+
+        const assistantMsg: Message = {
+          id: `a-${Date.now()}`,
+          sender: 'assistant',
+          text: res.reply,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          model: res.model,
+          hasKey: res.hasKey,
+          sourceDocument: res.attachedFile,
+        };
+        setMessages((prev) => [...prev, assistantMsg]);
+        return;
+      }
+
       if (fileToUpload || isDirectActionCommand(query)) {
         // Multi-modal, voice or direct text-pointage Ingestion via /api/assistant/ingest
         const formData = new FormData();
@@ -406,17 +475,27 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
           );
         }
 
-        // Voice question -> route seamlessly to conversational chat so Rocco answers directly (e.g. Tableau de pointage)
+        // Voice or document question -> route seamlessly to conversational chat WITH any uploaded document preserved
         if (res.intent === 'chat_question') {
+          const preservedDoc = res.file?.filename
+            ? {
+                filename: res.file.filename,
+                original_name: res.file.original_name || fileToUpload?.name || res.file.filename,
+                mime_type: res.file.mime_type || fileToUpload?.type || 'application/pdf',
+                size: res.file.size || fileToUpload?.size || 0,
+              }
+            : activeChatFile;
+
+          if (res.file?.filename && preservedDoc) {
+            setActiveChatFile(preservedDoc);
+          }
+
           const chatQuery = spokenTranscript || query || res.summary || 'Fais-moi le point.';
           const chatRes = await api.askAssistant({
             message: chatQuery,
             missionId: selectedMissionId || undefined,
-            history: messages.slice(-6).map((m) => ({
-              role: m.sender === 'user' ? 'user' : 'model',
-              sender: m.sender,
-              text: m.text,
-            })),
+            attachedFiles: preservedDoc ? [preservedDoc] : undefined,
+            history: chatHistoryPayload,
           });
           if (chatRes.kind === 'error') {
             setMessages((prev) => [
@@ -442,6 +521,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             model: chatRes.model,
             hasKey: chatRes.hasKey,
+            sourceDocument: chatRes.attachedFile || preservedDoc || undefined,
           };
           setMessages((prev) => [...prev, assistantMsg]);
           return;
@@ -503,15 +583,12 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
 
         setMessages((prev) => [...prev, assistantMsg]);
       } else {
-        // Standard conversational chat
+        // Standard conversational chat (preserves activeChatFile in context across follow-up turns)
         const res = await api.askAssistant({
           message: query,
           missionId: selectedMissionId || undefined,
-          history: messages.slice(-6).map((m) => ({
-            role: m.sender === 'user' ? 'user' : 'model',
-            sender: m.sender,
-            text: m.text,
-          })),
+          attachedFiles: activeChatFile ? [activeChatFile] : undefined,
+          history: chatHistoryPayload,
         });
 
         if (res.kind === 'error') {
@@ -539,6 +616,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           model: res.model,
           hasKey: res.hasKey,
+          sourceDocument: res.attachedFile || activeChatFile || undefined,
         };
 
         setMessages((prev) => [...prev, assistantMsg]);
@@ -870,14 +948,73 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
   };
 
   const handleReset = () => {
+    setActiveChatFile(null);
     setMessages([
       {
         id: `w-${Date.now()}`,
         sender: 'assistant',
-        text: `Conversation réinitialisée. Posez votre question ou dictez vos pointages au micro 🎙️.`,
+        text: `Conversation réinitialisée. Posez votre question, déposez un PDF à décortiquer ou dictez vos pointages au micro 🎙️.`,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       },
     ]);
+  };
+
+  const handleOpenReinjectNote = (msgId: string, replyText: string) => {
+    const defMissionId = selectedMissionId || currentMission?.id || null;
+    const defMissionCode = currentMission?.code || missions.find((ms) => ms.id === defMissionId)?.code || null;
+    setMessages((prev) =>
+      prev.map((msg) =>
+        msg.id === msgId
+          ? {
+              ...msg,
+              actionCard: {
+                action_type: 'field_note',
+                confidence: 1,
+                matched_mission_id: defMissionId,
+                matched_mission_code: defMissionCode,
+                summary: 'Réinjecter cette analyse dans le dossier',
+                payload: {
+                  section: 'section_analysis',
+                  notes: replyText.trim(),
+                  hours: 0,
+                  date: new Date().toISOString().slice(0, 10),
+                },
+              },
+            }
+          : msg
+      )
+    );
+  };
+
+  const handleOpenArchiveDoc = (
+    msgId: string,
+    doc: { filename: string; original_name: string; mime_type?: string; size?: number }
+  ) => {
+    const defMissionId = selectedMissionId || currentMission?.id || null;
+    const defMissionCode = currentMission?.code || missions.find((ms) => ms.id === defMissionId)?.code || null;
+    const cleanTitle = doc.original_name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() || doc.original_name;
+    setMessages((prev) =>
+      prev.map((msg) =>
+        msg.id === msgId
+          ? {
+              ...msg,
+              actionCard: {
+                action_type: 'document',
+                confidence: 1,
+                matched_mission_id: defMissionId,
+                matched_mission_code: defMissionCode,
+                summary: `Classer « ${doc.original_name} » dans le dossier`,
+                filename: doc.filename,
+                original_filename: doc.original_name,
+                payload: {
+                  document_title: cleanTitle,
+                  document_category: 'technique',
+                },
+              },
+            }
+          : msg
+      )
+    );
   };
 
   // Quick suggestions tailored to current view
@@ -2003,13 +2140,14 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                   )}
                 </div>
 
-                {/* Footer of message (time + copy action) */}
-                <div className="flex items-center space-x-2 mt-1 px-1 text-[11px] text-slate-400">
+                {/* Footer of message (time + copy + reinject into dossier) */}
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1 px-1 text-[11px] text-slate-400">
                   <span>{m.timestamp}</span>
-                  {!isUser && (
+                  {!isUser && !m.isError && (
                     <button
+                      type="button"
                       onClick={() => handleCopy(m.id, m.text)}
-                      className="inline-flex items-center space-x-1 text-slate-500 hover:text-slate-800 transition-colors"
+                      className="inline-flex items-center space-x-1 text-slate-500 hover:text-slate-800 transition-colors cursor-pointer"
                       title="Copier la réponse"
                     >
                       {copiedId === m.id ? (
@@ -2023,6 +2161,28 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                           <span className="text-[10px]">Copier</span>
                         </>
                       )}
+                    </button>
+                  )}
+                  {!isUser && !m.isError && m.id !== 'welcome' && !m.id.startsWith('w-') && (!m.actionCard || m.actionCard.cancelled) && !m.actionCards && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenReinjectNote(m.id, m.text)}
+                      className="inline-flex items-center space-x-1 text-[#0f3854] hover:text-cyan-700 font-semibold transition-colors cursor-pointer"
+                      title="Réinjecter cette réponse dans le brouillon de rapport d'un dossier"
+                    >
+                      <BookOpen className="w-3 h-3" />
+                      <span className="text-[10px]">Réinjecter dans un dossier</span>
+                    </button>
+                  )}
+                  {!isUser && !m.isError && m.sourceDocument && (!m.actionCard || m.actionCard.cancelled) && !m.actionCards && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenArchiveDoc(m.id, m.sourceDocument!)}
+                      className="inline-flex items-center space-x-1 text-indigo-700 hover:text-indigo-900 font-semibold transition-colors cursor-pointer"
+                      title={`Classer ${m.sourceDocument.original_name} dans les pièces d'un dossier`}
+                    >
+                      <FileText className="w-3 h-3" />
+                      <span className="text-[10px]">Classer le document</span>
                     </button>
                   )}
                   {m.model && (
@@ -2064,6 +2224,31 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
             ))}
           </div>
         </div>
+
+        {/* Active Document in Conversation Context (Follow-up Q&A memory) */}
+        {activeChatFile && !selectedFile && (
+          <div className="px-3 py-1.5 bg-indigo-50/80 border-t border-indigo-100 flex items-center justify-between text-xs">
+            <div className="flex items-center space-x-2 truncate">
+              <FileText className="w-4 h-4 text-indigo-700 shrink-0" />
+              <span className="text-[11px] text-indigo-950 font-semibold truncate">
+                Document en contexte : {activeChatFile.original_name}
+              </span>
+              {activeChatFile.size > 0 && (
+                <span className="text-[10px] text-indigo-600 shrink-0">
+                  ({Math.max(1, Math.round(activeChatFile.size / 1024))} Ko)
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveChatFile(null)}
+              className="p-1 text-indigo-400 hover:text-indigo-800 rounded transition-colors cursor-pointer"
+              title="Retirer le document du contexte de la discussion"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Attached File Staging Area (Before sending) */}
         {selectedFile && (

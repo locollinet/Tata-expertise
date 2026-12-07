@@ -616,7 +616,13 @@ export const api = {
   }),
 
   // AI Assistant (Gemini Flash & Ingestion Terrain)
-  askAssistant: async (data: { message: string; history?: any[]; missionId?: string }): Promise<{
+  askAssistant: async (data: {
+    message: string;
+    history?: any[];
+    missionId?: string;
+    file?: File | null;
+    attachedFiles?: Array<{ filename: string; original_name?: string; mime_type?: string; size?: number }>;
+  }): Promise<{
     kind?: 'error';
     status?: number;
     error?: string;
@@ -624,12 +630,34 @@ export const api = {
     reply: string;
     model?: string;
     hasKey: boolean;
+    attachedFile?: { filename: string; original_name: string; mime_type: string; size: number };
   }> => {
-    const res = await fetch(`${BASE_URL}/assistant/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
+    let res: Response;
+    if (data.file) {
+      const fd = new FormData();
+      fd.append('file', data.file);
+      fd.append('message', data.message);
+      if (data.missionId) fd.append('missionId', data.missionId);
+      if (data.history) fd.append('history', JSON.stringify(data.history));
+      if (data.attachedFiles && data.attachedFiles.length > 0) {
+        fd.append('attachedFiles', JSON.stringify(data.attachedFiles));
+      }
+      res = await fetch(`${BASE_URL}/assistant/chat`, {
+        method: 'POST',
+        body: fd,
+      });
+    } else {
+      res = await fetch(`${BASE_URL}/assistant/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: data.message,
+          history: data.history,
+          missionId: data.missionId,
+          attachedFiles: data.attachedFiles,
+        }),
+      });
+    }
     const contentType = res.headers.get('content-type') || '';
     const rawText = await res.text();
     let parsed: any = null;
