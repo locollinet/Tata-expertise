@@ -16,6 +16,7 @@ import {
   MissionDocument,
   Mission,
   Activity,
+  Invoice,
   ClientDirectoryEntry,
   GuaranteeType,
   GUARANTEE_TYPE_OPTIONS,
@@ -25,6 +26,7 @@ import {
   DeliverableType,
 } from '@shared/types.js';
 import { MissionRatesSettings } from '../components/MissionRatesSettings.js';
+import { EditInvoiceModal } from '../components/EditInvoiceModal.js';
 import {
   syncFileToLocalMacFolder,
   syncComptaFileToMac,
@@ -211,6 +213,9 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
   };
 
   const [expandedMissionInvoiceId, setExpandedMissionInvoiceId] = useState<string | null>(null);
+  const [confirmCancelInvoiceId, setConfirmCancelInvoiceId] = useState<string | null>(null);
+  const [invoiceActionBusyId, setInvoiceActionBusyId] = useState<string | null>(null);
+  const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
   const rawSubtab = new URLSearchParams(window.location.search).get('subtab');
   const rawVolet = new URLSearchParams(window.location.search).get('volet');
   const resolveInitialVolet = (s: string | null): DossierVoletKey => {
@@ -520,6 +525,19 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
   const damageLines: DamageLine[] = mission.damage_lines || [];
   const issuedReports: IssuedReport[] = mission.issued_reports || [];
   const missionInvoices: any[] = mission.invoices || [];
+  const draftInvoices = missionInvoices.filter((inv: any) => inv.status === 'brouillon');
+  const invoiceNumberById: Record<string, string> = {};
+  for (const inv of missionInvoices) {
+    if (inv?.id && inv?.invoice_number) {
+      invoiceNumberById[inv.id] = inv.invoice_number;
+    }
+  }
+  const hasReservedActivities = (mission.activities || []).some(
+    (a: any) => a.status === 'reserve' || a.status === 'brouillon_facture'
+  );
+  const hasReservedExpenses = (mission.expenses || []).some(
+    (e: any) => e.status === 'reserve' || e.status === 'brouillon_facture'
+  );
 
   // Filter documents by volet
   const docsContrats = allDocuments.filter((d) => d.section === 'contrats' || ['contrat', 'contrat_client'].includes(d.category));
@@ -926,15 +944,79 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
         subFolder: VALENTINE_FOLDERS.honoraires,
         fileName,
         data: blob,
+        nativeOnly: true,
       });
       await syncComptaFileToMac({
         month: (inv.date || '').slice(0, 7),
         subFolder: 'Factures_emises',
         fileName,
         data: blob,
+        nativeOnly: true,
       });
     } catch (err: any) {
       showToast(err.message, 'error');
+    }
+  };
+
+  const handleSaveEditedInvoice = async (payload: {
+    id: string;
+    client_name: string;
+    client_address: string;
+    subject: string;
+    advance_amount: number;
+    lines: any[];
+  }) => {
+    try {
+      const res = await api.updateInvoice(payload.id, {
+        client_name: payload.client_name,
+        client_address: payload.client_address,
+        subject: payload.subject,
+        advance_amount: payload.advance_amount,
+        lines: payload.lines,
+      });
+      setEditingInvoice(null);
+      showToast(`${res.message} (Net à payer : ${res.netPayable.toFixed(2).replace('.', ',')} € TTC)`);
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      await loadData();
+      onDataChanged?.();
+      void flushPendingSyncToFirestore();
+    } catch (err: any) {
+      showToast(err?.message || 'Erreur lors de la modification de la facture.', 'error');
+    }
+  };
+
+  const handleCancelDraftInvoice = async (inv: any) => {
+    setInvoiceActionBusyId(inv.id);
+    try {
+      await api.cancelInvoice(inv.id);
+      setConfirmCancelInvoiceId(null);
+      showToast(`Brouillon ${inv.invoice_number} supprimé : vos pointages et frais sont de nouveau modifiables et supprimables.`);
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      await loadData();
+      onDataChanged?.();
+      void flushPendingSyncToFirestore();
+    } catch (err: any) {
+      showToast(err?.message || 'Erreur lors de la suppression du brouillon.', 'error');
+    } finally {
+      setInvoiceActionBusyId(null);
+    }
+  };
+
+  const handleEmitDraftInvoice = async (inv: any) => {
+    setInvoiceActionBusyId(inv.id);
+    try {
+      await api.emitInvoice(inv.id);
+      setConfirmCancelInvoiceId(null);
+      showToast(`Facture ${inv.invoice_number} émise ! Téléchargement de Facture_${inv.invoice_number}.docx lancé.`);
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      await loadData();
+      onDataChanged?.();
+      void flushPendingSyncToFirestore();
+      await handleDownloadInvoiceDocx(inv);
+    } catch (err: any) {
+      showToast(err?.message || "Erreur lors de l'émission de la facture.", 'error');
+    } finally {
+      setInvoiceActionBusyId(null);
     }
   };
 
@@ -2117,6 +2199,105 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                 </div>
               </div>
 
+              {/* BANDEAU VISIBLE EN HAUT DU DOSSIER SI UN BROUILLON DE FACTURE EST EN COURS */}
+              {draftInvoices.length > 0 && (
+                <div className="bg-amber-50/95 border-2 border-amber-300 rounded-2xl p-4 space-y-2.5 text-xs">
+                  <div className="flex items-start gap-2">
+                    <Receipt className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-extrabold text-amber-950 uppercase tracking-wide">
+                        Facture en préparation (brouillon) sur {mission.code}
+                      </span>
+                      <p className="text-[11px] text-amber-900 mt-0.5">
+                        Ce brouillon n&apos;est pas encore validé en comptabilité. Vous pouvez télécharger le Word, corriger l&apos;adresse ou les lignes, puis cliquer sur <strong>Valider &amp; Émettre</strong>.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    {draftInvoices.map((draftInv: any) => (
+                      <div
+                        key={draftInv.id}
+                        className="bg-white rounded-xl border border-amber-200 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-extrabold text-[#0f3854]">
+                              N° {draftInv.invoice_number}
+                            </span>
+                            <span className="font-bold text-slate-900">
+                              {Number(draftInv.net_payable ?? draftInv.total_ttc ?? 0).toFixed(2).replace('.', ',')} € TTC
+                            </span>
+                            <span className="text-[11px] text-slate-500">
+                              ({Number(draftInv.total_ht || 0).toFixed(2).replace('.', ',')} € HT)
+                            </span>
+                          </div>
+                          {draftInv.client_address && (
+                            <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                              Destinataire : {draftInv.client_name} — {String(draftInv.client_address).replace(/\n+/g, ', ')}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadInvoiceDocx(draftInv)}
+                            className="inline-flex items-center space-x-1 px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Word (.docx)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingInvoice(draftInv)}
+                            className="inline-flex items-center space-x-1 px-2.5 py-1.5 bg-sky-50 hover:bg-sky-100 text-[#0f3854] border border-sky-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Modifier</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={invoiceActionBusyId === draftInv.id}
+                            onClick={() => handleEmitDraftInvoice(draftInv)}
+                            className="inline-flex items-center space-x-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Valider &amp; Émettre</span>
+                          </button>
+                          {confirmCancelInvoiceId === draftInv.id ? (
+                            <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1">
+                              <button
+                                type="button"
+                                disabled={invoiceActionBusyId === draftInv.id}
+                                onClick={() => handleCancelDraftInvoice(draftInv)}
+                                className="px-2 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer"
+                              >
+                                Confirmer
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmCancelInvoiceId(null)}
+                                className="px-1.5 py-0.5 bg-white text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
+                              >
+                                Non
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmCancelInvoiceId(draftInv.id)}
+                              className="inline-flex items-center space-x-1 px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-[11px] font-semibold cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Annuler brouillon</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Formulaire actualisation de l'enjeu (pliable) */}
               {showUpdateStake && (
                 <form
@@ -2506,12 +2687,15 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                         />
                       </div>
                       <div>
-                        <label className="block font-medium text-slate-700 mb-1">Adresse facturation Client</label>
-                        <input
-                          type="text"
+                        <label className="block font-medium text-slate-700 mb-1">
+                          Adresse facturation Client <span className="text-[10px] text-slate-400 font-normal">(1 ligne par élément)</span>
+                        </label>
+                        <textarea
+                          rows={3}
                           value={billingAddress}
                           onChange={(e) => setBillingAddress(e.target.value)}
-                          className="w-full rounded-lg border-slate-300 p-2 border bg-white"
+                          placeholder={"25 Quai Lamandé\n76600 LE HAVRE"}
+                          className="w-full rounded-lg border-slate-300 p-2 border bg-white leading-snug"
                         />
                       </div>
                     </div>
@@ -2741,6 +2925,27 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                             {mission.broker_name || '—'}
                             {mission.broker_reference ? ` (${mission.broker_reference})` : ''}
                           </span>
+                        </div>
+                        <div className="pt-1.5 border-t border-slate-200/60 space-y-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-500">Adresse facturation :</span>
+                            <button
+                              type="button"
+                              onClick={() => setEditingParties(true)}
+                              className="text-[10px] font-bold text-[#0f3854] hover:underline cursor-pointer"
+                            >
+                              ✎ Modifier
+                            </button>
+                          </div>
+                          {mission.billing_address ? (
+                            <p className="text-[11px] text-slate-800 whitespace-pre-line font-medium leading-snug bg-white/80 rounded-lg px-2 py-1.5 border border-slate-200/70">
+                              {mission.billing_address}
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-amber-700 italic">
+                              Non renseignée (cliquez sur Modifier pour la définir)
+                            </p>
+                          )}
                         </div>
                       </div>
 
@@ -3100,13 +3305,100 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                     </div>
                   )}
 
+                  {hasReservedActivities && (
+                    <div className="p-3 bg-amber-50/90 border border-amber-200 rounded-xl text-[11px] text-amber-900 space-y-2">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <p className="leading-relaxed">
+                          Les lignes marquées <strong>« Brouillon »</strong> ne sont pas perdues : elles sont simplement incluses dans{' '}
+                          {draftInvoices.length > 0 ? (
+                            <>
+                              le brouillon de facture{' '}
+                              <strong className="font-mono">{draftInvoices.map((d: any) => d.invoice_number).join(', ')}</strong>
+                            </>
+                          ) : (
+                            'un brouillon de facture'
+                          )}{' '}
+                          en attente. Supprimez ce brouillon pour retrouver les icônes <em>Modifier / Supprimer</em> sur vos pointages.
+                        </p>
+                      </div>
+                      {draftInvoices.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 pl-6">
+                          {draftInvoices.map((draftInv: any) =>
+                            confirmCancelInvoiceId === draftInv.id ? (
+                              <div key={draftInv.id} className="inline-flex items-center gap-1.5 bg-white px-2 py-1 rounded-lg border border-rose-200">
+                                <span className="text-[11px] font-semibold text-rose-700">
+                                  Annuler {draftInv.invoice_number} et libérer les pointages ?
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={invoiceActionBusyId === draftInv.id}
+                                  onClick={() => handleCancelDraftInvoice(draftInv)}
+                                  className="px-2 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  {invoiceActionBusyId === draftInv.id ? 'Suppression…' : 'Oui, annuler'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmCancelInvoiceId(null)}
+                                  className="px-2 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
+                                >
+                                  Non
+                                </button>
+                              </div>
+                            ) : (
+                              <div key={draftInv.id} className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDownloadInvoiceDocx(draftInv)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-slate-100 text-slate-800 border border-amber-300 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>Word (.docx)</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingInvoice(draftInv)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-sky-50 text-[#0f3854] border border-amber-300 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                                >
+                                  <Edit3 className="w-3 h-3" />
+                                  <span>Modifier {draftInv.invoice_number}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={invoiceActionBusyId === draftInv.id}
+                                  onClick={() => handleEmitDraftInvoice(draftInv)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>Valider &amp; Émettre</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmCancelInvoiceId(draftInv.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-rose-50 text-rose-700 border border-amber-300 hover:border-rose-300 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Annuler brouillon</span>
+                                </button>
+                              </div>
+                            )
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {(mission.activities || []).length === 0 ? (
                     <p className="py-6 text-center text-xs text-slate-400 bg-slate-50/50 rounded-xl">
                       Aucun temps pointé sur ce dossier.
                     </p>
                   ) : (
                     <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden text-xs max-h-72 overflow-y-auto">
-                      {(mission.activities || []).map((act: any) => (
+                      {(mission.activities || []).map((act: any) => {
+                        const isReservedAct = act.status === 'reserve' || act.status === 'brouillon_facture';
+                        const linkedInvNum = act.invoice_id ? invoiceNumberById[act.invoice_id] : undefined;
+                        return (
                         <div key={act.id} className="p-2.5 flex items-center justify-between hover:bg-slate-50 gap-2">
                           <div className="min-w-0">
                             <span className="font-semibold text-slate-900 block truncate">
@@ -3138,14 +3430,24 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                               <>
                                 <button
                                   type="button"
-                                  disabled={act.status !== 'a_facturer'}
+                                  disabled={act.status !== 'a_facturer' && !isReservedAct}
                                   onClick={() => {
+                                    if (isReservedAct) {
+                                      document.getElementById('dossier-invoices-section')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                      return;
+                                    }
                                     if (act.status !== 'a_facturer') return;
                                     setEditingActId(act.id);
                                     setEditActHours(String(act.hours));
                                   }}
-                                  className={`text-right ${act.status === 'a_facturer' ? 'hover:underline cursor-pointer' : 'cursor-default'}`}
-                                  title={act.status === 'a_facturer' ? 'Cliquer pour ajuster les heures' : undefined}
+                                  className={`text-right ${act.status === 'a_facturer' || isReservedAct ? 'hover:underline cursor-pointer' : 'cursor-default'}`}
+                                  title={
+                                    act.status === 'a_facturer'
+                                      ? 'Cliquer pour ajuster les heures'
+                                      : isReservedAct
+                                      ? `Inclus dans le brouillon de facture ${linkedInvNum || ''}. Supprimez ce brouillon ci-dessous pour modifier ou supprimer ce pointage.`
+                                      : undefined
+                                  }
                                 >
                                   <span className="font-bold text-slate-900 block">
                                     {Number(act.total_ht).toFixed(2).replace('.', ',')} € HT
@@ -3154,7 +3456,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                     className={`text-[10px] font-semibold ${
                                       act.status === 'facture'
                                         ? 'text-emerald-700'
-                                        : (act.status === 'reserve' || act.status === 'brouillon_facture')
+                                        : isReservedAct
                                         ? 'text-amber-700'
                                         : 'text-[#0f3854]'
                                     }`}
@@ -3162,8 +3464,10 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                     {act.hours}h •{' '}
                                     {act.status === 'facture'
                                       ? 'Facturé'
-                                      : (act.status === 'reserve' || act.status === 'brouillon_facture')
-                                      ? 'En brouillon'
+                                      : isReservedAct
+                                      ? linkedInvNum
+                                        ? `Brouillon ${linkedInvNum}`
+                                        : 'Facture brouillon'
                                       : 'À facturer'}
                                   </span>
                                 </button>
@@ -3193,7 +3497,8 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -3226,6 +3531,14 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {hasReservedExpenses && (
+                    <div className="p-2.5 bg-amber-50/90 border border-amber-200 rounded-xl text-[11px] text-amber-900 flex items-center justify-between gap-2">
+                      <span>
+                        Certains frais sont inclus dans un <strong>brouillon de facture</strong>. Supprimez le brouillon ci-dessous pour les modifier ou supprimer.
+                      </span>
+                    </div>
+                  )}
 
                   {(mission.expenses || []).length === 0 ? (
                     <div className="py-6 text-center text-xs text-slate-400 bg-slate-50/50 rounded-xl space-y-1.5">
@@ -3340,7 +3653,9 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                     {exp.status === 'facture'
                                       ? 'Facturé'
                                       : (exp.status === 'reserve' || exp.status === 'brouillon_facture')
-                                      ? 'En brouillon'
+                                      ? (exp.invoice_id && invoiceNumberById[exp.invoice_id]
+                                        ? `Brouillon ${invoiceNumberById[exp.invoice_id]}`
+                                        : 'Facture brouillon')
                                       : 'À facturer'}
                                   </span>
                                 </button>
@@ -3444,7 +3759,8 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                 </td>
                                 <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
                                   <div>
-                                    Émise : <strong>{(inv.date || '').split('-').reverse().join('/')}</strong>
+                                    {inv.status === 'brouillon' ? 'Préparée : ' : 'Émise : '}
+                                    <strong>{(inv.date || '').split('-').reverse().join('/')}</strong>
                                     {timePart && <span className="text-[10px] text-slate-400 ml-1">({timePart})</span>}
                                   </div>
                                   {inv.payment_date && (
@@ -3503,15 +3819,71 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                       : 'Émise'}
                                   </span>
                                 </td>
-                                <td className="py-2.5 px-3 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDownloadInvoiceDocx(inv)}
-                                    className="inline-flex items-center space-x-1 px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[11px] font-semibold transition-colors"
-                                  >
-                                    <Download className="w-3 h-3 text-slate-500" />
-                                    <span>.docx</span>
-                                  </button>
+                                <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadInvoiceDocx(inv)}
+                                      className="inline-flex items-center space-x-1 px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[11px] font-semibold transition-colors cursor-pointer"
+                                    >
+                                      <Download className="w-3 h-3 text-slate-500" />
+                                      <span>.docx</span>
+                                    </button>
+                                    {inv.status !== 'annule' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingInvoice(inv)}
+                                        title="Modifier l'adresse client, l'objet ou les lignes de cette facture"
+                                        className="inline-flex items-center space-x-1 px-2.5 py-1 bg-sky-50 hover:bg-sky-100 text-[#0f3854] rounded text-[11px] font-semibold transition-colors cursor-pointer"
+                                      >
+                                        <Edit3 className="w-3 h-3" />
+                                        <span>Modifier</span>
+                                      </button>
+                                    )}
+                                    {inv.status === 'brouillon' && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          disabled={invoiceActionBusyId === inv.id}
+                                          onClick={() => handleEmitDraftInvoice(inv)}
+                                          title="Finaliser et émettre cette note d'honoraires"
+                                          className="inline-flex items-center space-x-1 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                                        >
+                                          <Check className="w-3 h-3" />
+                                          <span>Émettre</span>
+                                        </button>
+                                        {confirmCancelInvoiceId === inv.id ? (
+                                          <div className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5">
+                                            <button
+                                              type="button"
+                                              disabled={invoiceActionBusyId === inv.id}
+                                              onClick={() => handleCancelDraftInvoice(inv)}
+                                              className="px-2 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                            >
+                                              {invoiceActionBusyId === inv.id ? '…' : 'Confirmer'}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setConfirmCancelInvoiceId(null)}
+                                              className="px-1.5 py-0.5 bg-white hover:bg-slate-100 text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
+                                            >
+                                              Non
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmCancelInvoiceId(inv.id)}
+                                            title="Supprimer ce brouillon et libérer les pointages/frais inclus (aucun pointage n'est supprimé)"
+                                            className="inline-flex items-center space-x-1 px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded text-[11px] font-semibold transition-colors cursor-pointer"
+                                          >
+                                            <Trash2 className="w-3 h-3" />
+                                            <span>Supprimer brouillon</span>
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
                                 </td>
                               </tr>
                               {isExpanded && lines.length > 0 && (
@@ -5716,6 +6088,13 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Modal d'édition directe d'une facture (adresse client, objet, lignes) */}
+      <EditInvoiceModal
+        invoice={editingInvoice}
+        onClose={() => setEditingInvoice(null)}
+        onSave={handleSaveEditedInvoice}
+      />
     </div>
   );
 };

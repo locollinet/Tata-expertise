@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Sparkles, Check, Pencil, Undo2, X } from 'lucide-react';
+import { Calendar, FolderKanban, Clock, Receipt, Calculator, Plus, Sparkles, Check, Pencil, Undo2, X, AlertTriangle, RefreshCw, ExternalLink } from 'lucide-react';
 import { Header } from './components/Header.js';
 import { RecentMissionsBar } from './components/RecentMissionsBar.js';
 import { QuickCommandPalette } from './components/QuickCommandPalette.js';
@@ -22,9 +22,12 @@ import { auth } from './firebase.js';
 import {
   hydrateBackendFromFirestore,
   scheduleAutoSyncToFirestore,
-  flushPendingSyncToFirestore,
   isAuthorizedCabinetEmail,
   subscribeToCabinetWorkspace,
+  retryCloudSyncNow,
+  getCloudSyncStatusDetail,
+  CloudSyncStatusDetail,
+  FIREBASE_BLAZE_UPGRADE_URL,
 } from './utils/firestoreSync.js';
 
 const RECENT_MISSIONS_KEY = 'vp_recent_mission_ids';
@@ -64,6 +67,8 @@ export function App() {
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [hydratingCloud, setHydratingCloud] = useState(false);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatusDetail>(() => getCloudSyncStatusDetail());
+  const [retryingCloudSync, setRetryingCloudSync] = useState(false);
 
   // Sync browser URL & history without full page reload
   const updateURL = (tab: string, missionId?: string | null, replace = false, volet?: DossierVoletKey) => {
@@ -242,7 +247,7 @@ export function App() {
   const activateCabinetSession = async () => {
     setHydratingCloud(true);
     try {
-      await hydrateBackendFromFirestore(true);
+      await hydrateBackendFromFirestore(true, false, 'cold_start');
     } catch (err) {
       console.warn('[Firestore] Hydratation initiale ignorée :', err);
     }
@@ -258,6 +263,14 @@ export function App() {
   };
 
   useEffect(() => {
+    const handleCloudSyncActivity = (ev: Event) => {
+      const detail = (ev as CustomEvent<CloudSyncStatusDetail>).detail;
+      if (detail?.state) {
+        setCloudSyncStatus(detail);
+      }
+    };
+    window.addEventListener('vp-cloud-sync-activity', handleCloudSyncActivity);
+
     const unsubAuth = onAuthStateChanged(auth, async (u) => {
       if (realtimeUnsubRef.current) {
         realtimeUnsubRef.current();
@@ -282,7 +295,7 @@ export function App() {
       try {
         const currentMissions = await api.getMissions();
         if (currentMissions.length === 0) {
-          const res = await hydrateBackendFromFirestore(true);
+          const res = await hydrateBackendFromFirestore(true, false, 'cold_start');
           if (res.hydrated) {
             await refreshData(false, true);
           }
@@ -301,6 +314,7 @@ export function App() {
 
     return () => {
       unsubAuth();
+      window.removeEventListener('vp-cloud-sync-activity', handleCloudSyncActivity);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('vp-cloud-rehydrated', handleCloudRehydrated);
       if (realtimeUnsubRef.current) {
@@ -430,8 +444,8 @@ export function App() {
 
       recordRecentMission(mission.id);
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
-      await refreshData(true, true);
-      void flushPendingSyncToFirestore();
+      // api.addActivity() already scheduled incremental coalesced sync to Firestore
+      await refreshData(false, true);
 
       setFlashToast({
         activity: createdActivity,
@@ -461,8 +475,7 @@ export function App() {
     try {
       await api.deleteActivity(flashToast.activity.id);
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
-      await refreshData(true, true);
-      void flushPendingSyncToFirestore();
+      await refreshData(false, true);
       setFlashToast((prev) => (prev ? { ...prev, undoing: false, undone: true } : null));
       scheduleToastDismiss(2500);
     } catch (err) {
@@ -546,6 +559,59 @@ export function App() {
         urgentCount={summary?.urgent_actions?.length || 0}
         unbilledTotal={summary?.total_unbilled_ht || 0}
       />
+
+      {/* Bandeau d'alerte persistant en cas d'échec de sauvegarde Cloud Firebase (zéro erreur silencieuse) */}
+      {cloudSyncStatus.state === 'error' && (
+        <div
+          role="alert"
+          className="bg-rose-600 text-white border-b border-rose-700 px-3 sm:px-6 py-2.5 shadow-sm"
+        >
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-200" />
+              <div className="min-w-0 leading-snug">
+                <span className="font-extrabold">
+                  Sauvegarde Cloud Firebase en échec
+                  {cloudSyncStatus.isQuotaError ? ' (Quota gratuit atteint)' : ''} :
+                </span>{' '}
+                <span className="text-rose-50">
+                  {cloudSyncStatus.errorMessage ||
+                    'Vos dernières saisies ne sont pas encore sécurisées dans le Cloud. Ne fermez pas cet onglet avant de réessayer.'}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {cloudSyncStatus.isQuotaError && (
+                <a
+                  href={FIREBASE_BLAZE_UPGRADE_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-300 hover:bg-amber-200 text-slate-950 font-extrabold transition-colors whitespace-nowrap"
+                >
+                  <span>Passer en Pay-as-you-go (Blaze)</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
+              <button
+                type="button"
+                disabled={retryingCloudSync}
+                onClick={async () => {
+                  setRetryingCloudSync(true);
+                  try {
+                    await retryCloudSyncNow();
+                  } finally {
+                    setRetryingCloudSync(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-rose-700 hover:bg-rose-50 font-bold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${retryingCloudSync ? 'animate-spin' : ''}`} />
+                <span>{retryingCloudSync ? 'Sauvegarde…' : 'Réessayer maintenant'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Barre visuelle « Mes dossiers récents & épinglés » (1 clic souris) */}
       <RecentMissionsBar
@@ -659,7 +725,7 @@ export function App() {
             onOpenQuickAdd={(mId) => handleOpenQuickAdd(mId, 'activity')}
             onEditActivity={handleOpenEditActivity}
             onOpenAssistant={() => setIsAssistantOpen(true)}
-            onDataChanged={() => refreshData(true, true)}
+            onDataChanged={() => refreshData(false, true)}
           />
         )}
 

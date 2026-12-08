@@ -9,8 +9,12 @@ import {
   getFirestoreCabinetStatus,
   pushCabinetStateToFirestore,
   hydrateBackendFromFirestore,
+  retryCloudSyncNow,
+  getCloudSyncStatusDetail,
   FirestoreCabinetStatus,
   CloudSyncActivityState,
+  CloudSyncStatusDetail,
+  FIREBASE_BLAZE_UPGRADE_URL,
 } from '../utils/firestoreSync.js';
 import { 
   getLocalSyncStatus, 
@@ -57,7 +61,8 @@ export const Header: React.FC<HeaderProps> = ({
   // Automatic cloud save status
   const [showCloudModal, setShowCloudModal] = useState(false);
   const [cloudStatus, setCloudStatus] = useState<FirestoreCabinetStatus | null>(null);
-  const [cloudActivity, setCloudActivity] = useState<CloudSyncActivityState>('synced');
+  const [cloudDetail, setCloudDetail] = useState<CloudSyncStatusDetail>(() => getCloudSyncStatusDetail());
+  const cloudActivity: CloudSyncActivityState = cloudDetail.state === 'idle' ? 'synced' : cloudDetail.state;
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudFeedback, setCloudFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -84,9 +89,9 @@ export const Header: React.FC<HeaderProps> = ({
       setSyncLastPath(s.lastPath);
     };
     const handleSyncActivity = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ state?: CloudSyncActivityState }>).detail;
+      const detail = (ev as CustomEvent<CloudSyncStatusDetail>).detail;
       if (detail?.state) {
-        setCloudActivity(detail.state);
+        setCloudDetail(detail);
       }
     };
     refreshSync();
@@ -323,14 +328,14 @@ export const Header: React.FC<HeaderProps> = ({
                   cloudActivity === 'syncing'
                     ? 'text-sky-600 bg-sky-50'
                     : cloudActivity === 'error'
-                    ? 'text-amber-700 bg-amber-50 hover:bg-amber-100'
+                    ? 'text-rose-700 bg-rose-100 hover:bg-rose-200 animate-pulse'
                     : 'text-emerald-700 hover:bg-slate-100'
                 }`}
                 title={
                   cloudActivity === 'error'
-                    ? 'Connexion interrompue — la sauvegarde reprendra automatiquement dès le retour du réseau'
+                    ? cloudDetail.errorMessage || 'Échec de sauvegarde Cloud Firebase — cliquez pour réessayer'
                     : cloudStatus?.hasCloudData
-                    ? `Sauvegarde Cloud active (${cloudStatus.totalMissions} dossiers, ${cloudStatus.totalInvoices} factures)`
+                    ? `Sauvegarde Cloud incrémentale active (${cloudStatus.totalMissions} dossiers, ${cloudStatus.totalInvoices} factures)`
                     : 'Sauvegarde Cloud automatique active'
                 }
                 aria-label="Statut de sauvegarde Cloud"
@@ -647,33 +652,75 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
 
             <div className="space-y-3 text-xs">
-              <div className={`p-3.5 rounded-xl border space-y-1 ${
+              <div className={`p-3.5 rounded-xl border space-y-1.5 ${
                 cloudActivity === 'error'
-                  ? 'bg-amber-50 border-amber-200 text-amber-950'
+                  ? 'bg-rose-50 border-rose-300 text-rose-950'
                   : 'bg-emerald-50 border-emerald-200 text-emerald-900'
               }`}>
                 <div className="font-bold flex items-center space-x-1.5">
                   {cloudActivity === 'error' ? (
-                    <CloudOff className="w-4 h-4 text-amber-600 shrink-0" />
+                    <CloudOff className="w-4 h-4 text-rose-600 shrink-0" />
                   ) : (
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   )}
                   <span>
                     {cloudActivity === 'error'
-                      ? 'Connexion momentanément interrompue'
-                      : 'Tout est synchronisé automatiquement en temps réel'}
+                      ? cloudDetail.isQuotaError
+                        ? 'Quota gratuit Firebase atteint'
+                        : 'Sauvegarde Cloud en échec'
+                      : 'Synchronisation incrémentale active (multi-onglets sécurisé)'}
                   </span>
                 </div>
                 <p className="text-[11px] leading-relaxed">
                   {cloudActivity === 'error'
-                    ? 'Vérifiez votre connexion Internet : la synchronisation automatique reprendra dès que le réseau sera rétabli.'
-                    : 'Vous n’avez rien à cliquer : chaque modification faite sur votre Mac ou votre iPhone est enregistrée et partagée automatiquement entre tous vos appareils.'}
+                    ? cloudDetail.errorMessage ||
+                      'La sauvegarde Cloud a échoué. Cliquez sur « Réessayer maintenant » ci-dessous.'
+                    : 'Seules les données modifiées sont envoyées vers Firebase (environ 30× moins de quota consommé) et plusieurs onglets ouverts sur le même Mac ne peuvent plus s’écraser.'}
                 </p>
                 {cloudStatus?.hasCloudData && (
-                  <p className={`pt-1 text-[11px] font-medium ${cloudActivity === 'error' ? 'text-amber-800' : 'text-emerald-800'}`}>
+                  <p className={`pt-1 text-[11px] font-medium ${cloudActivity === 'error' ? 'text-rose-800' : 'text-emerald-800'}`}>
                     {cloudStatus.totalMissions} dossiers · {cloudStatus.totalInvoices} factures · {cloudStatus.totalAccountingEntries} écritures compta
                     {cloudStatus.updatedAt ? ` — Mis à jour le ${new Date(cloudStatus.updatedAt).toLocaleString('fr-FR')}` : ''}
                   </p>
+                )}
+                {cloudActivity === 'error' && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1.5">
+                    <button
+                      type="button"
+                      disabled={cloudBusy}
+                      onClick={async () => {
+                        setCloudBusy(true);
+                        setCloudFeedback(null);
+                        try {
+                          const ok = await retryCloudSyncNow();
+                          await refreshCloudStatus();
+                          if (ok) {
+                            setCloudFeedback({
+                              type: 'success',
+                              text: 'Sauvegarde Cloud rétablie et synchronisée avec succès.',
+                            });
+                          }
+                        } finally {
+                          setCloudBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${cloudBusy ? 'animate-spin' : ''}`} />
+                      <span>Réessayer maintenant</span>
+                    </button>
+                    {cloudDetail.isQuotaError && (
+                      <a
+                        href={FIREBASE_BLAZE_UPGRADE_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-300 hover:bg-amber-200 text-slate-950 font-bold"
+                      >
+                        <span>Passer en Pay-as-you-go (Blaze)</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    )}
+                  </div>
                 )}
               </div>
 

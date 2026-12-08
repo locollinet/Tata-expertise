@@ -21,8 +21,8 @@ import {
   ACTIVITY_CATEGORY_LABELS,
   Mission,
 } from '@shared/types.js';
+import { compareMissionCodesChrono } from '@shared/missionOrder.js';
 import { api } from '../api.js';
-import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 
 export interface WeeklyEnrichedActivity extends Activity {
   mission_title?: string;
@@ -32,6 +32,8 @@ export interface WeeklyEnrichedActivity extends Activity {
   billing_threshold?: number;
   mission_hourly_rate?: number;
   mission_travel_rate?: number;
+  invoice_number?: string | null;
+  invoice_status?: string | null;
 }
 
 interface WeeklyTimesheetGridProps {
@@ -238,36 +240,20 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
     return map;
   }, [weekActivities]);
 
-  // Build ordered row list: all missions with activity this week + manually added rows
+  // Build ordered row list: all missions with activity this week + manually added rows,
+  // sorted oldest -> newest matching Valentine's Excel Pointage naming convention
   const gridRows = useMemo(() => {
-    const seen = new Set<string>();
-    const orderedIds: string[] = [];
-
-    // First, missions that already have hours logged this week (sorted by most recent activity date)
-    const weekMissionLastDate = new Map<string, string>();
+    const idSet = new Set<string>();
     for (const act of weekActivities) {
-      const prev = weekMissionLastDate.get(act.mission_id);
-      if (!prev || act.date > prev) {
-        weekMissionLastDate.set(act.mission_id, act.date);
-      }
-    }
-    const loggedIds = Array.from(weekMissionLastDate.keys()).sort((a, b) =>
-      (weekMissionLastDate.get(b) || '').localeCompare(weekMissionLastDate.get(a) || '')
-    );
-    for (const id of loggedIds) {
-      if (!seen.has(id)) {
-        seen.add(id);
-        orderedIds.push(id);
-      }
+      idSet.add(act.mission_id);
     }
     for (const id of extraMissionIds) {
-      if (!seen.has(id) && missionById.has(id)) {
-        seen.add(id);
-        orderedIds.push(id);
+      if (missionById.has(id)) {
+        idSet.add(id);
       }
     }
 
-    return orderedIds.map((mId) => {
+    const rows = Array.from(idSet).map((mId) => {
       const m = missionById.get(mId);
       const fallbackAct = weekActivities.find((a) => a.mission_id === mId);
       let rowHours = 0;
@@ -293,6 +279,9 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
         hasLoggedEntries,
       };
     });
+
+    rows.sort((a, b) => compareMissionCodesChrono(a.code, b.code));
+    return rows;
   }, [weekActivities, extraMissionIds, missionById, weekDays, cellMap]);
 
   // Column totals (per day) and grand week totals
@@ -472,7 +461,6 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
       });
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       await onActivitiesMutated();
-      void flushPendingSyncToFirestore();
       const msg = `${formatHoursFr(parsed)} h enregistrées sur ${activeCellRow.code} (${formatDayFullFr(activeCell.dateIso)}).`;
       showBanner('success', msg);
       if (keepOpen) {
@@ -530,7 +518,6 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
       });
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       await onActivitiesMutated();
-      void flushPendingSyncToFirestore();
       setEditingEntryId(null);
       showBanner('success', `Pointage mis à jour (${formatHoursFr(parsed)} h sur ${activeCellRow.code}).`);
     } catch (err: any) {
@@ -548,7 +535,6 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
       await api.deleteActivity(act.id);
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       await onActivitiesMutated();
-      void flushPendingSyncToFirestore();
       showBanner('info', `Pointage supprimé (${formatHoursFr(act.hours)} h).`);
     } catch (err: any) {
       setCellError(err?.message || 'Erreur lors de la suppression.');
@@ -1106,10 +1092,15 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
                               Facturé
                             </span>
                           ) : isReserved ? (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => onNavigateToMission(act.mission_code)}
+                              title={`Rattaché au brouillon de facture ${act.invoice_number || ''}. Ouvrez le dossier pour supprimer ce brouillon et modifier ou supprimer ce pointage.`}
+                              className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2 py-0.5 rounded-md shrink-0 cursor-pointer"
+                            >
                               <Lock className="w-3 h-3" />
-                              En brouillon
-                            </span>
+                              {act.invoice_number ? `Brouillon ${act.invoice_number}` : 'Facture brouillon'}
+                            </button>
                           ) : (
                             <div className="flex items-center gap-1 shrink-0">
                               <button

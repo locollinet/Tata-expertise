@@ -508,6 +508,7 @@ export async function syncComptaFileToMac(params: {
   subFolder?: 'Justificatifs' | 'Factures_emises';
   fileName: string;
   data: File | Blob;
+  nativeOnly?: boolean;
 }): Promise<{ synced: boolean; path?: string; method?: string }> {
   const status = getLocalSyncStatus();
   if (!status.connected) return { synced: false };
@@ -546,7 +547,7 @@ export async function syncComptaFileToMac(params: {
       console.warn('Synchronisation dossier Compta Mac ignorée :', err);
       return { synced: false };
     }
-  } else if (status.mode === 'safari_auto') {
+  } else if (status.mode === 'safari_auto' && !params.nativeOnly) {
     try {
       const url = URL.createObjectURL(params.data);
       const a = document.createElement('a');
@@ -581,6 +582,7 @@ export async function syncFileToLocalMacFolder(params: {
   fileName: string;
   data: File | Blob;
   month?: string;
+  nativeOnly?: boolean;
 }): Promise<{ synced: boolean; path?: string; method?: string }> {
   // Règle Valentine : tous les justificatifs de frais vont dans le dossier Compta séparé des dossiers techniques
   if (params.subFolder === 'Justificatifs_Frais') {
@@ -591,6 +593,7 @@ export async function syncFileToLocalMacFolder(params: {
       subFolder: 'Justificatifs',
       fileName: prefixedName,
       data: params.data,
+      nativeOnly: params.nativeOnly,
     });
   }
 
@@ -634,7 +637,7 @@ export async function syncFileToLocalMacFolder(params: {
       console.warn('Synchronisation dossier local Mac ignorée :', err);
       return { synced: false };
     }
-  } else if (status.mode === 'safari_auto') {
+  } else if (status.mode === 'safari_auto' && !params.nativeOnly) {
     try {
       const url = URL.createObjectURL(params.data);
       const a = document.createElement('a');

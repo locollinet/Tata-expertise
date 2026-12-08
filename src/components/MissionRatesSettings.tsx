@@ -25,7 +25,6 @@ export const MissionRatesSettings: React.FC<MissionRatesSettingsProps> = ({
   const [travelRate, setTravelRate] = useState<number>(mission.custom_travel_rate ?? STANDARD_TRAVEL_RATE);
   const [kmRate, setKmRate] = useState<number>(mission.custom_km_rate ?? STANDARD_KM_RATE);
   const [billingThreshold, setBillingThreshold] = useState<number>(mission.custom_billing_threshold ?? STANDARD_THRESHOLD);
-  const [vatRate, setVatRate] = useState<number>(mission.custom_vat_rate ?? STANDARD_VAT_RATE);
 
   const [saving, setSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState(false);
@@ -35,15 +34,13 @@ export const MissionRatesSettings: React.FC<MissionRatesSettingsProps> = ({
     hourlyRate !== STANDARD_HOURLY_RATE ||
     travelRate !== STANDARD_TRAVEL_RATE ||
     kmRate !== STANDARD_KM_RATE ||
-    billingThreshold !== STANDARD_THRESHOLD ||
-    vatRate !== STANDARD_VAT_RATE;
+    billingThreshold !== STANDARD_THRESHOLD;
 
   const handleResetToStandard = () => {
     setHourlyRate(STANDARD_HOURLY_RATE);
     setTravelRate(STANDARD_TRAVEL_RATE);
     setKmRate(STANDARD_KM_RATE);
     setBillingThreshold(STANDARD_THRESHOLD);
-    setVatRate(STANDARD_VAT_RATE);
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -60,7 +57,7 @@ export const MissionRatesSettings: React.FC<MissionRatesSettingsProps> = ({
         custom_travel_rate: Number(travelRate),
         custom_km_rate: Number(kmRate),
         custom_billing_threshold: Number(billingThreshold),
-        custom_vat_rate: Number(vatRate),
+        custom_vat_rate: STANDARD_VAT_RATE,
       });
 
       // 2. Also persist settings in Firestore cloud when signed in with a verified account
@@ -73,7 +70,7 @@ export const MissionRatesSettings: React.FC<MissionRatesSettingsProps> = ({
             custom_travel_rate: Number(travelRate),
             custom_km_rate: Number(kmRate),
             custom_billing_threshold: Number(billingThreshold),
-            custom_vat_rate: Number(vatRate),
+            custom_vat_rate: STANDARD_VAT_RATE,
             updated_by: user.uid,
             updated_at: new Date().toISOString(),
           });
@@ -238,26 +235,12 @@ export const MissionRatesSettings: React.FC<MissionRatesSettingsProps> = ({
           </div>
         </div>
 
-        {/* TVA standard section */}
-        <div className="p-4 bg-slate-50/50 rounded-xl border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600">
-          <div className="flex items-center space-x-2">
-            <Shield className="w-4 h-4 text-[#0f3854]" />
-            <span>
-              <strong>Taux de TVA appliqué : </strong>{(vatRate * 100).toFixed(0)}% (taux normal sur prestations et frais refacturés).
-            </span>
-          </div>
-          <div className="flex items-center space-x-2">
-            <label className="font-semibold text-slate-700">Taux de TVA :</label>
-            <select
-              value={vatRate}
-              onChange={(e) => setVatRate(parseFloat(e.target.value))}
-              className="bg-white border border-slate-200 rounded-md px-2 py-1 text-xs font-bold"
-            >
-              <option value={0.20}>20% (Standard France)</option>
-              <option value={0.10}>10% (Taux intermédiaire)</option>
-              <option value={0.00}>0% (Exonération / Autoliquidation)</option>
-            </select>
-          </div>
+        {/* TVA standard section (20% fixe) */}
+        <div className="p-4 bg-slate-50/50 rounded-xl border border-slate-200/80 flex items-center gap-2 text-xs text-slate-600">
+          <Shield className="w-4 h-4 text-[#0f3854] shrink-0" />
+          <span>
+            <strong>Taux de TVA appliqué : 20%</strong> (taux normal sur les honoraires et les frais refacturés).
+          </span>
         </div>
 
         {/* Action buttons */}

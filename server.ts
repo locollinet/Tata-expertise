@@ -3,10 +3,11 @@ import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
 import dotenv from 'dotenv';
-import { createServer as createViteServer } from 'vite';
 import { initDatabase, db } from './server/db.ts';
 import { apiRouter } from './server/api.ts';
 import { seedData } from './server/seed.ts';
+import { ensureDecember2026ExactSnapshot } from './server/decemberReconcile.ts';
+import { ensureExternalInvoices2026109And110 } from './server/externalInvoicesMigration.ts';
 
 dotenv.config();
 
@@ -35,6 +36,8 @@ initDatabase();
 // Ensure database has initial or upgraded 10-year historical seed
 try {
   seedData();
+  ensureDecember2026ExactSnapshot();
+  ensureExternalInvoices2026109And110();
 } catch (e) {
   console.error('[VP Expertise] Error checking/seeding DB:', e);
 }
@@ -78,6 +81,7 @@ async function startServer() {
     }
   } else {
     process.env.DISABLE_HMR = 'true';
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

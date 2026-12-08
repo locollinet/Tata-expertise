@@ -7,6 +7,8 @@ import { fileURLToPath } from 'url';
 import { initDatabase, db } from './db.ts';
 import { apiRouter } from './api.ts';
 import { seedData } from './seed.ts';
+import { ensureDecember2026ExactSnapshot } from './decemberReconcile.ts';
+import { ensureExternalInvoices2026109And110 } from './externalInvoicesMigration.ts';
 
 dotenv.config();
 
@@ -21,6 +23,8 @@ initDatabase();
 
 // Ensure database has initial or upgraded 10-year historical seed
 seedData();
+ensureDecember2026ExactSnapshot();
+ensureExternalInvoices2026109And110();
 
 app.use(cors());
 app.use(express.json());

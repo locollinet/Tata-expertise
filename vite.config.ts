@@ -12,6 +12,9 @@ export default defineConfig(() => {
         '@shared': path.resolve(process.cwd(), 'shared'),
       },
     },
+    build: {
+      sourcemap: false,
+    },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.

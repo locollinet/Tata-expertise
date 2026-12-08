@@ -15,8 +15,69 @@ import type { Invoice, InvoiceLine, ReportDraft, Attendee, Photo, DamageLine, De
 import { parseGuaranteeTypes } from '../shared/types.ts';
 import { BASE_VALENTINE_FOLDERS, JUDICIAL_VALENTINE_FOLDERS, VALENTINE_FOLDERS, resolveValentineExportFolder } from '../shared/folderMapping.ts';
 import JSZip from 'jszip';
+import { ensureDecember2026ExactSnapshot, DEC_2026_EXCEL_MIGRATION_KEY } from './decemberReconcile.ts';
+import { ensureExternalInvoices2026109And110, EXTERNAL_INVOICES_109_110_MIGRATION_KEY } from './externalInvoicesMigration.ts';
 
 export const apiRouter = Router();
+
+const SERVER_INSTANCE_ID = uuidv4();
+
+function getSyncMeta(key: string): string | null {
+  try {
+    const row = db.prepare('SELECT value FROM sync_meta WHERE key = ?').get(key) as { value: string } | undefined;
+    return row ? row.value : null;
+  } catch {
+    return null;
+  }
+}
+
+function setSyncMeta(key: string, value: string): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)').run(key, value);
+  } catch {
+    // Ignore if table not initialized yet
+  }
+}
+
+function recordLocalMutation(): number {
+  const nextCounter = Number(getSyncMeta('mutation_counter') || '0') + 1;
+  const nowIso = new Date().toISOString();
+  setSyncMeta('mutation_counter', String(nextCounter));
+  setSyncMeta('last_local_mutation_at', nowIso);
+  return nextCounter;
+}
+
+const NON_MUTATING_SYNC_PATHS = [
+  '/sync/import-state',
+  '/sync/mark-cloud-synced',
+  '/assistant/chat',
+  '/assistant/ingest',
+  '/deliverable-docx',
+  '/parse-attendance-sheet',
+  '/clean-notes',
+  '/compta/bank-reconciliation',
+  '/photos/ai-caption',
+  '/report/ai-draft',
+  '/extract-deadlines',
+  '/field-notes/transcribe',
+  '/knowledge/import-file',
+];
+
+// Track every successful mutating API write so realtime cloud snapshots from another tab never wipe un-pushed edits
+apiRouter.use((req, res, next) => {
+  const method = req.method.toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    const isReadOnlyPost = NON_MUTATING_SYNC_PATHS.some((p) => req.path.includes(p));
+    if (!isReadOnlyPost) {
+      res.on('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 400) {
+          recordLocalMutation();
+        }
+      });
+    }
+  }
+  next();
+});
 
 export function createGeminiClient(apiKey: string): GoogleGenAI {
   if (String(process.env.AI_BACKEND || '').toLowerCase() === 'vertex') {
@@ -275,12 +336,12 @@ function getMissionUnbilledStats(missionId: string) {
 
   const billed = db.prepare(`
     SELECT COALESCE(SUM(total_ht), 0) as billed_ht, COUNT(*) as inv_count
-    FROM invoices WHERE mission_id = ? AND status != 'annule'
+    FROM invoices WHERE mission_id = ? AND status NOT IN ('annule', 'brouillon')
   `).get(missionId) as { billed_ht: number; inv_count: number };
 
   const lastInv = db.prepare(`
     SELECT date, invoice_number FROM invoices
-    WHERE mission_id = ? AND status != 'annule'
+    WHERE mission_id = ? AND status NOT IN ('annule', 'brouillon')
     ORDER BY date DESC, invoice_number DESC LIMIT 1
   `).get(missionId) as { date: string; invoice_number: string } | undefined;
 
@@ -417,11 +478,11 @@ apiRouter.get('/dashboard', (_req, res) => {
 
   // 5. Monthly revenue (latest billing month, e.g. Novembre 2026)
   const latestMonthRow = db.prepare(`
-    SELECT MAX(strftime('%Y-%m', date)) as m FROM invoices WHERE status != 'annule'
+    SELECT MAX(strftime('%Y-%m', date)) as m FROM invoices WHERE status NOT IN ('annule', 'brouillon')
   `).get() as { m?: string } | undefined;
   const currentMonth = latestMonthRow?.m || '2026-11';
   const revenueObj = db.prepare(`
-    SELECT COALESCE(SUM(total_ht), 0) as rev FROM invoices WHERE strftime('%Y-%m', date) = ? AND status != 'annule'
+    SELECT COALESCE(SUM(total_ht), 0) as rev FROM invoices WHERE strftime('%Y-%m', date) = ? AND status NOT IN ('annule', 'brouillon')
   `).get(currentMonth) as { rev: number };
 
   // 6. Frais déclarés en attente de justificatif (photos de tickets de train, taxi, hôtel, repas)
@@ -834,7 +895,7 @@ apiRouter.get('/missions', (req, res) => {
   for (const row of db.prepare(`
     SELECT mission_id, COALESCE(SUM(total_ht), 0) as billed_ht, COUNT(*) as inv_count,
            MAX(date) as last_invoice_date, MAX(invoice_number) as last_invoice_number
-    FROM invoices WHERE status != 'annule' GROUP BY mission_id
+    FROM invoices WHERE status NOT IN ('annule', 'brouillon') GROUP BY mission_id
   `).all() as any[]) {
     invMap.set(row.mission_id, {
       billed_ht: Math.round(row.billed_ht * 100) / 100,
@@ -1209,6 +1270,23 @@ apiRouter.put('/missions/:id', (req, res) => {
         existing.id
       );
 
+      // Synchronise l'adresse de facturation, le client et les références sur les brouillons et factures émises non encore réglées de ce dossier
+      db.prepare(`
+        UPDATE invoices SET
+          client_name = ?,
+          client_address = ?,
+          case_title = ?,
+          client_ref = ?,
+          updated_at = datetime('now')
+        WHERE mission_id = ? AND status IN ('brouillon', 'emis')
+      `).run(
+        resolvedClient,
+        resolvedBillingAddr || `${resolvedClient}\nService Sinistres`,
+        m.title ?? existing.title,
+        m.case_reference ?? existing.case_reference,
+        existing.id
+      );
+
       // Cascade mission code change atomically to all linked records
       if (resolvedCode !== existing.code) {
         const missionIdLinkedTables = [
@@ -1276,9 +1354,12 @@ apiRouter.get('/activities', (req, res) => {
            m.status as mission_status,
            COALESCE(m.custom_billing_threshold, 3500) as billing_threshold,
            COALESCE(m.custom_hourly_rate, 190) as mission_hourly_rate,
-           COALESCE(m.custom_travel_rate, 135) as mission_travel_rate
+           COALESCE(m.custom_travel_rate, 135) as mission_travel_rate,
+           inv.invoice_number as invoice_number,
+           inv.status as invoice_status
     FROM activities a
     LEFT JOIN missions m ON a.mission_id = m.id
+    LEFT JOIN invoices inv ON a.invoice_id = inv.id
     ${whereClause}
     ORDER BY a.date DESC, a.created_at DESC, a.id DESC
   `;
@@ -1408,9 +1489,7 @@ apiRouter.post('/expenses', upload.single('receipt'), (req, res) => {
   const qty = Number(quantity);
   const up = Number(unit_price);
   const total_ht = Math.round(qty * up * 100) / 100;
-  const vat_rate = customVatRate !== undefined
-    ? Number(customVatRate)
-    : (category === 'km' || category === 'train' ? 0 : (category === 'repas' || category === 'hotel' || category === 'taxi' ? 0.10 : 0.20));
+  const vat_rate = customVatRate !== undefined ? Number(customVatRate) : 0.20;
   const vat_amount = Math.round(total_ht * vat_rate * 100) / 100;
   const total_ttc = Math.round((total_ht + vat_amount) * 100) / 100;
 
@@ -1564,6 +1643,9 @@ function computeNextGlobalInvoiceNumber(year?: number): string {
       maxSeq = seq;
     }
   }
+  if (targetYear === 2026 && maxSeq < 110) {
+    maxSeq = 110;
+  }
   return `${targetYear}-${String(maxSeq + 1).padStart(3, '0')}`;
 }
 
@@ -1600,7 +1682,7 @@ apiRouter.get('/invoices/:id', (req, res) => {
   });
 });
 
-// Prepare a draft invoice from selected items with macro-category grouping (matching Valentine's Excel/Word format)
+// Prepare a draft invoice (or emit immediately) from selected items with macro-category grouping (matching Valentine's Excel/Word format)
 apiRouter.post('/invoices/prepare', (req, res) => {
   const {
     mission_id,
@@ -1611,6 +1693,9 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     group_by_category = true,
     date = new Date().toISOString().slice(0, 10),
     split_details = null,
+    client_name,
+    client_address,
+    emit_immediately = false,
   } = req.body;
 
   if (!mission_id || (activity_ids.length === 0 && expense_ids.length === 0)) {
@@ -1811,17 +1896,35 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     }
 
     totalHT = Math.round(totalHT * 100) / 100;
-    const vatRate = mission.custom_vat_rate !== undefined ? Number(mission.custom_vat_rate) : 0.20;
+    const vatRate = 0.20;
     const vatAmount = Math.round(totalHT * vatRate * 100) / 100;
     const totalTTC = Math.round((totalHT + vatAmount) * 100) / 100;
     const advance = Number(advance_amount) || 0;
     const netPayable = Math.round((totalTTC - advance) * 100) / 100;
 
     const prevInvoice = db.prepare(`
-      SELECT date FROM invoices WHERE mission_id = ? AND status != 'annule' ORDER BY date DESC, invoice_number DESC LIMIT 1
+      SELECT date FROM invoices WHERE mission_id = ? AND status NOT IN ('annule', 'brouillon') ORDER BY date DESC, invoice_number DESC LIMIT 1
     `).get(mission.id) as { date: string } | undefined;
     const sinceDate = (prevInvoice?.date || mission.reception_date || '').split('-').reverse().join('/');
     const invoiceSubject = subject || `Mission d’expertise depuis le ${sinceDate}`;
+
+    const resolvedInvClient = (client_name !== undefined && String(client_name).trim())
+      ? String(client_name).trim()
+      : mission.insurance_client;
+    const resolvedInvAddress = (client_address !== undefined && String(client_address).trim())
+      ? String(client_address).trim()
+      : (mission.billing_address || `${resolvedInvClient}\nService Sinistres`);
+    const initialStatus = emit_immediately ? 'emis' : 'brouillon';
+    const itemTargetStatus = emit_immediately ? 'facture' : 'reserve';
+
+    // Si l'adresse de facturation a été renseignée ou corrigée lors de la préparation, on la mémorise aussi sur le dossier
+    if (client_address !== undefined && String(client_address).trim()) {
+      db.prepare("UPDATE missions SET billing_address = ?, updated_at = datetime('now') WHERE id = ?").run(
+        resolvedInvAddress,
+        mission.id
+      );
+      upsertClientDirectory(resolvedInvClient, resolvedInvAddress, mission.client_contact || '', mission.insurer_company || '');
+    }
 
     db.prepare(`
       INSERT INTO invoices (
@@ -1831,13 +1934,14 @@ apiRouter.post('/invoices/prepare', (req, res) => {
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, 'brouillon', 0, ?
+        ?, ?, ?, ?, 0, ?
       )
     `).run(
-      invoiceId, nextNum, mission.id, mission.code, mission.insurance_client,
-      mission.billing_address || `${mission.insurance_client}\nService Sinistres`,
+      invoiceId, nextNum, mission.id, mission.code, resolvedInvClient,
+      resolvedInvAddress,
       invoiceSubject, mission.title, mission.case_reference, mission.code,
       date, totalHT, vatRate, vatAmount, totalTTC, advance, netPayable,
+      initialStatus,
       split_details ? JSON.stringify(split_details) : null
     );
 
@@ -1850,19 +1954,68 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     }
 
     for (const actId of activity_ids) {
-      db.prepare("UPDATE activities SET status = 'reserve', invoice_id = ? WHERE id = ?").run(invoiceId, actId);
+      db.prepare("UPDATE activities SET status = ?, invoice_id = ? WHERE id = ?").run(itemTargetStatus, invoiceId, actId);
     }
     for (const expId of expense_ids) {
-      db.prepare("UPDATE expenses SET status = 'reserve', invoice_id = ? WHERE id = ?").run(invoiceId, expId);
+      db.prepare("UPDATE expenses SET status = ?, invoice_id = ? WHERE id = ?").run(itemTargetStatus, invoiceId, expId);
     }
 
-    return { invoiceId, nextNum, totalHT, vatAmount, totalTTC, netPayable, linesCount: lines.length };
+    if (emit_immediately) {
+      const month = date.slice(0, 7);
+      db.prepare(`
+        INSERT OR REPLACE INTO accounting_entries (id, month, type, piece_number, date, invoice_number, mission_code, object, party, amount_ht, vat_amount, amount_ttc, comment)
+        VALUES (?, ?, 'recette', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        `acc-${nextNum}`, month, `R-${nextNum.split('-')[1] || nextNum}`, date,
+        nextNum, mission.code, `Note d'honoraires n° ${nextNum}`,
+        resolvedInvClient, totalHT, vatAmount, totalTTC, invoiceSubject
+      );
+
+      let ops = parseJsonSafe<any[]>(mission.expertise_operations, []);
+      const existingOpIdx = ops.findIndex((o: any) => o.invoice_number === nextNum);
+      if (existingOpIdx >= 0) {
+        ops[existingOpIdx] = {
+          ...ops[existingOpIdx],
+          invoice_number: nextNum,
+          invoice_amount_ht: totalTTC || totalHT,
+          invoice_date: date,
+          quantum: ops[existingOpIdx].quantum ?? mission.stake_amount ?? null,
+        };
+      } else {
+        const emptySlotIdx = ops.findIndex((o: any) => !o.invoice_number && o.label !== 'Définitif');
+        if (emptySlotIdx >= 0) {
+          ops[emptySlotIdx] = {
+            ...ops[emptySlotIdx],
+            invoice_number: nextNum,
+            invoice_amount_ht: totalTTC || totalHT,
+            invoice_date: date,
+            quantum: ops[emptySlotIdx].quantum ?? mission.stake_amount ?? null,
+          };
+        } else {
+          ops.push({
+            id: `op-${uuidv4().slice(0, 6)}`,
+            label: String(ops.filter((o: any) => o.label !== 'Définitif').length + 1),
+            expertise_date: '',
+            report_date: date,
+            quantum: mission.stake_amount ?? null,
+            invoice_number: nextNum,
+            invoice_amount_ht: totalTTC || totalHT,
+            invoice_date: date,
+          });
+        }
+      }
+      db.prepare('UPDATE missions SET expertise_operations = ? WHERE id = ?').run(JSON.stringify(ops), mission.id);
+    }
+
+    return { invoiceId, nextNum, totalHT, vatAmount, totalTTC, netPayable, linesCount: lines.length, status: initialStatus };
   });
 
   try {
     const result = prepareTransaction();
     res.json({
-      message: "Brouillon de note d'honoraires préparé avec succès",
+      message: emit_immediately
+        ? `Facture ${result.nextNum} émise et enregistrée en comptabilité`
+        : "Brouillon de note d'honoraires préparé avec succès",
       ...result,
     });
   } catch (err: any) {
@@ -1870,12 +2023,12 @@ apiRouter.post('/invoices/prepare', (req, res) => {
   }
 });
 
-// Update draft invoice lines, hours, subject or advance amount
+// Update invoice lines, hours, subject, client address or advance amount
 apiRouter.put('/invoices/:id', (req, res) => {
   const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as any;
   if (!inv) return res.status(404).json({ error: "Facture non trouvée" });
 
-  const { subject, advance_amount, date, lines } = req.body;
+  const { subject, advance_amount, date, lines, client_name, client_address } = req.body;
 
   const updateTx = db.transaction(() => {
     let totalHT = 0;
@@ -1917,8 +2070,17 @@ apiRouter.put('/invoices/:id', (req, res) => {
     const advance = advance_amount !== undefined ? Number(advance_amount) : Number(inv.advance_amount || 0);
     const netPayable = Math.round((totalTTC - advance) * 100) / 100;
 
+    const resolvedClientName = client_name !== undefined && String(client_name).trim()
+      ? String(client_name).trim()
+      : null;
+    const resolvedClientAddress = client_address !== undefined
+      ? String(client_address).trim()
+      : null;
+
     db.prepare(`
       UPDATE invoices SET
+        client_name = COALESCE(?, client_name),
+        client_address = COALESCE(?, client_address),
         subject = COALESCE(?, subject),
         date = COALESCE(?, date),
         advance_amount = ?,
@@ -1928,7 +2090,28 @@ apiRouter.put('/invoices/:id', (req, res) => {
         net_payable = ?,
         updated_at = datetime('now')
       WHERE id = ?
-    `).run(subject ?? null, date ?? null, advance, totalHT, vatAmount, totalTTC, netPayable, inv.id);
+    `).run(resolvedClientName, resolvedClientAddress, subject ?? null, date ?? null, advance, totalHT, vatAmount, totalTTC, netPayable, inv.id);
+
+    // Mémoriser la nouvelle adresse sur le dossier & le carnet client si corrigée
+    if (resolvedClientAddress && inv.mission_id) {
+      db.prepare("UPDATE missions SET billing_address = ?, updated_at = datetime('now') WHERE id = ?").run(
+        resolvedClientAddress,
+        inv.mission_id
+      );
+      upsertClientDirectory(resolvedClientName || inv.client_name, resolvedClientAddress, '', '');
+    }
+
+    // Si la facture est déjà émise en comptabilité, synchroniser aussi l'écriture comptable liée
+    if (inv.status === 'emis' || inv.status === 'regle' || inv.status === 'regle_partiel') {
+      db.prepare(`
+        UPDATE accounting_entries SET
+          party = COALESCE(?, party),
+          amount_ht = ?,
+          vat_amount = ?,
+          amount_ttc = ?
+        WHERE invoice_number = ? AND type = 'recette'
+      `).run(resolvedClientName, totalHT, vatAmount, totalTTC, inv.invoice_number);
+    }
 
     return { totalHT, vatAmount, totalTTC, netPayable };
   });
@@ -2017,8 +2200,8 @@ apiRouter.post('/invoices/:id/emit', (req, res) => {
 apiRouter.post('/invoices/:id/cancel', (req, res) => {
   const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as any;
   if (!inv) return res.status(404).json({ error: "Facture non trouvée" });
-  if (inv.status === 'emis' || inv.status === 'regle') {
-    return res.status(400).json({ error: "Une facture déjà émise ne peut être annulée. Émettez un avoir (note de crédit)." });
+  if (inv.status !== 'brouillon') {
+    return res.status(400).json({ error: "Seul un brouillon de facture peut être supprimé. Pour une facture déjà émise, émettez un avoir (note de crédit)." });
   }
 
   const cancelTx = db.transaction(() => {
@@ -2065,8 +2248,9 @@ apiRouter.get('/invoices/:id/docx', async (req, res) => {
 
   try {
     const docxBuffer = await generateInvoiceDocx(invoiceData);
+    const safeInvNum = String(inv.invoice_number || inv.id).replace(/[^a-zA-Z0-9_-]/g, '_');
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-    res.setHeader('Content-Disposition', `attachment; filename=Facture_${inv.invoice_number}.docx`);
+    res.setHeader('Content-Disposition', `attachment; filename="Facture_${safeInvNum}.docx"`);
     res.send(docxBuffer);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -6370,9 +6554,51 @@ apiRouter.get('/missions/:id/export-zip', async (req, res) => {
 });
 
 // ---------------- SYNCHRONISATION CLOUD FIREBASE FIRESTORE (EXPORT / IMPORT ÉTAT COMPLET) ----------------
+apiRouter.get('/sync/status', (_req, res) => {
+  try {
+    const missionsRow = db.prepare('SELECT COUNT(*) as c FROM missions').get() as { c: number };
+    const activitiesRow = db.prepare('SELECT COUNT(*) as c FROM activities').get() as { c: number };
+    res.json({
+      serverInstanceId: SERVER_INSTANCE_ID,
+      mutationCounter: Number(getSyncMeta('mutation_counter') || '0'),
+      lastLocalMutationAt: getSyncMeta('last_local_mutation_at'),
+      lastCloudUpdatedAt: getSyncMeta('last_cloud_updated_at'),
+      missionsCount: missionsRow.c,
+      activitiesCount: activitiesRow.c,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Erreur de statut de synchronisation.' });
+  }
+});
+
+apiRouter.post('/sync/mark-cloud-synced', (req, res) => {
+  try {
+    const cloudUpdatedAt = typeof req.body?.cloudUpdatedAt === 'string' ? req.body.cloudUpdatedAt : new Date().toISOString();
+    const expectedMutationCounter = Number(req.body?.expectedMutationCounter ?? -1);
+    const currentCounter = Number(getSyncMeta('mutation_counter') || '0');
+    setSyncMeta('last_cloud_updated_at', cloudUpdatedAt);
+    // Only mark local mutations as caught-up if no newer write landed while pushing
+    if (expectedMutationCounter >= 0 && currentCounter === expectedMutationCounter) {
+      setSyncMeta('last_synced_mutation_counter', String(currentCounter));
+    }
+    res.json({
+      success: true,
+      cloudUpdatedAt,
+      currentCounter,
+      caughtUp: expectedMutationCounter < 0 || currentCounter === expectedMutationCounter,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Erreur de mise à jour du marqueur Cloud.' });
+  }
+});
+
 apiRouter.get('/sync/export-state', (_req, res) => {
   try {
     seedData();
+    const mutationCounter = Number(getSyncMeta('mutation_counter') || '0');
+    res.setHeader('X-Sync-Mutation-Counter', String(mutationCounter));
+    res.setHeader('X-Sync-Server-Instance', SERVER_INSTANCE_ID);
+
     const missions = (db.prepare('SELECT * FROM missions ORDER BY reception_date DESC, code DESC').all() as any[]).map((m) => ({
       ...m,
       adverse_parties: parseJsonSafe<any[]>(m.adverse_parties, []),
@@ -6423,6 +6649,7 @@ apiRouter.get('/sync/export-state', (_req, res) => {
         tags: parseJsonSafe<string[]>(k.tags, []),
         is_active: Boolean(k.is_active),
       })),
+      sync_migrations: db.prepare("SELECT key, value FROM sync_meta WHERE key LIKE 'migration_%' ORDER BY key ASC").all(),
     });
   } catch (err: any) {
     console.error('[Export State Error]:', err);
@@ -6435,6 +6662,82 @@ apiRouter.post('/sync/import-state', (req, res) => {
     const payload = req.body;
     if (!payload || !Array.isArray(payload.missions)) {
       return res.status(400).json({ error: "Format d'état invalide (tableau 'missions' requis)." });
+    }
+
+    const syncMode = String(req.headers['x-sync-mode'] || payload._syncMeta?.mode || 'manual');
+    const incomingCloudUpdatedAt = String(req.headers['x-cloud-updated-at'] || payload._syncMeta?.cloudUpdatedAt || '');
+    const lastCloudUpdatedAt = getSyncMeta('last_cloud_updated_at') || '';
+    const lastLocalMutationAt = getSyncMeta('last_local_mutation_at') || '';
+    const mutationCounter = Number(getSyncMeta('mutation_counter') || '0');
+    const lastSyncedMutationCounter = Number(getSyncMeta('last_synced_mutation_counter') || '0');
+    const hasUnsyncedLocalMutations = mutationCounter > lastSyncedMutationCounter;
+    const currentMissionsCount = (db.prepare('SELECT COUNT(*) as c FROM missions').get() as { c: number }).c;
+
+    // Multi-tab / multi-device overwrite protection:
+    // NEVER allow an automated realtime or second-tab cold-start hydration to wipe un-pushed local writes!
+    if (syncMode === 'realtime') {
+      if (incomingCloudUpdatedAt && lastCloudUpdatedAt && incomingCloudUpdatedAt <= lastCloudUpdatedAt) {
+        return res.json({
+          success: true,
+          skipped: true,
+          reason: 'already_up_to_date',
+          missions: currentMissionsCount,
+        });
+      }
+      if (hasUnsyncedLocalMutations) {
+        return res.json({
+          success: true,
+          skipped: true,
+          reason: 'local_mutations_pending',
+          missions: currentMissionsCount,
+        });
+      }
+      if (lastLocalMutationAt) {
+        const msSinceLocalMutation = Date.now() - Date.parse(lastLocalMutationAt);
+        if (Number.isFinite(msSinceLocalMutation) && msSinceLocalMutation >= 0 && msSinceLocalMutation < 8000) {
+          return res.json({
+            success: true,
+            skipped: true,
+            reason: 'recent_local_mutation',
+            missions: currentMissionsCount,
+          });
+        }
+      }
+    } else if (syncMode === 'cold_start' && currentMissionsCount > 0 && lastCloudUpdatedAt) {
+      // A second browser tab opened while the server ALREADY holds live synced data:
+      // Skip wiping SQLite if there are unsynced local writes OR if the server already has this exact/newer Cloud version.
+      const incomingHasDecMigration = Array.isArray(payload.sync_migrations) && payload.sync_migrations.some(
+        (m: any) => m && m.key === DEC_2026_EXCEL_MIGRATION_KEY && String(m.value) === '1'
+      );
+      const incomingHasExtInvMigration = Array.isArray(payload.sync_migrations) && payload.sync_migrations.some(
+        (m: any) => m && m.key === EXTERNAL_INVOICES_109_110_MIGRATION_KEY && String(m.value) === '1'
+      );
+      if (hasUnsyncedLocalMutations) {
+        return res.json({
+          success: true,
+          skipped: true,
+          reason: 'local_mutations_pending',
+          needsCloudPush: true,
+          missions: currentMissionsCount,
+        });
+      }
+      if (incomingCloudUpdatedAt && incomingCloudUpdatedAt <= lastCloudUpdatedAt) {
+        const decFix = ensureDecember2026ExactSnapshot({ markMutation: true });
+        const extInvFix = ensureExternalInvoices2026109And110({ markMutation: true });
+        const needsPushForMigrations =
+          decFix.applied ||
+          extInvFix.applied ||
+          (!incomingHasDecMigration && getSyncMeta(DEC_2026_EXCEL_MIGRATION_KEY) === '1') ||
+          (!incomingHasExtInvMigration && getSyncMeta(EXTERNAL_INVOICES_109_110_MIGRATION_KEY) === '1');
+        return res.json({
+          success: true,
+          skipped: true,
+          reason: 'already_up_to_date',
+          migrated: decFix.applied || extInvFix.applied,
+          needsCloudPush: needsPushForMigrations,
+          missions: currentMissionsCount,
+        });
+      }
     }
 
     const insertMission = db.prepare(`
@@ -6891,13 +7194,36 @@ apiRouter.post('/sync/import-state', (req, res) => {
           cli.updated_at || null
         );
       }
+
+      db.prepare("DELETE FROM sync_meta WHERE key LIKE 'migration_%'").run();
+      for (const mig of payload.sync_migrations || []) {
+        if (mig && typeof mig.key === 'string' && mig.key.startsWith('migration_')) {
+          db.prepare('INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)').run(
+            mig.key,
+            String(mig.value ?? '1')
+          );
+        }
+      }
     });
 
     tx();
+
+    const appliedAt = incomingCloudUpdatedAt || new Date().toISOString();
+    setSyncMeta('last_cloud_updated_at', appliedAt);
+    setSyncMeta('last_synced_mutation_counter', String(Number(getSyncMeta('mutation_counter') || '0')));
+
+    // Automatically apply one-time migrations if Firestore did not yet carry their sentinels.
+    const decFix = ensureDecember2026ExactSnapshot({ markMutation: true });
+    const extInvFix = ensureExternalInvoices2026109And110({ markMutation: true });
+    const anyMigrated = decFix.applied || extInvFix.applied;
+
     res.json({
       success: true,
+      skipped: false,
+      migrated: anyMigrated,
+      needsCloudPush: anyMigrated,
       missions: (payload.missions || []).length,
-      invoices: (payload.invoices || []).length,
+      invoices: (payload.invoices || []).length + extInvFix.insertedInvoices,
       accounting_entries: (payload.accounting_entries || []).length,
       report_drafts: (payload.report_drafts || []).length,
       documents: (payload.documents || []).length,

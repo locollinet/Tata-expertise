@@ -38,6 +38,7 @@ VP_EXPERTISE_BRIEF_V3.zip
 !public/**/*
 !server/assets/
 !server/assets/*.docx
+!server/assets/*.pdf
 # Données clients jamais versionnées (chargées depuis Firestore en production)
 server/data/historical_seed.json
 

@@ -1371,20 +1371,30 @@ export const TodayView: React.FC<TodayViewProps> = ({
               {latest_invoices.length === 0 ? (
                 <p className="py-4 text-xs text-slate-400 text-center">Aucune facture enregistrée.</p>
               ) : (
-                latest_invoices.slice(0, 3).map((inv: any) => (
+                latest_invoices.slice(0, 5).map((inv: any) => (
                   <div
                     key={inv.id}
-                    className="py-2.5 flex items-center justify-between text-xs"
+                    className="py-2.5 flex items-center justify-between text-xs gap-2"
                   >
-                    <div>
-                      <div className="flex items-center space-x-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onNavigateToBilling(inv.mission_code)}
+                      className="text-left min-w-0 flex-1 hover:opacity-80 transition-opacity cursor-pointer"
+                      title={inv.status === 'brouillon' ? 'Ouvrir ce brouillon dans Facturation pour le modifier, télécharger ou émettre' : 'Ouvrir dans Facturation'}
+                    >
+                      <div className="flex items-center space-x-1.5 flex-wrap">
                         <span className="font-bold text-slate-900">{inv.invoice_number}</span>
                         <span className="text-slate-400 font-mono text-[11px]">({inv.mission_code})</span>
+                        {inv.status === 'brouillon' && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-bold">
+                            Brouillon à valider
+                          </span>
+                        )}
                       </div>
-                      <p className="text-slate-500 text-[11px] truncate max-w-[160px]">{inv.client_name}</p>
-                    </div>
+                      <p className="text-slate-500 text-[11px] truncate max-w-[180px]">{inv.client_name}</p>
+                    </button>
 
-                    <div className="text-right flex items-center space-x-2">
+                    <div className="text-right flex items-center space-x-2 shrink-0">
                       <div>
                         <span className="font-bold text-slate-900 block">
                           {inv.total_ttc.toFixed(2).replace('.', ',')} €
@@ -1396,8 +1406,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
                       <a
                         href={`/api/invoices/${inv.id}/docx`}
-                        download
-                        title="Télécharger la note d'honoraires Word (.docx)"
+                        download={`Facture_${inv.invoice_number}.docx`}
+                        title={`Télécharger Facture_${inv.invoice_number}.docx`}
                         className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors"
                       >
                         <Download className="w-3.5 h-3.5" />

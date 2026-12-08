@@ -104,14 +104,14 @@ const EXPENSE_DEFAULTS: Record<
   ExpenseCategoryKey,
   { label: string; vatRate: number; defaultUnitPrice?: string }
 > = {
-  km: { label: 'Frais kilométriques', vatRate: 0 },
-  train: { label: 'Frais de déplacement (train)', vatRate: 0 },
+  km: { label: 'Frais kilométriques', vatRate: 0.2 },
+  train: { label: 'Frais de déplacement (train)', vatRate: 0.2 },
   peage: { label: 'Péage', vatRate: 0.2 },
   parking: { label: 'Parking', vatRate: 0.2 },
   location_voiture: { label: 'Voiture de location', vatRate: 0.2 },
-  repas: { label: 'Repas', vatRate: 0.1, defaultUnitPrice: '25' },
-  hotel: { label: 'Hôtel', vatRate: 0.1 },
-  taxi: { label: 'Taxi', vatRate: 0.1 },
+  repas: { label: 'Repas', vatRate: 0.2 },
+  hotel: { label: 'Hôtel', vatRate: 0.2 },
+  taxi: { label: 'Taxi', vatRate: 0.2 },
   autre: { label: 'Autre frais de mission', vatRate: 0.2 },
 };
 
@@ -144,7 +144,7 @@ function createDefaultRow(
     expLabel: 'Frais kilométriques',
     expQty: '',
     expUnitPrice: kmRate,
-    expVatRate: 0,
+    expVatRate: 0.2,
     receiptFile: null,
     ...overrides,
   };
@@ -640,7 +640,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
         expLabel: 'Frais kilométriques',
         expQty: '',
         expUnitPrice: kmRate,
-        expVatRate: 0,
+        expVatRate: 0.2,
       }),
       createDefaultRow('expense', anchor.id, rowDate, anchor.obj, {
         expCategory: 'peage',
@@ -1538,13 +1538,13 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                             className="w-full text-xs rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-medium text-slate-800 focus:outline-none focus:border-[#0f3854]"
                           >
                             <option value="km">Frais km ({mObj?.custom_km_rate || 0.95} €/km)</option>
-                            <option value="train">Train (TVA 0%)</option>
-                            <option value="peage">Péage (TVA 20%)</option>
-                            <option value="parking">Parking (TVA 20%)</option>
-                            <option value="repas">Repas (TVA 10%)</option>
-                            <option value="hotel">Hôtel (TVA 10%)</option>
-                            <option value="taxi">Taxi (TVA 10%)</option>
-                            <option value="location_voiture">Location voiture (20%)</option>
+                            <option value="train">Train</option>
+                            <option value="peage">Péage</option>
+                            <option value="parking">Parking</option>
+                            <option value="repas">Repas</option>
+                            <option value="hotel">Hôtel</option>
+                            <option value="taxi">Taxi</option>
+                            <option value="location_voiture">Location voiture</option>
                             <option value="autre">Autre frais</option>
                           </select>
                         </div>
@@ -1593,25 +1593,8 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                           </div>
                         </div>
 
-                        {/* TVA */}
-                        <div className="col-span-1 sm:col-span-2">
-                          <select
-                            value={String(row.expVatRate)}
-                            onChange={(e) =>
-                              updateRow(row.id, (r) => ({ ...r, expVatRate: parseFloat(e.target.value) }))
-                            }
-                            aria-label="Taux de TVA"
-                            className="w-full text-xs rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-mono text-slate-700 focus:outline-none focus:border-[#0f3854]"
-                          >
-                            <option value="0">TVA 0%</option>
-                            <option value="0.055">TVA 5,5%</option>
-                            <option value="0.1">TVA 10%</option>
-                            <option value="0.2">TVA 20%</option>
-                          </select>
-                        </div>
-
-                        {/* Libellé + Justificatif */}
-                        <div className="col-span-1 sm:col-span-3 flex items-center gap-1.5">
+                        {/* Libellé + Justificatif (TVA 20% appliquée automatiquement) */}
+                        <div className="col-span-2 sm:col-span-5 flex items-center gap-1.5">
                           <input
                             type="text"
                             value={row.expLabel}

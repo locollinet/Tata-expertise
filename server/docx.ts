@@ -139,17 +139,64 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
     ? invoice.date.split('-').reverse().join('/')
     : invoice.date;
 
-  // Client address lines (avoid duplicating client_name if first line of address already equals client_name)
-  const rawAddressLines = (invoice.client_address || '')
-    .split('\n')
-    .map(l => l.trim())
-    .filter(Boolean);
-  const clientLines: string[] = [invoice.client_name];
-  for (const line of rawAddressLines) {
-    if (line.toLowerCase() !== invoice.client_name.trim().toLowerCase()) {
-      clientLines.push(line);
+  // Formatage intelligent de l'adresse client en lignes postales propres :
+  // - Respecte les retours à la ligne manuels (\n)
+  // - Évite de dupliquer le nom du client
+  // - Découpe proprement une adresse saisie sur une seule ligne (ex: "25 Quai Lamandé  76600 LE HAVRE"
+  //   ou "AXA France, 203-205 rue Carnot, 94722 FONTENAY SOUS BOIS CEDEX") en lignes séparées (rue / CP + ville)
+  const formatClientAddressLines = (clientName: string, rawAddress: string): string[] => {
+    const cleanClient = (clientName || '').trim();
+    const rawLines = (rawAddress || '')
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map(l => l.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+
+    const expanded: string[] = [];
+    for (let line of rawLines) {
+      // Retire un éventuel préfixe égal au nom du client (ex: "AXA France, 203-205 rue Carnot...")
+      if (cleanClient) {
+        const escapedClient = cleanClient.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (line.toLowerCase() === cleanClient.toLowerCase()) {
+          continue;
+        }
+        line = line.replace(new RegExp(`^${escapedClient}\\s*[,;—–-]\\s*`, 'i'), '').trim();
+        if (!line) continue;
+      }
+
+      // Découpe les segments séparés par virgule SAUF après un numéro de rue ("32, rue de Prony")
+      const commaParts = line
+        .split(/,(?!\s*(?:rue\b|avenue\b|av\.|boulevard\b|bd\b|quai\b|place\b|impasse\b|allée\b|chemin\b|cours\b|route\b|voie\b|passage\b|square\b|faubourg\b|bis\b|ter\b))/i)
+        .map(p => p.trim())
+        .filter(Boolean);
+
+      for (const part of commaParts) {
+        // Si une ligne contient à la fois la rue et le code postal français (5 chiffres + ville), on coupe avant le CP
+        const cpMatch = part.match(/^(.+?)\s*[-–—/]?\s+(\d{5}\s+[A-Za-zÀ-ÿ0-9'’.\-()\s]+)$/);
+        if (cpMatch) {
+          const streetPart = cpMatch[1].replace(/[\s,;—–\-\/]+$/, '').trim();
+          const cityPart = cpMatch[2].trim();
+          if (streetPart.length >= 4 && !/^\d+$/.test(streetPart)) {
+            expanded.push(streetPart);
+            expanded.push(cityPart);
+            continue;
+          }
+        }
+        expanded.push(part);
+      }
     }
-  }
+
+    const result: string[] = [];
+    if (cleanClient) result.push(cleanClient);
+    for (const l of expanded) {
+      if (!result.some(existing => existing.toLowerCase() === l.toLowerCase())) {
+        result.push(l);
+      }
+    }
+    return result;
+  };
+
+  const clientLines = formatClientAddressLines(invoice.client_name, invoice.client_address || '');
 
   if (templatePath) {
     const zip = await JSZip.loadAsync(fs.readFileSync(templatePath));
@@ -164,8 +211,8 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
         line => `
       <w:p>
         <w:pPr>
-          <w:spacing w:line="276" w:lineRule="auto"/>
-          <w:ind w:left="3686"/>
+          <w:spacing w:after="20" w:line="260" w:lineRule="auto"/>
+          <w:ind w:left="3402" w:right="-400"/>
           <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>
         </w:pPr>
         <w:r>
@@ -177,14 +224,16 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
       .join('');
 
     // Ensure consistent vertical position of AFFAIRE : (aligned with Valentine Pécheux on the left sidebar)
-    // In Facture_2026-103.docx, 3 client lines + 6 empty lines = 9 lines total before AFFAIRE :
-    const emptyLinesAfterClientCount = Math.max(2, 9 - clientLines.length);
+    const lines = invoice.lines || [];
+    const targetHeaderLines = lines.length >= 10 ? 6 : lines.length >= 7 ? 7 : 8;
+    const emptyLinesAfterClientCount = Math.max(2, targetHeaderLines - clientLines.length);
     const emptyLinesAfterClientXml = Array.from({ length: emptyLinesAfterClientCount })
       .map(
         (_, idx) => `
       <w:p>
         <w:pPr>
-          <w:ind w:left="${idx === 0 ? '3686' : idx === 1 ? '3828' : '4394'}"/>
+          <w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>
+          <w:ind w:left="${idx === 0 ? '3402' : idx === 1 ? '3828' : '4394'}"/>
           <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="${idx === emptyLinesAfterClientCount - 1 ? '18' : '20'}"/></w:rPr>
         </w:pPr>
       </w:p>`
@@ -202,10 +251,9 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
     const COL_LEFT_3 = COL_OBJET + COL_QTE + COL_TPS; // 4744 dxa
     const TABLE_WIDTH = COL_LEFT_3 + COL_PU + COL_MT; // 6804 dxa
 
-    const lines = invoice.lines || [];
-    // Aération généreuse des lignes tout en tenant sur 1 page
-    const rowSpacing = lines.length > 8 ? 45 : 65;
-    const rowHeight = lines.length > 8 ? 260 : 300;
+    // Aération équilibrée des lignes pour garantir une tenue propre sur 1 page sans toucher le pied de page
+    const rowSpacing = lines.length >= 10 ? 20 : lines.length >= 7 ? 32 : 55;
+    const rowHeight = lines.length >= 10 ? 205 : lines.length >= 7 ? 235 : 280;
     const itemFontSz = 15; // 7.5pt Century Gothic : net, aéré, une seule ligne
 
     const itemRowsXml = lines
@@ -423,9 +471,9 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
       </w:tr>
     </w:tbl>
 
-    <!-- 2 paragraphes vides avant le destinataire (exactement comme Facture_2026-103.docx) -->
-    <w:p><w:pPr><w:ind w:left="3828"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>
-    <w:p><w:pPr><w:ind w:left="3828"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>
+    <!-- 2 paragraphes vides avant le destinataire -->
+    <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:left="3828"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>
+    <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:left="3828"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>
 
     <!-- Bloc Destinataire / Client -->
     ${clientParagraphsXml}
@@ -433,82 +481,74 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
     <!-- Paragraphes vides d'alignement avec Valentine Pécheux dans la colonne de gauche -->
     ${emptyLinesAfterClientXml}
 
-    <!-- Références Dossier (AFFAIRE, OBJET, V/RÉF., N/RÉF.) alignées pile à 1050 dxa -->
-    <w:p>
-      <w:pPr>
-        <w:tabs><w:tab w:val="left" w:pos="1050"/></w:tabs>
-        <w:spacing w:after="60" w:line="276" w:lineRule="auto"/>
-        <w:ind w:left="1050" w:right="-567" w:hanging="1050"/>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-      </w:pPr>
-      <w:r>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-        <w:t>AFFAIRE&#160;:</w:t>
-      </w:r>
-      <w:r><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:tab/></w:r>
-      <w:r>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-        <w:t>${escapeXml(invoice.case_title)}</w:t>
-      </w:r>
-    </w:p>
+    <!-- Références Dossier (AFFAIRE, OBJET, V/RÉF., N/RÉF.) en tableau fixe sans bordure : alignement parfait Word, Mac & iPhone QuickLook -->
+    <w:tbl>
+      <w:tblPr>
+        <w:tblW w:w="${TABLE_WIDTH}" w:type="dxa"/>
+        <w:tblInd w:w="0" w:type="dxa"/>
+        <w:tblLayout w:type="fixed"/>
+        <w:tblCellMar>
+          <w:top w:w="0" w:type="dxa"/>
+          <w:left w:w="0" w:type="dxa"/>
+          <w:bottom w:w="0" w:type="dxa"/>
+          <w:right w:w="0" w:type="dxa"/>
+        </w:tblCellMar>
+        <w:tblBorders>
+          <w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+          <w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+          <w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+          <w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+          <w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+          <w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>
+        </w:tblBorders>
+      </w:tblPr>
+      <w:tblGrid>
+        <w:gridCol w:w="1250"/>
+        <w:gridCol w:w="${TABLE_WIDTH - 1250}"/>
+      </w:tblGrid>
+      ${[
+        ['AFFAIRE\u00A0:', invoice.case_title],
+        ['OBJET\u00A0:', invoice.subject],
+        ['V/RÉF.\u00A0:', invoice.client_ref],
+        ['N/RÉF.\u00A0:', invoice.our_ref],
+      ]
+        .map(
+          ([label, val]) => `
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="1250" w:type="dxa"/><w:vAlign w:val="top"/></w:tcPr>
+          <w:p>
+            <w:pPr>
+              <w:spacing w:before="0" w:after="65" w:line="250" w:lineRule="auto"/>
+              <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
+            </w:pPr>
+            <w:r>
+              <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
+              <w:t>${escapeXml(label)}</w:t>
+            </w:r>
+          </w:p>
+        </w:tc>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="${TABLE_WIDTH - 1250}" w:type="dxa"/><w:vAlign w:val="top"/></w:tcPr>
+          <w:p>
+            <w:pPr>
+              <w:spacing w:before="0" w:after="65" w:line="250" w:lineRule="auto"/>
+              <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
+            </w:pPr>
+            <w:r>
+              <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
+              <w:t>${escapeXml(val)}</w:t>
+            </w:r>
+          </w:p>
+        </w:tc>
+      </w:tr>`
+        )
+        .join('')}
+    </w:tbl>
 
-    <w:p>
-      <w:pPr>
-        <w:tabs><w:tab w:val="left" w:pos="1050"/></w:tabs>
-        <w:spacing w:after="60" w:line="276" w:lineRule="auto"/>
-        <w:ind w:left="1050" w:right="-567" w:hanging="1050"/>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-      </w:pPr>
-      <w:r>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-        <w:t>OBJET&#160;:</w:t>
-      </w:r>
-      <w:r><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:tab/></w:r>
-      <w:r>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-        <w:t>${escapeXml(invoice.subject)}</w:t>
-      </w:r>
-    </w:p>
-
-    <w:p>
-      <w:pPr>
-        <w:tabs><w:tab w:val="left" w:pos="1050"/></w:tabs>
-        <w:spacing w:after="60" w:line="276" w:lineRule="auto"/>
-        <w:ind w:left="1050" w:hanging="1050"/>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-      </w:pPr>
-      <w:r>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-        <w:t>V/RÉF.&#160;:</w:t>
-      </w:r>
-      <w:r><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:tab/></w:r>
-      <w:r>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-        <w:t>${escapeXml(invoice.client_ref)}</w:t>
-      </w:r>
-    </w:p>
-
-    <w:p>
-      <w:pPr>
-        <w:tabs><w:tab w:val="left" w:pos="1050"/></w:tabs>
-        <w:spacing w:after="60" w:line="276" w:lineRule="auto"/>
-        <w:ind w:left="1050" w:hanging="1050"/>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-      </w:pPr>
-      <w:r>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-        <w:t>N/RÉF.&#160;:</w:t>
-      </w:r>
-      <w:r><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:tab/></w:r>
-      <w:r>
-        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
-        <w:t>${escapeXml(invoice.our_ref)}</w:t>
-      </w:r>
-    </w:p>
-
-    <!-- 2 paragraphes vides avant le tableau (exactement comme Facture_2026-103.docx) -->
-    <w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="993"/></w:tabs><w:spacing w:after="60" w:line="276" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr></w:p>
-    <w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="993"/></w:tabs><w:spacing w:after="60" w:line="276" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr></w:p>
+    <!-- Espacement avant le tableau -->
+    <w:p><w:pPr><w:spacing w:before="0" w:after="${lines.length >= 10 ? '20' : '60'}" w:line="220" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></w:pPr></w:p>
+    ${lines.length >= 7 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="60" w:line="220" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></w:pPr></w:p>'}
 
     <!-- Tableau des honoraires & frais : largeur exacte 6804 dxa (12,0 cm = cx 4320540 EMU) -->
     <w:tbl>
@@ -921,13 +961,13 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
       </w:tr>
     </w:tbl>
 
-    <w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="993"/></w:tabs><w:spacing w:after="60" w:line="276" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr></w:p>
     ${splitXml}
-    <w:p><w:pPr><w:jc w:val="both"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="006A8E"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>
+    ${lines.length >= 6 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="40"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="006A8E"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>'}
 
     <w:p>
       <w:pPr>
-        <w:jc w:val="both"/>
+        <w:spacing w:before="140" w:after="0"/>
+        <w:jc w:val="left"/>
         <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="006A8E"/><w:sz w:val="20"/></w:rPr>
       </w:pPr>
       <w:r>

@@ -11,8 +11,11 @@ import {
   Timestamp,
 } from 'firebase/firestore';
 import { db, auth, handleFirestoreError, OperationType } from '../firebase.js';
+import firebaseConfig from '../../firebase-applet-config.json';
 
 export const CABINET_WORKSPACE_ID = 'vp_expertise_cabinet';
+
+export const FIREBASE_BLAZE_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
 
 export const CABINET_AUTHORIZED_EMAILS = [
   'valentine.pecheux@vpexpertise.com',
@@ -45,6 +48,7 @@ export interface CabinetStatePayload {
   field_notes?: Record<string, any>[];
   mission_deadlines?: Record<string, any>[];
   knowledge_items?: Record<string, any>[];
+  sync_migrations?: Array<{ key: string; value: string }>;
 }
 
 export interface FirestoreCabinetStatus {
@@ -60,19 +64,113 @@ export interface FirestoreCabinetStatus {
   updatedAt: string | null;
 }
 
+export type CloudSyncActivityState = 'idle' | 'syncing' | 'synced' | 'error';
+
+export interface CloudSyncStatusDetail {
+  state: CloudSyncActivityState;
+  errorMessage?: string | null;
+  errorCode?: string | null;
+  isQuotaError?: boolean;
+  pendingChanges?: boolean;
+  lastSyncedAt?: string | null;
+  chunksWrittenLast?: number;
+  retryAttempt?: number;
+}
+
 const SCHEMA_VERSION = 2;
+const TAB_ID = `tab_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+const SYNC_CHANNEL_NAME = 'vp-expertise-sync-v2';
+const SYNC_STORAGE_EVENT_KEY = 'vp_expertise_sync_broadcast_v2';
 
 let knownCabinetCloudReady = false;
 let lastHydratedCloudUpdatedAt: string | null = null;
 let isPushingToCloud = false;
+let activePushPromise: Promise<any> | null = null;
 let needsRepushAfterCurrent = false;
 let localMutationSeq = 0;
+let otherTabBusyUntil = 0;
+let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let consecutiveFailureCount = 0;
 
-export type CloudSyncActivityState = 'idle' | 'syncing' | 'synced' | 'error';
+// Content hashes of every chunk currently known to be stored in Firestore -> enables ~30x write reduction
+const lastSyncedChunkHashes = new Map<string, string>();
 
-function emitCloudSyncActivity(state: CloudSyncActivityState) {
+let lastCloudSyncStatus: CloudSyncStatusDetail = {
+  state: 'idle',
+  errorMessage: null,
+  errorCode: null,
+  isQuotaError: false,
+  pendingChanges: false,
+  lastSyncedAt: null,
+};
+
+export function getCloudSyncStatusDetail(): CloudSyncStatusDetail {
+  return { ...lastCloudSyncStatus };
+}
+
+function emitCloudSyncActivity(
+  state: CloudSyncActivityState,
+  extra?: Partial<Omit<CloudSyncStatusDetail, 'state'>>
+) {
+  lastCloudSyncStatus = {
+    ...lastCloudSyncStatus,
+    ...(extra || {}),
+    state,
+    ...(state === 'synced'
+      ? {
+          errorMessage: null,
+          errorCode: null,
+          isQuotaError: false,
+          pendingChanges: false,
+          retryAttempt: 0,
+          lastSyncedAt: extra?.lastSyncedAt || new Date().toISOString(),
+        }
+      : {}),
+  };
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('vp-cloud-sync-activity', { detail: { state } }));
+    window.dispatchEvent(
+      new CustomEvent<CloudSyncStatusDetail>('vp-cloud-sync-activity', {
+        detail: { ...lastCloudSyncStatus },
+      })
+    );
+  }
+}
+
+interface TabSyncMessage {
+  type: 'local-mutation' | 'push-start' | 'push-complete' | 'push-error';
+  tabId: string;
+  at: number;
+  updatedAt?: string | null;
+  chunkHashes?: Record<string, string>;
+}
+
+let broadcastChannel: BroadcastChannel | null = null;
+
+function getBroadcastChannel(): BroadcastChannel | null {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return null;
+  if (!broadcastChannel) {
+    try {
+      broadcastChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    } catch {
+      broadcastChannel = null;
+    }
+  }
+  return broadcastChannel;
+}
+
+function postTabSyncMessage(msg: Omit<TabSyncMessage, 'tabId' | 'at'>) {
+  if (typeof window === 'undefined') return;
+  const full: TabSyncMessage = { ...msg, tabId: TAB_ID, at: Date.now() };
+  try {
+    getBroadcastChannel()?.postMessage(full);
+  } catch {
+    // Ignore channel errors
+  }
+  try {
+    localStorage.setItem(SYNC_STORAGE_EVENT_KEY, JSON.stringify(full));
+  } catch {
+    // Ignore quota/private-mode storage errors
   }
 }
 
@@ -95,6 +193,102 @@ function sanitizeValue(value: any): any {
   return value;
 }
 
+function canonicalStableStringify(value: any): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (value instanceof Date) return JSON.stringify(value.toISOString());
+  if (value instanceof Timestamp) return JSON.stringify(value.toDate().toISOString());
+  if (Array.isArray(value)) {
+    return '[' + value.map((item) => canonicalStableStringify(item)).join(',') + ']';
+  }
+  if (typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    const parts: string[] = [];
+    for (const k of keys) {
+      const v = value[k];
+      if (v !== undefined) {
+        parts.push(`${JSON.stringify(k)}:${canonicalStableStringify(v)}`);
+      }
+    }
+    return '{' + parts.join(',') + '}';
+  }
+  return 'null';
+}
+
+function hashChunkItems(items: Record<string, any>[]): string {
+  const str = canonicalStableStringify(items);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((i & 0xff) << 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${str.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
+function classifyCloudSyncError(err: any): {
+  code: string;
+  isQuotaError: boolean;
+  userMessage: string;
+} {
+  const rawCode = String(err?.code || '').toLowerCase();
+  const rawMsg = String(err?.message || err || '');
+  const combined = `${rawCode} ${rawMsg}`.toLowerCase();
+
+  if (
+    rawCode === 'resource-exhausted' ||
+    combined.includes('resource-exhausted') ||
+    combined.includes('resource_exhausted') ||
+    combined.includes('quota') ||
+    combined.includes('free tier') ||
+    combined.includes('429')
+  ) {
+    return {
+      code: 'resource-exhausted',
+      isQuotaError: true,
+      userMessage:
+        'Quota gratuit Firebase Firestore atteint : vos derniers pointages sont bien enregistrés sur le serveur mais PAS encore synchronisés dans le Cloud. Passez la base en formule Pay-as-you-go (Blaze) ou réessayez après réinitialisation du quota.',
+    };
+  }
+
+  if (rawCode === 'permission-denied' || combined.includes('permission-denied')) {
+    return {
+      code: 'permission-denied',
+      isQuotaError: false,
+      userMessage:
+        'Session Firebase expirée ou droits insuffisants : reconnectez-vous avec valentine.pecheux@vpexpertise.com pour sauvegarder dans le Cloud.',
+    };
+  }
+
+  if (
+    rawCode === 'unavailable' ||
+    rawCode === 'deadline-exceeded' ||
+    combined.includes('offline') ||
+    combined.includes('failed to fetch') ||
+    combined.includes('network')
+  ) {
+    return {
+      code: rawCode || 'unavailable',
+      isQuotaError: false,
+      userMessage:
+        'Connexion Internet ou Firebase momentanément interrompue : vos saisies attendent la reconnexion pour être sauvegardées dans le Cloud.',
+    };
+  }
+
+  return {
+    code: rawCode || 'unknown',
+    isQuotaError: false,
+    userMessage: rawMsg
+      ? `Échec de la sauvegarde Cloud Firebase : ${rawMsg.slice(0, 180)}`
+      : 'Échec de la sauvegarde Cloud Firebase. Cliquez sur « Réessayer ».',
+  };
+}
+
 function chunkArray<T>(items: T[], size: number): T[][] {
   const chunks: T[][] = [];
   for (let i = 0; i < items.length; i += size) {
@@ -114,7 +308,8 @@ function formatUpdatedAt(raw: any): string | null {
 async function readChunksFromWorkspace(
   workspaceId: string,
   filterField: 'workspaceId' | 'ownerId',
-  filterValue: string
+  filterValue: string,
+  captureHashes = false
 ): Promise<CabinetStatePayload> {
   const datasetsPath = `workspaces/${workspaceId}/datasets`;
   let chunksSnap;
@@ -125,14 +320,22 @@ async function readChunksFromWorkspace(
     handleFirestoreError(err, OperationType.LIST, datasetsPath);
   }
 
+  if (captureHashes) {
+    lastSyncedChunkHashes.clear();
+  }
+
   const grouped: Record<string, Array<{ idx: number; items: any[] }>> = {};
   chunksSnap.forEach((docSnap) => {
     const d = docSnap.data();
     const entity = String(d.entity || '');
+    const items = Array.isArray(d.items) ? d.items : [];
+    if (captureHashes) {
+      lastSyncedChunkHashes.set(docSnap.id, hashChunkItems(items));
+    }
     if (!grouped[entity]) grouped[entity] = [];
     grouped[entity].push({
       idx: Number(d.chunkIndex || 0),
-      items: Array.isArray(d.items) ? d.items : [],
+      items,
     });
   });
 
@@ -169,6 +372,7 @@ async function readChunksFromWorkspace(
     field_notes: byOpTable('field_notes'),
     mission_deadlines: byOpTable('mission_deadlines'),
     knowledge_items: byOpTable('knowledge_items'),
+    sync_migrations: byOpTable('sync_migrations') as Array<{ key: string; value: string }>,
   };
 }
 
@@ -259,15 +463,19 @@ export async function getFirestoreCabinetStatus(): Promise<FirestoreCabinetStatu
   }
 }
 
-export async function pushCabinetStateToFirestore(
-  providedPayload?: CabinetStatePayload
-): Promise<{
+export interface PushCabinetResult {
   chunksWritten: number;
+  totalChunks: number;
   totalMissions: number;
   totalInvoices: number;
   totalAccountingEntries: number;
   totalReportDrafts: number;
-}> {
+}
+
+async function executeSerializedPush(
+  providedPayload?: CabinetStatePayload,
+  forceFullWrite = false
+): Promise<PushCabinetResult> {
   const user = auth.currentUser;
   if (!user) {
     throw new Error('Connectez-vous avec votre compte cabinet (valentine.pecheux@vpexpertise.com) pour synchroniser Firebase.');
@@ -276,75 +484,92 @@ export async function pushCabinetStateToFirestore(
     throw new Error(`Le compte ${user.email || 'actuel'} n’est pas autorisé à accéder à l’espace VP Expertise.`);
   }
 
-  let payload = providedPayload;
-  if (!payload) {
-    const res = await fetch('/api/sync/export-state');
-    if (!res.ok) {
-      throw new Error("Impossible d'exporter l'état du cabinet pour la synchronisation Firebase.");
-    }
-    payload = (await res.json()) as CabinetStatePayload;
+  // CRITICAL: Lock BEFORE fetching server state so onSnapshot in this tab or another tab never races mid-push
+  isPushingToCloud = true;
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
   }
+  postTabSyncMessage({ type: 'push-start' });
+  emitCloudSyncActivity('syncing', { pendingChanges: true });
 
-  const uid = user.uid;
-  const missions = payload.missions || [];
-  const invoices = payload.invoices || [];
-  const creditNotes = payload.credit_notes || [];
-  const activities = payload.activities || [];
-  const expenses = payload.expenses || [];
-  const accountingEntries = payload.accounting_entries || [];
-  const reportDrafts = payload.report_drafts || [];
-
-  const operationalBundle = [
-    ...(payload.recurring_expenses || []).map((r) => ({ __table: 'recurring_expenses', ...r })),
-    ...(payload.attendees || []).map((r) => ({ __table: 'attendees', ...r })),
-    ...(payload.communications || []).map((r) => ({ __table: 'communications', ...r })),
-    ...(payload.damage_lines || []).map((r) => ({ __table: 'damage_lines', ...r })),
-    ...(payload.issued_reports || []).map((r) => ({ __table: 'issued_reports', ...r })),
-    ...(payload.travel_orders || []).map((r) => ({ __table: 'travel_orders', ...r })),
-    ...(payload.registered_mails || []).map((r) => ({ __table: 'registered_mails', ...r })),
-    ...(payload.documents || []).map((r) => ({ __table: 'documents', ...r })),
-    ...(payload.photos || []).map((r) => ({ __table: 'photos', ...r })),
-    ...(payload.client_directory || []).map((r) => ({ __table: 'client_directory', ...r })),
-    ...(payload.field_notes || []).map((r) => ({ __table: 'field_notes', ...r })),
-    ...(payload.mission_deadlines || []).map((r) => ({ __table: 'mission_deadlines', ...r })),
-    ...(payload.knowledge_items || []).map((r) => ({ __table: 'knowledge_items', ...r })),
-  ];
-
-  const chunkSpecs: Array<{
-    id: string;
-    entity: string;
-    chunkIndex: number;
-    items: Record<string, any>[];
-  }> = [];
-
-  const pushEntityChunks = (entity: string, list: Record<string, any>[], chunkSize: number) => {
-    const parts = chunkArray(list, chunkSize);
-    parts.forEach((items, idx) => {
-      chunkSpecs.push({
-        id: `${entity}_${String(idx).padStart(2, '0')}`,
-        entity,
-        chunkIndex: idx,
-        items: items.map((item) => sanitizeValue(item)),
-      });
-    });
-  };
-
-  pushEntityChunks('missions', missions, 80);
-  pushEntityChunks('invoices', invoices, 150);
-  pushEntityChunks('accounting_entries', accountingEntries, 500);
-  pushEntityChunks('report_drafts', reportDrafts, 160);
-  if (creditNotes.length > 0) pushEntityChunks('credit_notes', creditNotes, 200);
-  if (activities.length > 0) pushEntityChunks('activities', activities, 300);
-  if (expenses.length > 0) pushEntityChunks('expenses', expenses, 300);
-  if (operationalBundle.length > 0) pushEntityChunks('operational', operationalBundle, 300);
-
-  const chunkIds = chunkSpecs.map((c) => c.id);
   const wsPath = `workspaces/${CABINET_WORKSPACE_ID}`;
   const wsRef = doc(db, 'workspaces', CABINET_WORKSPACE_ID);
 
-  isPushingToCloud = true;
-  emitCloudSyncActivity('syncing');
   try {
+    let payload = providedPayload;
+    let exportedMutationCounter = -1;
+    if (!payload) {
+      const res = await fetch('/api/sync/export-state');
+      if (!res.ok) {
+        throw new Error("Impossible d'exporter l'état du cabinet pour la synchronisation Firebase.");
+      }
+      const headerCounter = res.headers.get('X-Sync-Mutation-Counter');
+      if (headerCounter !== null && headerCounter !== '') {
+        exportedMutationCounter = Number(headerCounter);
+      }
+      payload = (await res.json()) as CabinetStatePayload;
+    }
+
+    const uid = user.uid;
+    const missions = payload.missions || [];
+    const invoices = payload.invoices || [];
+    const creditNotes = payload.credit_notes || [];
+    const activities = payload.activities || [];
+    const expenses = payload.expenses || [];
+    const accountingEntries = payload.accounting_entries || [];
+    const reportDrafts = payload.report_drafts || [];
+
+    const operationalBundle = [
+      ...(payload.recurring_expenses || []).map((r) => ({ __table: 'recurring_expenses', ...r })),
+      ...(payload.attendees || []).map((r) => ({ __table: 'attendees', ...r })),
+      ...(payload.communications || []).map((r) => ({ __table: 'communications', ...r })),
+      ...(payload.damage_lines || []).map((r) => ({ __table: 'damage_lines', ...r })),
+      ...(payload.issued_reports || []).map((r) => ({ __table: 'issued_reports', ...r })),
+      ...(payload.travel_orders || []).map((r) => ({ __table: 'travel_orders', ...r })),
+      ...(payload.registered_mails || []).map((r) => ({ __table: 'registered_mails', ...r })),
+      ...(payload.documents || []).map((r) => ({ __table: 'documents', ...r })),
+      ...(payload.photos || []).map((r) => ({ __table: 'photos', ...r })),
+      ...(payload.client_directory || []).map((r) => ({ __table: 'client_directory', ...r })),
+      ...(payload.field_notes || []).map((r) => ({ __table: 'field_notes', ...r })),
+      ...(payload.mission_deadlines || []).map((r) => ({ __table: 'mission_deadlines', ...r })),
+      ...(payload.knowledge_items || []).map((r) => ({ __table: 'knowledge_items', ...r })),
+      ...(payload.sync_migrations || []).map((r) => ({ __table: 'sync_migrations', ...r })),
+    ];
+
+    const chunkSpecs: Array<{
+      id: string;
+      entity: string;
+      chunkIndex: number;
+      items: Record<string, any>[];
+      hash: string;
+    }> = [];
+
+    const pushEntityChunks = (entity: string, list: Record<string, any>[], chunkSize: number) => {
+      const parts = chunkArray(list, chunkSize);
+      parts.forEach((items, idx) => {
+        const sanitized = items.map((item) => sanitizeValue(item));
+        chunkSpecs.push({
+          id: `${entity}_${String(idx).padStart(2, '0')}`,
+          entity,
+          chunkIndex: idx,
+          items: sanitized,
+          hash: hashChunkItems(sanitized),
+        });
+      });
+    };
+
+    pushEntityChunks('missions', missions, 80);
+    pushEntityChunks('invoices', invoices, 150);
+    pushEntityChunks('accounting_entries', accountingEntries, 500);
+    pushEntityChunks('report_drafts', reportDrafts, 160);
+    if (creditNotes.length > 0) pushEntityChunks('credit_notes', creditNotes, 200);
+    if (activities.length > 0) pushEntityChunks('activities', activities, 300);
+    if (expenses.length > 0) pushEntityChunks('expenses', expenses, 300);
+    if (operationalBundle.length > 0) pushEntityChunks('operational', operationalBundle, 300);
+
+    const chunkIds = chunkSpecs.map((c) => c.id);
+
     const existingWs = await getDoc(wsRef);
     const existingMissionsCount = existingWs.exists() ? Number(existingWs.data()?.totalMissions || 0) : 0;
     // Safety guard: never overwrite an existing populated cabinet in Firestore with an empty cold-started server DB
@@ -352,9 +577,45 @@ export async function pushCabinetStateToFirestore(
       throw new Error('Protection anti-écrasement : le serveur vient de redémarrer avec une base vide. Rechargement automatique depuis le Cloud.');
     }
 
-    const existingChunkIds: string[] = existingWs.exists() && Array.isArray(existingWs.data()?.chunkIds)
-      ? existingWs.data().chunkIds
-      : [];
+    const existingChunkIds: string[] =
+      existingWs.exists() && Array.isArray(existingWs.data()?.chunkIds)
+        ? existingWs.data().chunkIds
+        : [];
+    const existingChunkSet = new Set(existingChunkIds);
+
+    // Incremental delta sync: only write chunks whose content actually changed!
+    // (1 pointage = 1 chunk ~100 KB instead of all 26 chunks / 4.3 MB => ~30x fewer Firestore write units!)
+    const canUseIncremental = existingWs.exists() && lastSyncedChunkHashes.size > 0 && !forceFullWrite;
+    const dirtySpecs = canUseIncremental
+      ? chunkSpecs.filter((spec) => !existingChunkSet.has(spec.id) || lastSyncedChunkHashes.get(spec.id) !== spec.hash)
+      : chunkSpecs;
+
+    const obsoleteIds = existingChunkIds.filter((oldId) => !chunkIds.includes(oldId));
+
+    // If nothing actually changed on any chunk and workspace exists, mark synced without burning writes
+    if (existingWs.exists() && dirtySpecs.length === 0 && obsoleteIds.length === 0 && !forceFullWrite) {
+      const currentTs = formatUpdatedAt(existingWs.data()?.updatedAt) || new Date().toISOString();
+      lastHydratedCloudUpdatedAt = currentTs;
+      consecutiveFailureCount = 0;
+      knownCabinetCloudReady = true;
+      await fetch('/api/sync/mark-cloud-synced', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cloudUpdatedAt: currentTs,
+          expectedMutationCounter: exportedMutationCounter,
+        }),
+      }).catch(() => {});
+      emitCloudSyncActivity('synced', { chunksWrittenLast: 0, lastSyncedAt: currentTs });
+      return {
+        chunksWritten: 0,
+        totalChunks: chunkSpecs.length,
+        totalMissions: missions.length,
+        totalInvoices: invoices.length,
+        totalAccountingEntries: accountingEntries.length,
+        totalReportDrafts: reportDrafts.length,
+      };
+    }
 
     // First-time workspace creation must create parent doc before subcollection chunks (firestore.rules exists() check)
     if (!existingWs.exists()) {
@@ -374,8 +635,8 @@ export async function pushCabinetStateToFirestore(
       await createBatch.commit();
     }
 
-    // Write dataset chunks BEFORE bumping workspace updatedAt so listeners never read stale chunks
-    const specBatches = chunkArray(chunkSpecs, 8);
+    // Write ONLY modified dataset chunks BEFORE bumping workspace updatedAt so listeners never read stale chunks
+    const specBatches = chunkArray(dirtySpecs, 8);
     for (const group of specBatches) {
       const batch = writeBatch(db);
       for (const spec of group) {
@@ -393,7 +654,6 @@ export async function pushCabinetStateToFirestore(
       await batch.commit();
     }
 
-    const obsoleteIds = existingChunkIds.filter((oldId) => !chunkIds.includes(oldId));
     if (obsoleteIds.length > 0) {
       const delBatch = writeBatch(db);
       for (const oldId of obsoleteIds) {
@@ -402,7 +662,7 @@ export async function pushCabinetStateToFirestore(
       await delBatch.commit();
     }
 
-    // Bump workspace updatedAt LAST so other devices only hydrate once all chunks are committed
+    // Bump workspace updatedAt LAST so other devices only hydrate once all modified chunks are committed
     if (existingWs.exists()) {
       const wsBatch = writeBatch(db);
       wsBatch.update(wsRef, {
@@ -418,40 +678,100 @@ export async function pushCabinetStateToFirestore(
       await wsBatch.commit();
     }
 
-    // Capture exact server timestamp so our real-time onSnapshot listener knows this update came from us
+    // Update local chunk hash cache so subsequent edits stay delta-only
+    lastSyncedChunkHashes.clear();
+    for (const spec of chunkSpecs) {
+      lastSyncedChunkHashes.set(spec.id, spec.hash);
+    }
+
+    // Capture exact server timestamp so our real-time onSnapshot listener & sibling tabs recognize this commit
+    let committedTs: string | null = null;
     try {
       const committedSnap = await getDoc(wsRef);
-      const committedTs = formatUpdatedAt(committedSnap.data()?.updatedAt);
-      if (committedTs) {
-        lastHydratedCloudUpdatedAt = committedTs;
-      }
+      committedTs = formatUpdatedAt(committedSnap.data()?.updatedAt);
     } catch {
-      lastHydratedCloudUpdatedAt = new Date().toISOString();
+      committedTs = null;
     }
+    const finalUpdatedAt = committedTs || new Date().toISOString();
+    lastHydratedCloudUpdatedAt = finalUpdatedAt;
+
+    // Inform shared Express server that this exact mutation counter is now safely persisted in Firestore
+    await fetch('/api/sync/mark-cloud-synced', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cloudUpdatedAt: finalUpdatedAt,
+        expectedMutationCounter: exportedMutationCounter,
+      }),
+    }).catch(() => {});
+
+    // Notify sibling tabs in the same browser so they refresh UI cleanly without calling import-state
+    postTabSyncMessage({
+      type: 'push-complete',
+      updatedAt: finalUpdatedAt,
+      chunkHashes: Object.fromEntries(lastSyncedChunkHashes.entries()),
+    });
+
+    consecutiveFailureCount = 0;
+    knownCabinetCloudReady = true;
+    emitCloudSyncActivity('synced', {
+      chunksWrittenLast: dirtySpecs.length,
+      lastSyncedAt: finalUpdatedAt,
+    });
+    window.dispatchEvent(new CustomEvent('vp-firestore-sync-changed'));
+    return {
+      chunksWritten: dirtySpecs.length,
+      totalChunks: chunkSpecs.length,
+      totalMissions: missions.length,
+      totalInvoices: invoices.length,
+      totalAccountingEntries: accountingEntries.length,
+      totalReportDrafts: reportDrafts.length,
+    };
   } catch (err: any) {
-    emitCloudSyncActivity('error');
+    const classified = classifyCloudSyncError(err);
+    emitCloudSyncActivity('error', {
+      errorMessage: classified.userMessage,
+      errorCode: classified.code,
+      isQuotaError: classified.isQuotaError,
+      pendingChanges: true,
+    });
+    postTabSyncMessage({ type: 'push-error' });
     if (String(err?.message || '').includes('Protection anti-écrasement')) {
       throw err;
     }
     handleFirestoreError(err, OperationType.WRITE, wsPath);
+    throw err;
   } finally {
     isPushingToCloud = false;
+    activePushPromise = null;
     if (needsRepushAfterCurrent) {
       needsRepushAfterCurrent = false;
-      scheduleAutoSyncToFirestore(150);
+      scheduleAutoSyncToFirestore(400);
     }
   }
+}
 
-  knownCabinetCloudReady = true;
-  emitCloudSyncActivity('synced');
-  window.dispatchEvent(new CustomEvent('vp-firestore-sync-changed'));
-  return {
-    chunksWritten: chunkSpecs.length,
-    totalMissions: missions.length,
-    totalInvoices: invoices.length,
-    totalAccountingEntries: accountingEntries.length,
-    totalReportDrafts: reportDrafts.length,
-  };
+export async function pushCabinetStateToFirestore(
+  providedPayload?: CabinetStatePayload,
+  options?: { forceFullWrite?: boolean }
+): Promise<PushCabinetResult> {
+  // Serialize all pushes (including direct calls from AIAssistantDrawer or Header) so two commits never race
+  if (isPushingToCloud && activePushPromise) {
+    needsRepushAfterCurrent = true;
+    try {
+      await activePushPromise;
+    } catch {
+      // Proceed to attempt our own serialized push below
+    }
+    if (isPushingToCloud && activePushPromise) {
+      return activePushPromise;
+    }
+    needsRepushAfterCurrent = false;
+  }
+
+  const promise = executeSerializedPush(providedPayload, Boolean(options?.forceFullWrite));
+  activePushPromise = promise;
+  return promise;
 }
 
 export async function loadCabinetStateFromFirestore(): Promise<{
@@ -471,7 +791,7 @@ export async function loadCabinetStateFromFirestore(): Promise<{
 
   if (sharedSnap.exists()) {
     knownCabinetCloudReady = true;
-    const payload = await readChunksFromWorkspace(CABINET_WORKSPACE_ID, 'workspaceId', CABINET_WORKSPACE_ID);
+    const payload = await readChunksFromWorkspace(CABINET_WORKSPACE_ID, 'workspaceId', CABINET_WORKSPACE_ID, true);
     return {
       payload,
       updatedAt: formatUpdatedAt(sharedSnap.data()?.updatedAt),
@@ -482,9 +802,9 @@ export async function loadCabinetStateFromFirestore(): Promise<{
   try {
     const legacySnap = await getDoc(doc(db, 'workspaces', user.uid));
     if (legacySnap.exists()) {
-      const legacyPayload = await readChunksFromWorkspace(user.uid, 'ownerId', user.uid);
+      const legacyPayload = await readChunksFromWorkspace(user.uid, 'ownerId', user.uid, false);
       if (legacyPayload.missions.length > 0) {
-        await pushCabinetStateToFirestore(legacyPayload);
+        await pushCabinetStateToFirestore(legacyPayload, { forceFullWrite: true });
         return {
           payload: legacyPayload,
           updatedAt: new Date().toISOString(),
@@ -500,9 +820,11 @@ export async function loadCabinetStateFromFirestore(): Promise<{
 
 export async function hydrateBackendFromFirestore(
   force = false,
-  abortIfLocalMutation = false
+  abortIfLocalMutation = false,
+  mode: 'cold_start' | 'realtime' | 'manual' = 'manual'
 ): Promise<{
   hydrated: boolean;
+  skippedByServer?: boolean;
   missionsCount: number;
   invoicesCount: number;
 }> {
@@ -513,7 +835,7 @@ export async function hydrateBackendFromFirestore(
   }
 
   // CRITICAL: If Valentine saved anything locally while chunks were downloading, abort remote overwrite!
-  if (abortIfLocalMutation && (hasPendingLocalPush() || localMutationSeq !== startMutationSeq)) {
+  if (abortIfLocalMutation && (hasPendingLocalPush() || localMutationSeq !== startMutationSeq || Date.now() < otherTabBusyUntil)) {
     return {
       hydrated: false,
       missionsCount: cloud.payload.missions.length,
@@ -531,7 +853,11 @@ export async function hydrateBackendFromFirestore(
 
   const res = await fetch('/api/sync/import-state', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Sync-Mode': mode,
+      ...(cloud.updatedAt ? { 'X-Cloud-Updated-At': cloud.updatedAt } : {}),
+    },
     body: JSON.stringify(cloud.payload),
   });
   if (!res.ok) {
@@ -539,8 +865,36 @@ export async function hydrateBackendFromFirestore(
     throw new Error(err.error || "Erreur lors de l'hydratation depuis Firebase Firestore.");
   }
 
+  const result = await res.json().catch(() => ({}));
+  if (result?.skipped) {
+    if (result.reason === 'already_up_to_date' && cloud.updatedAt) {
+      lastHydratedCloudUpdatedAt = cloud.updatedAt;
+    }
+    if (result.needsCloudPush || result.migrated) {
+      try {
+        await pushCabinetStateToFirestore();
+      } catch (pushErr) {
+        console.warn('[Firestore] Synchronisation automatique après correction différée :', pushErr);
+      }
+    }
+    return {
+      hydrated: Boolean(result.migrated),
+      skippedByServer: true,
+      missionsCount: cloud.payload.missions.length,
+      invoicesCount: cloud.payload.invoices.length,
+    };
+  }
+
   lastHydratedCloudUpdatedAt = cloud.updatedAt || new Date().toISOString();
-  emitCloudSyncActivity('synced');
+  if (result?.migrated || result?.needsCloudPush) {
+    try {
+      await pushCabinetStateToFirestore();
+    } catch (pushErr) {
+      console.warn('[Firestore] Synchronisation automatique de la correction décembre 2026 échouée :', pushErr);
+    }
+  } else {
+    emitCloudSyncActivity('synced', { lastSyncedAt: lastHydratedCloudUpdatedAt });
+  }
   window.dispatchEvent(new CustomEvent('vp-firestore-sync-changed'));
   return {
     hydrated: true,
@@ -549,9 +903,7 @@ export async function hydrateBackendFromFirestore(
   };
 }
 
-let autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
-
-function hasPendingLocalPush(): boolean {
+export function hasPendingLocalPush(): boolean {
   return autoSyncTimer !== null || isPushingToCloud || needsRepushAfterCurrent;
 }
 
@@ -570,32 +922,65 @@ async function runAutoSyncPush(): Promise<void> {
     }
     await pushCabinetStateToFirestore();
   } catch (err: any) {
-    console.warn('[Firestore AutoSync] Synchronisation différée ignorée :', err);
+    console.error('[Firestore AutoSync] Échec de synchronisation Cloud :', err);
     if (String(err?.message || '').includes('Protection anti-écrasement')) {
       try {
-        const recovered = await hydrateBackendFromFirestore(true);
+        const recovered = await hydrateBackendFromFirestore(true, false, 'cold_start');
         emitCloudSyncActivity('synced');
         if (recovered.hydrated && typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('vp-cloud-rehydrated'));
         }
-      } catch {
-        emitCloudSyncActivity('error');
+        return;
+      } catch (recoverErr: any) {
+        const classifiedRecover = classifyCloudSyncError(recoverErr);
+        emitCloudSyncActivity('error', {
+          errorMessage: classifiedRecover.userMessage,
+          errorCode: classifiedRecover.code,
+          isQuotaError: classifiedRecover.isQuotaError,
+          pendingChanges: true,
+        });
+        return;
       }
+    }
+
+    const classified = classifyCloudSyncError(err);
+    consecutiveFailureCount += 1;
+    emitCloudSyncActivity('error', {
+      errorMessage: classified.userMessage,
+      errorCode: classified.code,
+      isQuotaError: classified.isQuotaError,
+      pendingChanges: true,
+      retryAttempt: consecutiveFailureCount,
+    });
+
+    // Automatic exponential retry ONLY for transient network errors (never hammer Firebase on quota exhaustion)
+    if (!classified.isQuotaError && classified.code !== 'permission-denied' && consecutiveFailureCount <= 3) {
+      const backoffMs = consecutiveFailureCount === 1 ? 5000 : consecutiveFailureCount === 2 ? 15000 : 30000;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void runAutoSyncPush();
+      }, backoffMs);
     }
   }
 }
 
-export function scheduleAutoSyncToFirestore(delayMs = 600): void {
+export function scheduleAutoSyncToFirestore(delayMs = 1800): void {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) return;
   localMutationSeq += 1;
+  postTabSyncMessage({ type: 'local-mutation' });
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
   if (isPushingToCloud) {
     needsRepushAfterCurrent = true;
-    emitCloudSyncActivity('syncing');
+    emitCloudSyncActivity('syncing', { pendingChanges: true });
     return;
   }
   if (autoSyncTimer) clearTimeout(autoSyncTimer);
-  emitCloudSyncActivity('syncing');
+  emitCloudSyncActivity('syncing', { pendingChanges: true });
   autoSyncTimer = setTimeout(async () => {
     autoSyncTimer = null;
     await runAutoSyncPush();
@@ -605,18 +990,46 @@ export function scheduleAutoSyncToFirestore(delayMs = 600): void {
 export async function flushPendingSyncToFirestore(): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) return;
-  localMutationSeq += 1;
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
   if (autoSyncTimer) {
     clearTimeout(autoSyncTimer);
     autoSyncTimer = null;
   }
+  if (isPushingToCloud) {
+    needsRepushAfterCurrent = true;
+    return;
+  }
+  localMutationSeq += 1;
   await runAutoSyncPush();
 }
 
+export async function retryCloudSyncNow(): Promise<boolean> {
+  consecutiveFailureCount = 0;
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  if (autoSyncTimer) {
+    clearTimeout(autoSyncTimer);
+    autoSyncTimer = null;
+  }
+  try {
+    await pushCabinetStateToFirestore();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Subscribe in real time to the shared VP Expertise workspace document.
- * Whenever another device (e.g. Valentine's iPhone or another browser tab) saves changes,
- * this device automatically hydrates the latest state without requiring any manual refresh.
+ * Subscribe in real time to the shared VP Expertise workspace document AND sibling browser tabs.
+ * - Sibling tabs on the same browser coordinate via BroadcastChannel / storage events and refresh UI
+ *   directly from the shared server without ever running destructive import-state overwrites.
+ * - Other devices (e.g. Valentine's iPhone while her Mac is open) hydrate safely in 'realtime' mode,
+ *   which refuses to overwrite any un-pushed local edits on the server.
  */
 export function subscribeToCabinetWorkspace(onRemoteHydrated: () => void): () => void {
   const user = auth.currentUser;
@@ -628,66 +1041,144 @@ export function subscribeToCabinetWorkspace(onRemoteHydrated: () => void): () =>
   const wsRef = doc(db, 'workspaces', CABINET_WORKSPACE_ID);
   let hydratingFromSnapshot = false;
 
+  const handleSiblingMessage = (msg: TabSyncMessage | null) => {
+    if (!msg || msg.tabId === TAB_ID) return;
+    if (msg.type === 'local-mutation' || msg.type === 'push-start') {
+      otherTabBusyUntil = Math.max(otherTabBusyUntil, Date.now() + 15000);
+      return;
+    }
+    if (msg.type === 'push-complete') {
+      otherTabBusyUntil = 0;
+      if (msg.updatedAt) {
+        lastHydratedCloudUpdatedAt = msg.updatedAt;
+      }
+      if (msg.chunkHashes && typeof msg.chunkHashes === 'object') {
+        lastSyncedChunkHashes.clear();
+        for (const [k, v] of Object.entries(msg.chunkHashes)) {
+          lastSyncedChunkHashes.set(k, String(v));
+        }
+      }
+      emitCloudSyncActivity('synced', { lastSyncedAt: msg.updatedAt || new Date().toISOString() });
+      // Refresh this tab's React state from the shared server WITHOUT calling import-state!
+      onRemoteHydrated();
+    }
+  };
+
+  const bc = getBroadcastChannel();
+  const onBcMessage = (ev: MessageEvent) => {
+    handleSiblingMessage(ev.data as TabSyncMessage);
+  };
+  if (bc) {
+    bc.addEventListener('message', onBcMessage);
+  }
+
+  const onStorageEvent = (ev: StorageEvent) => {
+    if (ev.key !== SYNC_STORAGE_EVENT_KEY || !ev.newValue) return;
+    try {
+      handleSiblingMessage(JSON.parse(ev.newValue) as TabSyncMessage);
+    } catch {
+      // Ignore malformed storage payload
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', onStorageEvent);
+  }
+
   const handleVisibilityFlush = () => {
     if (document.visibilityState === 'hidden' && autoSyncTimer) {
       void flushPendingSyncToFirestore();
     }
   };
+  const handlePageHideFlush = () => {
+    if (autoSyncTimer) {
+      void flushPendingSyncToFirestore();
+    }
+  };
+  const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+    if (hasPendingLocalPush() || lastCloudSyncStatus.state === 'error') {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  };
+  const handleOnline = () => {
+    if (lastCloudSyncStatus.state === 'error' && lastCloudSyncStatus.pendingChanges && !lastCloudSyncStatus.isQuotaError) {
+      void retryCloudSyncNow();
+    }
+  };
+
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', handleVisibilityFlush);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', handlePageHideFlush);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('online', handleOnline);
   }
 
   const unsubSnapshot = onSnapshot(
     wsRef,
     async (snap) => {
-      // CRITICAL: Never overwrite local SQLite with a remote snapshot while local changes are pending/pushing
-      if (!snap.exists() || hasPendingLocalPush() || hydratingFromSnapshot) return;
+      // CRITICAL: Never overwrite local SQLite while this tab or a sibling tab is pushing/mutating
+      if (!snap.exists() || hasPendingLocalPush() || hydratingFromSnapshot || Date.now() < otherTabBusyUntil) return;
       if (snap.metadata.hasPendingWrites) return;
 
       const remoteUpdatedAt = formatUpdatedAt(snap.data()?.updatedAt);
       knownCabinetCloudReady = true;
 
       if (!remoteUpdatedAt || remoteUpdatedAt === lastHydratedCloudUpdatedAt) {
-        emitCloudSyncActivity('synced');
+        if (lastCloudSyncStatus.state !== 'error') {
+          emitCloudSyncActivity('synced', { lastSyncedAt: remoteUpdatedAt || undefined });
+        }
         return;
       }
 
       hydratingFromSnapshot = true;
       emitCloudSyncActivity('syncing');
       try {
-        // Re-check before applying remote state in case a local write started while awaiting
-        if (hasPendingLocalPush()) return;
-        const res = await hydrateBackendFromFirestore(true, true);
+        if (hasPendingLocalPush() || Date.now() < otherTabBusyUntil) return;
+        const res = await hydrateBackendFromFirestore(true, true, 'realtime');
         if (res.hydrated) {
           onRemoteHydrated();
+        } else if (res.skippedByServer) {
+          // Server already has newer or equal data (e.g. from another tab on this server) -> refresh UI cleanly!
+          onRemoteHydrated();
         }
-        emitCloudSyncActivity('synced');
+        emitCloudSyncActivity('synced', { lastSyncedAt: remoteUpdatedAt });
       } catch (err) {
         console.warn('[Firestore Realtime] Hydratation temps réel ignorée :', err);
-        emitCloudSyncActivity('error');
+        const classified = classifyCloudSyncError(err);
+        emitCloudSyncActivity('error', {
+          errorMessage: classified.userMessage,
+          errorCode: classified.code,
+          isQuotaError: classified.isQuotaError,
+          pendingChanges: false,
+        });
       } finally {
         hydratingFromSnapshot = false;
       }
     },
     (error) => {
-      // Ignore expected teardown errors when user logs out
       if (!auth.currentUser) {
         emitCloudSyncActivity('idle');
         return;
       }
-      const code = String((error as any)?.code || '');
-      emitCloudSyncActivity('error');
-      // Avoid uncaught exceptions on transient Wi-Fi drops / offline transitions
+      const classified = classifyCloudSyncError(error);
+      emitCloudSyncActivity('error', {
+        errorMessage: classified.userMessage,
+        errorCode: classified.code,
+        isQuotaError: classified.isQuotaError,
+        pendingChanges: lastCloudSyncStatus.pendingChanges,
+      });
       if (
-        code === 'unavailable' ||
-        code === 'cancelled' ||
-        code === 'deadline-exceeded' ||
-        code === 'aborted'
+        classified.code === 'unavailable' ||
+        classified.code === 'cancelled' ||
+        classified.code === 'deadline-exceeded' ||
+        classified.code === 'aborted'
       ) {
-        console.warn(`[Firestore Realtime] Connexion momentanément interrompue (${code}) sur ${wsPath}`);
+        console.warn(`[Firestore Realtime] Connexion momentanément interrompue (${classified.code}) sur ${wsPath}`);
         return;
       }
-      console.warn('[Firestore Realtime] Erreur listener :', code || error?.message || error);
+      console.warn('[Firestore Realtime] Erreur listener :', classified.code, error);
       try {
         handleFirestoreError(error, OperationType.GET, wsPath);
       } catch {
@@ -698,8 +1189,17 @@ export function subscribeToCabinetWorkspace(onRemoteHydrated: () => void): () =>
 
   return () => {
     unsubSnapshot();
+    if (bc) {
+      bc.removeEventListener('message', onBcMessage);
+    }
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', handleVisibilityFlush);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('storage', onStorageEvent);
+      window.removeEventListener('pagehide', handlePageHideFlush);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('online', handleOnline);
     }
   };
 }

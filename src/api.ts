@@ -19,6 +19,7 @@ const READ_ONLY_POST_PATHS = [
   '/clean-notes',
   '/compta/bank-reconciliation',
   '/sync/import-state',
+  '/sync/mark-cloud-synced',
   '/photos/ai-caption',
   '/report/ai-draft',
   '/extract-deadlines',
@@ -94,6 +95,8 @@ export const api = {
       billing_threshold?: number;
       mission_hourly_rate?: number;
       mission_travel_rate?: number;
+      invoice_number?: string | null;
+      invoice_status?: string | null;
     }>>(status ? `/activities?status=${encodeURIComponent(status)}` : '/activities'),
   addActivity: (data: Partial<Activity>) => fetchJSON<{ id: string; total_ht: number; message: string }>('/activities', {
     method: 'POST',
@@ -178,12 +181,24 @@ export const api = {
   // Invoices
   getInvoices: () => fetchJSON<Invoice[]>('/invoices'),
   getInvoice: (id: string) => fetchJSON<Invoice>(`/invoices/${id}`),
-  prepareInvoice: (data: { mission_id: string; activity_ids: string[]; expense_ids: string[]; subject?: string; advance_amount?: number; group_by_category?: boolean; date?: string }) =>
-    fetchJSON<{ invoiceId: string; nextNum: string; totalHT: number; vatAmount: number; totalTTC: number; netPayable: number; message: string }>('/invoices/prepare', {
+  prepareInvoice: (data: {
+    mission_id: string;
+    activity_ids: string[];
+    expense_ids: string[];
+    subject?: string;
+    advance_amount?: number;
+    group_by_category?: boolean;
+    date?: string;
+    split_details?: any;
+    client_name?: string;
+    client_address?: string;
+    emit_immediately?: boolean;
+  }) =>
+    fetchJSON<{ invoiceId: string; nextNum: string; totalHT: number; vatAmount: number; totalTTC: number; netPayable: number; status?: string; message: string }>('/invoices/prepare', {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  updateInvoice: (id: string, data: { subject?: string; advance_amount?: number; date?: string; lines?: any[] }) =>
+  updateInvoice: (id: string, data: { subject?: string; advance_amount?: number; date?: string; lines?: any[]; client_name?: string; client_address?: string }) =>
     fetchJSON<{ message: string; totalHT: number; vatAmount: number; totalTTC: number; netPayable: number }>(`/invoices/${id}`, {
       method: 'PUT',
       body: JSON.stringify(data),

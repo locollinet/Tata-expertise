@@ -16,11 +16,13 @@ import {
   Check,
   Zap,
   CalendarRange,
+  CalendarDays,
 } from 'lucide-react';
 import { Activity, ActivityCategory, ACTIVITY_CATEGORY_LABELS, Mission } from '@shared/types.js';
+import { compareMissionCodesChrono } from '@shared/missionOrder.js';
 import { api } from '../api.js';
-import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 import { WeeklyTimesheetGrid } from '../components/WeeklyTimesheetGrid.js';
+import { MonthlyAnnualTimesheetGrid } from '../components/MonthlyAnnualTimesheetGrid.js';
 
 interface EnrichedActivity extends Activity {
   mission_title?: string;
@@ -30,12 +32,14 @@ interface EnrichedActivity extends Activity {
   billing_threshold?: number;
   mission_hourly_rate?: number;
   mission_travel_rate?: number;
+  invoice_number?: string | null;
+  invoice_status?: string | null;
 }
 
 interface PointagesViewProps {
   missions: Mission[];
   refreshTrigger?: number;
-  initialViewMode?: 'by_mission' | 'chronological' | 'weekly';
+  initialViewMode?: 'by_mission' | 'chronological' | 'weekly' | 'monthly_annual';
   weeklyTrigger?: number;
   recentMissionIds?: string[];
   onNavigateToMission: (codeOrId: string) => void;
@@ -96,10 +100,19 @@ function getTodayLocalIso(): string {
 
 const POINTAGES_VIEW_MODE_KEY = 'vp_pointages_view_mode';
 
-function loadSavedPointagesViewMode(): 'by_mission' | 'chronological' | 'weekly' {
+type PointagesViewMode = 'by_mission' | 'chronological' | 'weekly' | 'monthly_annual';
+
+function loadSavedPointagesViewMode(): PointagesViewMode {
   try {
     const raw = localStorage.getItem(POINTAGES_VIEW_MODE_KEY);
-    if (raw === 'by_mission' || raw === 'chronological' || raw === 'weekly') return raw;
+    if (
+      raw === 'by_mission' ||
+      raw === 'chronological' ||
+      raw === 'weekly' ||
+      raw === 'monthly_annual'
+    ) {
+      return raw;
+    }
   } catch {}
   return 'weekly';
 }
@@ -121,11 +134,11 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [viewMode, setViewMode] = useState<'by_mission' | 'chronological' | 'weekly'>(
+  const [viewMode, setViewMode] = useState<PointagesViewMode>(
     () => initialViewMode || loadSavedPointagesViewMode()
   );
 
-  const selectViewMode = (mode: 'by_mission' | 'chronological' | 'weekly') => {
+  const selectViewMode = (mode: PointagesViewMode) => {
     setViewMode(mode);
     try {
       localStorage.setItem(POINTAGES_VIEW_MODE_KEY, mode);
@@ -150,7 +163,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
     return `${y}-${m}-01`;
   });
   const [customDateTo, setCustomDateTo] = useState<string>(getTodayLocalIso);
-  const [sortBy, setSortBy] = useState<'last_date' | 'total_ht' | 'hours' | 'code'>('last_date');
+  const [sortBy, setSortBy] = useState<'code' | 'last_date' | 'total_ht' | 'hours'>('code');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedCodes, setExpandedCodes] = useState<Record<string, boolean>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -236,7 +249,6 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
       await loadActivities();
       onDataChanged();
-      void flushPendingSyncToFirestore();
     } catch (err: any) {
       setError(err?.message || "Erreur lors de l'enregistrement du pointage.");
     } finally {
@@ -381,8 +393,8 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
     list.sort((a, b) => {
       if (sortBy === 'total_ht') return b.totalHT - a.totalHT;
       if (sortBy === 'hours') return b.totalHours - a.totalHours;
-      if (sortBy === 'code') return b.missionCode.localeCompare(a.missionCode);
-      return b.lastDate.localeCompare(a.lastDate) || b.totalHT - a.totalHT;
+      if (sortBy === 'last_date') return b.lastDate.localeCompare(a.lastDate) || compareMissionCodesChrono(a.missionCode, b.missionCode);
+      return compareMissionCodesChrono(a.missionCode, b.missionCode);
     });
     return list;
   }, [filteredActivities, missionMap, sortBy]);
@@ -539,8 +551,8 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
         </div>
       </div>
 
-      {/* Barre de Pointage Express (masquée en mode Feuille hebdo pour éviter le doublon visuel) */}
-      {viewMode !== 'weekly' && (
+      {/* Barre de Pointage Express (masquée en mode Feuille hebdo et Mois / Année pour éviter le doublon visuel) */}
+      {viewMode !== 'weekly' && viewMode !== 'monthly_annual' && (
       <form
         onSubmit={handleExpressSubmit}
         className="bg-white rounded-2xl border border-[#0f3854]/20 p-3.5 shadow-2xs space-y-2.5"
@@ -702,7 +714,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
             <button
               type="button"
               onClick={() => selectViewMode('weekly')}
-              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
                 viewMode === 'weekly'
                   ? 'bg-[#0f3854] text-white shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -713,8 +725,20 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => selectViewMode('monthly_annual')}
+              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                viewMode === 'monthly_annual'
+                  ? 'bg-[#0f3854] text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              <span>Mois / Année</span>
+            </button>
+            <button
+              type="button"
               onClick={() => selectViewMode('by_mission')}
-              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
                 viewMode === 'by_mission'
                   ? 'bg-white text-[#0f3854] shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -726,7 +750,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
             <button
               type="button"
               onClick={() => selectViewMode('chronological')}
-              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
                 viewMode === 'chronological'
                   ? 'bg-white text-[#0f3854] shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -737,7 +761,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
             </button>
           </div>
 
-          {viewMode !== 'weekly' && (
+          {viewMode !== 'weekly' && viewMode !== 'monthly_annual' && (
             <>
               {/* Status filter */}
               <select
@@ -800,21 +824,21 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
               {viewMode === 'by_mission' && (
                 <select
                   value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value as 'last_date' | 'total_ht' | 'hours' | 'code')}
+                  onChange={(e) => setSortBy(e.target.value as 'code' | 'last_date' | 'total_ht' | 'hours')}
                   className="text-xs font-semibold bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5 text-slate-700"
                 >
+                  <option value="code">Trier : Ordre Pointage (ancien → récent)</option>
                   <option value="last_date">Trier : Dernier pointage</option>
                   <option value="total_ht">Trier : Montant HT</option>
                   <option value="hours">Trier : Heures</option>
-                  <option value="code">Trier : Code dossier</option>
                 </select>
               )}
             </>
           )}
         </div>
 
-        {/* Search (hidden in weekly mode where the grid has its own dossier picker) */}
-        {viewMode !== 'weekly' && (
+        {/* Search (hidden in grid modes where the grid has its own dossier picker/search) */}
+        {viewMode !== 'weekly' && viewMode !== 'monthly_annual' && (
           <div className="relative w-full lg:w-72">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -835,9 +859,21 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
         </div>
       )}
 
-      {/* Weekly Harvest-style Grid OR Classic Table Container */}
+      {/* Weekly Harvest-style Grid, Monthly/Annual Excel-style Grid, OR Classic Table Container */}
       {viewMode === 'weekly' ? (
         <WeeklyTimesheetGrid
+          missions={missions}
+          activities={activities}
+          loading={loading}
+          recentMissionIds={recentMissionIds}
+          onNavigateToMission={onNavigateToMission}
+          onActivitiesMutated={async () => {
+            await loadActivities();
+            onDataChanged();
+          }}
+        />
+      ) : viewMode === 'monthly_annual' ? (
+        <MonthlyAnnualTimesheetGrid
           missions={missions}
           activities={activities}
           loading={loading}
@@ -1038,9 +1074,14 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                                             Facturé
                                           </span>
                                         ) : (act.status === 'reserve' || act.status === 'brouillon_facture') ? (
-                                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
-                                            En brouillon
-                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => onNavigateToBilling(act.mission_code)}
+                                            title={`Inclus dans le brouillon de facture ${act.invoice_number || ''}. Cliquez pour accéder au brouillon dans Facturation (télécharger Word, modifier, émettre ou annuler).`}
+                                            className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 cursor-pointer"
+                                          >
+                                            {act.invoice_number ? `Brouillon ${act.invoice_number} →` : 'Voir brouillon →'}
+                                          </button>
                                         ) : (
                                           <div className="inline-flex items-center gap-1">
                                             <button
@@ -1147,9 +1188,14 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                           Facturé
                         </span>
                       ) : (act.status === 'reserve' || act.status === 'brouillon_facture') ? (
-                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
-                          En brouillon
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onNavigateToBilling(act.mission_code)}
+                          title={`Inclus dans le brouillon de facture ${act.invoice_number || ''}. Cliquez pour accéder au brouillon dans Facturation (télécharger Word, modifier, émettre ou annuler).`}
+                          className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 cursor-pointer"
+                        >
+                          {act.invoice_number ? `Brouillon ${act.invoice_number} →` : 'Voir brouillon →'}
+                        </button>
                       ) : (
                         <div className="inline-flex items-center gap-1">
                           <button

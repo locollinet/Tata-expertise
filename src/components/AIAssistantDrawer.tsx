@@ -939,8 +939,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         await pushCabinetStateToFirestore();
         cloudSuffix = ' — Sauvegardé dans le Cloud Firebase ✓';
       } catch {
-        scheduleAutoSyncToFirestore(800);
-        cloudSuffix = ' (sauvegarde Cloud programmée)';
+        cloudSuffix = ' — ⚠️ Enregistré localement, échec sauvegarde Cloud (voir bandeau rouge en haut)';
       }
 
       setMessages((prev) =>
@@ -1131,8 +1130,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         await pushCabinetStateToFirestore();
         cloudSuffix = ' — Sauvegardé dans le Cloud ✓';
       } catch {
-        scheduleAutoSyncToFirestore(800);
-        cloudSuffix = ' (sauvegarde Cloud programmée)';
+        cloudSuffix = ' — ⚠️ Enregistré localement, échec sauvegarde Cloud (voir bandeau rouge en haut)';
       }
 
       const hRounded = Math.round(totalHours * 100) / 100;
@@ -1372,7 +1370,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         await pushCabinetStateToFirestore();
         cloudSuffix = ' — Sauvegardé dans le Cloud ✓';
       } catch {
-        scheduleAutoSyncToFirestore(800);
+        cloudSuffix = ' — ⚠️ Enregistré localement, échec sauvegarde Cloud (voir bandeau rouge en haut)';
       }
 
       if (mode === 'docx') {
@@ -2139,21 +2137,20 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                         value={card.payload.category || 'train'}
                                         onChange={(e) => {
                                           const cat = e.target.value;
-                                          const defaultRate = cat === 'hotel' || cat === 'repas' || cat === 'taxi' ? 0.10 : (cat === 'km' || cat === 'train' ? 0 : 0.20);
                                           updateCardField(m.id, 'category', cat);
-                                          updateCardField(m.id, 'vat_rate', defaultRate);
+                                          updateCardField(m.id, 'vat_rate', 0.20);
                                         }}
                                         className="w-full text-xs p-1 border rounded bg-slate-50/50"
                                       >
-                                        <option value="train">Train / SNCF (0%)</option>
-                                        <option value="hotel">Hôtel / Nuitée (10%)</option>
-                                        <option value="repas">Restauration (10%)</option>
-                                        <option value="peage">Péage autoroute (20%)</option>
-                                        <option value="parking">Parking (20%)</option>
-                                        <option value="taxi">Taxi / VTC (10%)</option>
-                                        <option value="location_voiture">Voiture de location (20%)</option>
-                                        <option value="km">Kilométrique (0%)</option>
-                                        <option value="autre">Autre frais (20%)</option>
+                                        <option value="train">Train / SNCF</option>
+                                        <option value="hotel">Hôtel / Nuitée</option>
+                                        <option value="repas">Restauration</option>
+                                        <option value="peage">Péage autoroute</option>
+                                        <option value="parking">Parking</option>
+                                        <option value="taxi">Taxi / VTC</option>
+                                        <option value="location_voiture">Voiture de location</option>
+                                        <option value="km">Kilométrique</option>
+                                        <option value="autre">Autre frais</option>
                                       </select>
                                     </div>
                                   </div>
