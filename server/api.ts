@@ -1270,18 +1270,26 @@ apiRouter.put('/missions/:id', (req, res) => {
         existing.id
       );
 
-      // Synchronise l'adresse de facturation, le client et les références sur les brouillons et factures émises non encore réglées de ce dossier
+      // Synchronise l'adresse de facturation, le client et les références UNIQUEMENT sur les brouillons
+      // (ne jamais écraser silencieusement une facture déjà émise ou réglée)
+      const trimmedBillingAddr = String(resolvedBillingAddr || '').trim();
       db.prepare(`
         UPDATE invoices SET
           client_name = ?,
-          client_address = ?,
+          client_address = CASE
+            WHEN ? != '' THEN ?
+            WHEN TRIM(COALESCE(client_address, '')) = '' THEN ?
+            ELSE client_address
+          END,
           case_title = ?,
           client_ref = ?,
           updated_at = datetime('now')
-        WHERE mission_id = ? AND status IN ('brouillon', 'emis')
+        WHERE mission_id = ? AND status = 'brouillon'
       `).run(
         resolvedClient,
-        resolvedBillingAddr || `${resolvedClient}\nService Sinistres`,
+        trimmedBillingAddr,
+        trimmedBillingAddr,
+        `${resolvedClient}\nService Sinistres`,
         m.title ?? existing.title,
         m.case_reference ?? existing.case_reference,
         existing.id
@@ -1896,7 +1904,13 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     }
 
     totalHT = Math.round(totalHT * 100) / 100;
-    const vatRate = 0.20;
+    const rawMissionVat = mission.custom_vat_rate;
+    let vatRate = 0.20;
+    if (rawMissionVat !== null && rawMissionVat !== undefined && rawMissionVat !== '' && Number.isFinite(Number(rawMissionVat))) {
+      const parsedVat = Number(rawMissionVat);
+      if (parsedVat >= 0 && parsedVat <= 1) vatRate = parsedVat;
+      else if (parsedVat > 1 && parsedVat <= 100) vatRate = Math.round((parsedVat / 100) * 10000) / 10000;
+    }
     const vatAmount = Math.round(totalHT * vatRate * 100) / 100;
     const totalTTC = Math.round((totalHT + vatAmount) * 100) / 100;
     const advance = Number(advance_amount) || 0;
@@ -2023,17 +2037,70 @@ apiRouter.post('/invoices/prepare', (req, res) => {
   }
 });
 
-// Update invoice lines, hours, subject, client address or advance amount
+// Update invoice lines, hours, subject, date, client address or advance amount
 apiRouter.put('/invoices/:id', (req, res) => {
   const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as any;
   if (!inv) return res.status(404).json({ error: "Facture non trouvée" });
+  if (inv.status === 'annule') {
+    return res.status(400).json({ error: "Une facture annulée ne peut plus être modifiée." });
+  }
 
-  const { subject, advance_amount, date, lines, client_name, client_address } = req.body;
+  const { subject, advance_amount, date, lines, client_name, client_address } = req.body || {};
+  const isSettled = inv.status === 'regle' || inv.status === 'regle_partiel';
+
+  // Validation stricte de la date si fournie
+  const cleanedDate =
+    date !== undefined && date !== null && String(date).trim() !== ''
+      ? String(date).trim().slice(0, 10)
+      : null;
+  if (cleanedDate && !/^\d{4}-\d{2}-\d{2}$/.test(cleanedDate)) {
+    return res.status(400).json({ error: "Format de date invalide (attendu AAAA-MM-JJ)." });
+  }
+
+  // Sur une facture déjà réglée (ou partiellement réglée), verrouiller les montants, lignes et date
+  if (isSettled) {
+    const existingLines = db
+      .prepare('SELECT description, quantity, time_spent, unit_price_ht FROM invoice_lines WHERE invoice_id = ? ORDER BY order_index ASC')
+      .all(inv.id) as any[];
+
+    const linesChanged =
+      Array.isArray(lines) &&
+      (lines.length !== existingLines.length ||
+        lines.some((l: any, idx: number) => {
+          const prev = existingLines[idx];
+          if (!prev) return true;
+          const qty = Number(l.quantity) || 1;
+          const tps = l.time_spent !== null && l.time_spent !== undefined && l.time_spent !== '' ? Number(l.time_spent) : null;
+          const up = Number(l.unit_price_ht) || 0;
+          const prevTps = prev.time_spent !== null && prev.time_spent !== undefined ? Number(prev.time_spent) : null;
+          return (
+            String(l.description || '').trim() !== String(prev.description || '').trim() ||
+            Math.abs(qty - Number(prev.quantity)) > 0.0001 ||
+            (tps === null) !== (prevTps === null) ||
+            (tps !== null && prevTps !== null && Math.abs(tps - prevTps) > 0.0001) ||
+            Math.abs(up - Number(prev.unit_price_ht)) > 0.0001
+          );
+        }));
+
+    const advanceChanged =
+      advance_amount !== undefined &&
+      Math.abs((Number(advance_amount) || 0) - Number(inv.advance_amount || 0)) > 0.001;
+
+    const dateChanged = Boolean(cleanedDate && cleanedDate !== inv.date);
+
+    if (linesChanged || advanceChanged || dateChanged) {
+      return res.status(400).json({
+        error:
+          "Cette facture est déjà réglée : les lignes, montants et la date sont verrouillés pour préserver la cohérence comptable. Seuls le destinataire, l'adresse et l'objet restent modifiables (pour corriger un montant, émettez un avoir).",
+      });
+    }
+  }
 
   const updateTx = db.transaction(() => {
-    let totalHT = 0;
+    let totalHT = Number(inv.total_ht);
 
-    if (Array.isArray(lines)) {
+    if (!isSettled && Array.isArray(lines)) {
+      totalHT = 0;
       db.prepare('DELETE FROM invoice_lines WHERE invoice_id = ?').run(inv.id);
       const insertLine = db.prepare(`
         INSERT INTO invoice_lines (id, invoice_id, activity_id, expense_id, description, quantity, time_spent, unit_price_ht, total_ht, order_index)
@@ -2051,7 +2118,7 @@ apiRouter.put('/invoices/:id', (req, res) => {
           inv.id,
           l.activity_id || null,
           l.expense_id || null,
-          l.description || 'Prestation d\'expertise',
+          l.description || "Prestation d'expertise",
           qty,
           tps,
           up,
@@ -2059,30 +2126,40 @@ apiRouter.put('/invoices/:id', (req, res) => {
           idx + 1
         );
       });
-    } else {
-      totalHT = Number(inv.total_ht);
     }
 
     totalHT = Math.round(totalHT * 100) / 100;
-    const vatRate = Number(inv.vat_rate) || 0.20;
-    const vatAmount = Math.round(totalHT * vatRate * 100) / 100;
-    const totalTTC = Math.round((totalHT + vatAmount) * 100) / 100;
-    const advance = advance_amount !== undefined ? Number(advance_amount) : Number(inv.advance_amount || 0);
-    const netPayable = Math.round((totalTTC - advance) * 100) / 100;
+    // Préserver explicitement un taux de TVA à 0 % (ex. assureur UE / autoliquidation)
+    const rawVat = inv.vat_rate;
+    const vatRate =
+      rawVat !== null && rawVat !== undefined && rawVat !== '' && Number.isFinite(Number(rawVat))
+        ? Number(rawVat)
+        : 0.20;
+    const vatAmount = isSettled ? Number(inv.vat_amount) : Math.round(totalHT * vatRate * 100) / 100;
+    const totalTTC = isSettled ? Number(inv.total_ttc) : Math.round((totalHT + vatAmount) * 100) / 100;
+    const advance = isSettled
+      ? Number(inv.advance_amount || 0)
+      : (advance_amount !== undefined ? Number(advance_amount) || 0 : Number(inv.advance_amount || 0));
+    const netPayable = isSettled ? Number(inv.net_payable) : Math.round((totalTTC - advance) * 100) / 100;
 
-    const resolvedClientName = client_name !== undefined && String(client_name).trim()
-      ? String(client_name).trim()
-      : null;
-    const resolvedClientAddress = client_address !== undefined
-      ? String(client_address).trim()
-      : null;
+    const resolvedClientName =
+      client_name !== undefined && String(client_name).trim()
+        ? String(client_name).trim()
+        : null;
+    const resolvedClientAddress =
+      client_address !== undefined
+        ? String(client_address).trim()
+        : null;
+    const finalDate = isSettled ? inv.date : (cleanedDate || inv.date);
+    const finalSubject = subject !== undefined && subject !== null ? String(subject).trim() : inv.subject;
+    const finalClientName = resolvedClientName || inv.client_name;
 
     db.prepare(`
       UPDATE invoices SET
         client_name = COALESCE(?, client_name),
         client_address = COALESCE(?, client_address),
-        subject = COALESCE(?, subject),
-        date = COALESCE(?, date),
+        subject = ?,
+        date = ?,
         advance_amount = ?,
         total_ht = ?,
         vat_amount = ?,
@@ -2090,35 +2167,81 @@ apiRouter.put('/invoices/:id', (req, res) => {
         net_payable = ?,
         updated_at = datetime('now')
       WHERE id = ?
-    `).run(resolvedClientName, resolvedClientAddress, subject ?? null, date ?? null, advance, totalHT, vatAmount, totalTTC, netPayable, inv.id);
+    `).run(
+      resolvedClientName,
+      resolvedClientAddress,
+      finalSubject,
+      finalDate,
+      advance,
+      totalHT,
+      vatAmount,
+      totalTTC,
+      netPayable,
+      inv.id
+    );
 
-    // Mémoriser la nouvelle adresse sur le dossier & le carnet client si corrigée
-    if (resolvedClientAddress && inv.mission_id) {
-      db.prepare("UPDATE missions SET billing_address = ?, updated_at = datetime('now') WHERE id = ?").run(
-        resolvedClientAddress,
-        inv.mission_id
-      );
-      upsertClientDirectory(resolvedClientName || inv.client_name, resolvedClientAddress, '', '');
+    // Mémoriser la nouvelle adresse sur le carnet client (et sur le dossier uniquement si le client facturé correspond au client principal du dossier)
+    if (resolvedClientAddress) {
+      upsertClientDirectory(finalClientName, resolvedClientAddress, '', '');
+      if (inv.mission_id) {
+        const missionRow = db.prepare('SELECT id, insurance_client FROM missions WHERE id = ?').get(inv.mission_id) as any;
+        if (
+          missionRow &&
+          (!missionRow.insurance_client ||
+            String(missionRow.insurance_client).trim().toLowerCase() === String(finalClientName || '').trim().toLowerCase())
+        ) {
+          db.prepare("UPDATE missions SET billing_address = ?, updated_at = datetime('now') WHERE id = ?").run(
+            resolvedClientAddress,
+            inv.mission_id
+          );
+        }
+      }
     }
 
-    // Si la facture est déjà émise en comptabilité, synchroniser aussi l'écriture comptable liée
+    // Si la facture est déjà émise ou réglée, synchroniser l'écriture comptable liée (montants, date/mois, tiers, objet)
     if (inv.status === 'emis' || inv.status === 'regle' || inv.status === 'regle_partiel') {
+      const finalMonth = String(finalDate || '').slice(0, 7);
       db.prepare(`
         UPDATE accounting_entries SET
-          party = COALESCE(?, party),
+          month = COALESCE(NULLIF(?, ''), month),
+          date = COALESCE(NULLIF(?, ''), date),
+          party = ?,
           amount_ht = ?,
           vat_amount = ?,
-          amount_ttc = ?
+          amount_ttc = ?,
+          comment = ?
         WHERE invoice_number = ? AND type = 'recette'
-      `).run(resolvedClientName, totalHT, vatAmount, totalTTC, inv.invoice_number);
+      `).run(finalMonth, finalDate, finalClientName, totalHT, vatAmount, totalTTC, finalSubject, inv.invoice_number);
+
+      // Synchroniser également la ligne correspondante dans le tableau de synthèse du dossier (expertise_operations)
+      if (!isSettled && inv.mission_id) {
+        const missionRow = db.prepare('SELECT id, expertise_operations FROM missions WHERE id = ?').get(inv.mission_id) as any;
+        if (missionRow) {
+          const ops = parseJsonSafe<any[]>(missionRow.expertise_operations, []);
+          const idx = ops.findIndex((o: any) => o.invoice_number === inv.invoice_number);
+          if (idx >= 0) {
+            ops[idx] = {
+              ...ops[idx],
+              invoice_amount_ht: totalTTC || totalHT,
+              invoice_date: finalDate,
+            };
+            db.prepare('UPDATE missions SET expertise_operations = ? WHERE id = ?').run(JSON.stringify(ops), missionRow.id);
+          }
+        }
+      }
     }
 
-    return { totalHT, vatAmount, totalTTC, netPayable };
+    return { totalHT, vatAmount, totalTTC, netPayable, date: finalDate };
   });
 
   try {
     const updated = updateTx();
-    res.json({ message: "Facture mise à jour avec recalcul automatique", ...updated });
+    res.json({
+      message: isSettled
+        ? "Coordonnées et objet de la facture mis à jour"
+        : "Facture mise à jour avec recalcul automatique",
+      ...updated,
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

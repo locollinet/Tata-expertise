@@ -13,6 +13,8 @@ import type {
   DeliverableRequestPayload,
 } from '../shared/types.ts';
 
+import { formatClientAddressLines } from '../shared/addressFormat.ts';
+
 function escapeXml(str: string | number | null | undefined): string {
   if (str === null || str === undefined) return '';
   return String(str)
@@ -139,71 +141,69 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
     ? invoice.date.split('-').reverse().join('/')
     : invoice.date;
 
-  // Formatage intelligent de l'adresse client en lignes postales propres :
-  // - Respecte les retours à la ligne manuels (\n)
-  // - Évite de dupliquer le nom du client
-  // - Découpe proprement une adresse saisie sur une seule ligne (ex: "25 Quai Lamandé  76600 LE HAVRE"
-  //   ou "AXA France, 203-205 rue Carnot, 94722 FONTENAY SOUS BOIS CEDEX") en lignes séparées (rue / CP + ville)
-  const formatClientAddressLines = (clientName: string, rawAddress: string): string[] => {
-    const cleanClient = (clientName || '').trim();
-    const rawLines = (rawAddress || '')
-      .replace(/\r\n/g, '\n')
-      .split('\n')
-      .map(l => l.replace(/\s+/g, ' ').trim())
-      .filter(Boolean);
-
-    const expanded: string[] = [];
-    for (let line of rawLines) {
-      // Retire un éventuel préfixe égal au nom du client (ex: "AXA France, 203-205 rue Carnot...")
-      if (cleanClient) {
-        const escapedClient = cleanClient.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (line.toLowerCase() === cleanClient.toLowerCase()) {
-          continue;
-        }
-        line = line.replace(new RegExp(`^${escapedClient}\\s*[,;—–-]\\s*`, 'i'), '').trim();
-        if (!line) continue;
-      }
-
-      // Découpe les segments séparés par virgule SAUF après un numéro de rue ("32, rue de Prony")
-      const commaParts = line
-        .split(/,(?!\s*(?:rue\b|avenue\b|av\.|boulevard\b|bd\b|quai\b|place\b|impasse\b|allée\b|chemin\b|cours\b|route\b|voie\b|passage\b|square\b|faubourg\b|bis\b|ter\b))/i)
-        .map(p => p.trim())
-        .filter(Boolean);
-
-      for (const part of commaParts) {
-        // Si une ligne contient à la fois la rue et le code postal français (5 chiffres + ville), on coupe avant le CP
-        const cpMatch = part.match(/^(.+?)\s*[-–—/]?\s+(\d{5}\s+[A-Za-zÀ-ÿ0-9'’.\-()\s]+)$/);
-        if (cpMatch) {
-          const streetPart = cpMatch[1].replace(/[\s,;—–\-\/]+$/, '').trim();
-          const cityPart = cpMatch[2].trim();
-          if (streetPart.length >= 4 && !/^\d+$/.test(streetPart)) {
-            expanded.push(streetPart);
-            expanded.push(cityPart);
-            continue;
-          }
-        }
-        expanded.push(part);
-      }
-    }
-
-    const result: string[] = [];
-    if (cleanClient) result.push(cleanClient);
-    for (const l of expanded) {
-      if (!result.some(existing => existing.toLowerCase() === l.toLowerCase())) {
-        result.push(l);
-      }
-    }
-    return result;
-  };
-
   const clientLines = formatClientAddressLines(invoice.client_name, invoice.client_address || '');
 
   if (templatePath) {
     const zip = await JSZip.loadAsync(fs.readFileSync(templatePath));
 
-    // Remove heavy unused EMF image from template copy if present
+    // 1. Supprimer l'image EMF inutilisée du template + sa relation rId orpheline + sa déclaration Content_Types
     if (zip.file('word/media/image1.emf')) {
       zip.remove('word/media/image1.emf');
+    }
+    const docRelsFile = zip.file('word/_rels/document.xml.rels');
+    if (docRelsFile) {
+      const docRelsXml = await docRelsFile.async('string');
+      const cleanedDocRels = docRelsXml.replace(
+        /<Relationship\b[^>]*\bTarget="media\/image1\.emf"[^>]*\/>/gi,
+        ''
+      );
+      zip.file('word/_rels/document.xml.rels', cleanedDocRels);
+    }
+    const contentTypesFile = zip.file('[Content_Types].xml');
+    if (contentTypesFile) {
+      const contentTypesXml = await contentTypesFile.async('string');
+      const cleanedContentTypes = contentTypesXml.replace(
+        /<Default\b[^>]*\bExtension="emf"[^>]*\/>/gi,
+        ''
+      );
+      zip.file('[Content_Types].xml', cleanedContentTypes);
+    }
+
+    // 2. Supprimer la référence externe au modèle local Mac (file://.../facture.dotx) pour éviter
+    //    toute lenteur ou alerte de sécurité Word chez les assureurs (notamment sous Windows)
+    const settingsFile = zip.file('word/settings.xml');
+    if (settingsFile) {
+      const settingsXml = await settingsFile.async('string');
+      const cleanedSettings = settingsXml.replace(/<w:attachedTemplate\b[^>]*\/>/gi, '');
+      zip.file('word/settings.xml', cleanedSettings);
+    }
+    const settingsRelsFile = zip.file('word/_rels/settings.xml.rels');
+    if (settingsRelsFile) {
+      const settingsRelsXml = await settingsRelsFile.async('string');
+      const cleanedSettingsRels = settingsRelsXml.replace(
+        /<Relationship\b[^>]*attachedTemplate[^>]*\/>/gi,
+        ''
+      );
+      if (/<Relationship\b/i.test(cleanedSettingsRels)) {
+        zip.file('word/_rels/settings.xml.rels', cleanedSettingsRels);
+      } else {
+        zip.remove('word/_rels/settings.xml.rels');
+      }
+    }
+
+    // 3. Nettoyer les métadonnées OOXML (auteur, dernier modificateur, modèle, entreprise, dates)
+    const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const cleanCoreXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>${escapeXml(`Note d'honoraires N° ${invoice.invoice_number}`)}</dc:title><dc:creator>Valentine Pécheux — VP Expertise</dc:creator><cp:lastModifiedBy>VP Expertise</cp:lastModifiedBy><cp:revision>1</cp:revision><dcterms:created xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:modified></cp:coreProperties>`;
+    zip.file('docProps/core.xml', cleanCoreXml);
+
+    const appPropsFile = zip.file('docProps/app.xml');
+    if (appPropsFile) {
+      const appXml = await appPropsFile.async('string');
+      const cleanedAppXml = appXml
+        .replace(/<Template>[^<]*<\/Template>/i, '<Template>Normal.dotm</Template>')
+        .replace(/<Company>[^<]*<\/Company>/i, '<Company>VP Expertise</Company>');
+      zip.file('docProps/app.xml', cleanedAppXml);
     }
 
     const clientParagraphsXml = clientLines

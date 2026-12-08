@@ -1,0 +1,67 @@
+/**
+ * Formatage postal intelligent du bloc destinataire (Client + Adresse) :
+ * - Partagé entre le serveur Word (server/docx.ts) et l'aperçu temps réel (EditInvoiceModal.tsx)
+ *   pour garantir un rendu 100 % identique.
+ * - Respecte les retours à la ligne manuels (\n).
+ * - Évite de dupliquer le nom du client en tête d'adresse.
+ * - Découpe les adresses saisies sur une seule ligne avec virgules (sauf après un numéro de rue : "32, rue de Prony").
+ * - Coupe proprement avant le code postal français (5 chiffres + ville) sans couper au milieu d'une boîte postale
+ *   type CS 50123 / BP 40012 / TSA 70001.
+ */
+export function formatClientAddressLines(clientName: string, rawAddress: string): string[] {
+  const cleanClient = String(clientName || '').trim();
+  const rawLines = String(rawAddress || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  const expanded: string[] = [];
+  for (let line of rawLines) {
+    // Retire un éventuel préfixe égal au nom du client (ex: "AXA France, 203-205 rue Carnot...")
+    if (cleanClient) {
+      const escapedClient = cleanClient.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (line.toLowerCase() === cleanClient.toLowerCase()) {
+        continue;
+      }
+      line = line.replace(new RegExp(`^${escapedClient}\\s*[,;—–-]\\s*`, 'i'), '').trim();
+      if (!line) continue;
+    }
+
+    // Découpe les segments séparés par virgule SAUF après un numéro de rue ("32, rue de Prony")
+    const commaParts = line
+      .split(
+        /,(?!\s*(?:rue\b|avenue\b|av\.|boulevard\b|bd\b|quai\b|place\b|impasse\b|allée\b|allee\b|chemin\b|cours\b|route\b|voie\b|passage\b|square\b|faubourg\b|bis\b|ter\b))/i
+      )
+      .map((p) => p.trim())
+      .filter(Boolean);
+
+    for (const part of commaParts) {
+      // Préfixe gourmand (.+) pour toujours cibler le DERNIER bloc "5 chiffres + nom de ville"
+      // (et ne jamais couper entre CS / BP / TSA et son numéro à 5 chiffres).
+      const cpMatch = part.match(
+        /^(.+)(?:\s*[-–—/]\s*|\s+)(\d{5}\s+[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9'’.\-()\s]*)$/
+      );
+      if (cpMatch) {
+        const streetPart = cpMatch[1].replace(/[\s,;—–\-\/]+$/, '').trim();
+        const cityPart = cpMatch[2].trim();
+        const isPostalBoxPrefix = /\b(?:CS|C\.S\.|BP|B\.P\.|TSA)\s*$/i.test(streetPart);
+        if (streetPart.length >= 4 && !/^\d+$/.test(streetPart) && !isPostalBoxPrefix) {
+          expanded.push(streetPart);
+          expanded.push(cityPart);
+          continue;
+        }
+      }
+      expanded.push(part);
+    }
+  }
+
+  const result: string[] = [];
+  if (cleanClient) result.push(cleanClient);
+  for (const l of expanded) {
+    if (!result.some((existing) => existing.toLowerCase() === l.toLowerCase())) {
+      result.push(l);
+    }
+  }
+  return result;
+}

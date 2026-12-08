@@ -586,20 +586,24 @@ export const BillingView: React.FC<BillingViewProps> = ({
     client_name: string;
     client_address: string;
     subject: string;
-    advance_amount: number;
-    lines: any[];
+    date?: string;
+    advance_amount?: number;
+    lines?: any[];
   }) => {
     try {
-      const res = await api.updateInvoice(payload.id, {
+      const updateBody: Record<string, any> = {
         client_name: payload.client_name,
         client_address: payload.client_address,
         subject: payload.subject,
-        advance_amount: payload.advance_amount,
-        lines: payload.lines,
-      });
+      };
+      if (payload.date !== undefined) updateBody.date = payload.date;
+      if (payload.advance_amount !== undefined) updateBody.advance_amount = payload.advance_amount;
+      if (payload.lines !== undefined) updateBody.lines = payload.lines;
+
+      const res = await api.updateInvoice(payload.id, updateBody);
       setActionFeedback({
         type: 'success',
-        message: `${res.message} (Nouveau Net à payer : ${res.netPayable.toFixed(2).replace('.', ',')} € TTC)`,
+        message: `${res.message} (Net à payer : ${res.netPayable.toFixed(2).replace('.', ',')} € TTC)`,
       });
       setEditingInvoice(null);
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
