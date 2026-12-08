@@ -758,6 +758,7 @@ export const FieldNotesPanel: React.FC<FieldNotesPanelProps> = ({
                 </div>
 
                 <input
+                  key={`${ph.id}-cap-${ph.caption || ''}`}
                   type="text"
                   defaultValue={ph.caption || ''}
                   onBlur={async (e) => {

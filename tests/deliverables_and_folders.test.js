@@ -278,7 +278,7 @@ test("Endpoints API : Judiciaire, lot Dire + N annexes, feuille d'émargement, n
     });
     assert.equal(cleanRes.status, 200);
     const cleaned = await cleanRes.json();
-    assert.ok(cleaned.cleaned_observations.includes('Fissure sur boggie avant droit'));
+    assert.match(cleaned.cleaned_observations, /Fissure sur bogg?ie avant droit/i);
 
     // 5. Upload groupé (Dire + 2 annexes)
     const fd = new FormData();

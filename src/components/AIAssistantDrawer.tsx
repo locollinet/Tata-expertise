@@ -3,17 +3,17 @@ import {
   Bot, Sparkles, Send, X, Copy, Check, RotateCcw, AlertCircle,
   ChevronRight, Camera, Paperclip, FileText, Receipt, FolderPlus,
   ArrowRight, UploadCloud, CheckCircle2, Mic, Square, Radio, Image as ImageIcon,
-  Clock, BookOpen, Volume2, Search
+  Clock, BookOpen, Volume2, Search, Wand2, Download, ExternalLink, RefreshCw, AlertTriangle
 } from 'lucide-react';
 import { api } from '../api.js';
-import { Mission, DeliverableType } from '@shared/types.js';
+import { Mission, DeliverableType, DossierVoletKey } from '@shared/types.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac, getMacSubFolderForEvidence } from '../utils/localFolderSync.js';
 import { CloudFileAnchor, CloudMediaImg } from './CloudFileLink.js';
-import { uploadFileToCloudStorage, fetchUploadBlobWithCloudFallback } from '../utils/storageSync.js';
+import { uploadFileToCloudStorage, fetchUploadBlobWithCloudFallback, restoreMissingUploadsToServer } from '../utils/storageSync.js';
 import { scheduleAutoSyncToFirestore, pushCabinetStateToFirestore } from '../utils/firestoreSync.js';
 
 interface ActionCardData {
-  action_type: 'expense' | 'document' | 'new_mission' | 'activity' | 'field_photo' | 'field_note' | 'attendance_sheet' | 'deliverable_draft';
+  action_type: 'expense' | 'document' | 'new_mission' | 'activity' | 'field_photo' | 'field_note' | 'attendance_sheet' | 'deliverable_draft' | 'report_ai_draft';
   confidence: number;
   matched_mission_id?: string | null;
   matched_mission_code?: string | null;
@@ -49,6 +49,18 @@ interface ActionCardData {
     new_mission_client?: string;
     new_mission_insured?: string;
     new_mission_court?: string;
+    section_facts?: string;
+    section_observations?: string;
+    section_analysis?: string;
+    section_conclusions?: string;
+    missing_points?: string[];
+    suggested_clauses?: Array<{ title: string; content: string }>;
+    extra_instructions?: string;
+    draft_ready?: boolean;
+    draft_model?: string;
+    used_counts?: { notes: number; photos: number; documents: number; knowledge: number };
+    used_photo_ids?: string[];
+    had_preselected_photos?: boolean;
   };
   committed?: boolean;
   committedMessage?: string;
@@ -79,7 +91,7 @@ interface AIAssistantDrawerProps {
   onClose: () => void;
   selectedMissionId?: string | null;
   missions?: Mission[];
-  onNavigateToMission?: (codeOrId: string) => void;
+  onNavigateToMission?: (codeOrId: string, volet?: DossierVoletKey) => void;
   onOpenCreateMissionWithData?: (data: any) => void;
   onRefreshData?: () => void;
 }
@@ -125,7 +137,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     {
       id: 'welcome',
       sender: 'assistant',
-      text: `Bonjour Valentine. Je suis **Rocco**, prêt en direct sur tous vos dossiers.\n* 🎙️ **Dicter vos pointages** (micro ou texte) : un seul ou **plusieurs dossiers d'un coup**, je prépare chaque ligne à valider en 1 clic.\n* 📋 **Suivi immédiat** : demandez vos derniers pointages, votre tableau par dossier ou un chiffre précis.\n* 📷 **Pièces & frais** : glissez un reçu ou une photo pour le rattacher au bon dossier.`,
+      text: `Bonjour Valentine. Je suis **Rocco**, prêt en direct sur tous vos dossiers.\n* ✍️ **Co-rédiger un rapport IA** : demandez *"Rédige le rapport de constatations sur [dossier]"* (notes terrain + photos + pièces + Bibliothèque VP).\n* 🎙️ **Dicter vos pointages** (micro ou texte) : un seul ou **plusieurs dossiers d'un coup**, je prépare chaque ligne à valider en 1 clic.\n* 📋 **Suivi & pièces** : posez une question, glissez un PDF/Word/photo ou vérifiez vos pointages et impayés.`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     },
   ]);
@@ -404,6 +416,204 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       );
     };
 
+    const detectReportDraftIntent = (
+      rawText: string
+    ): {
+      deliverableType: 'constatations' | 'note_technique' | 'note_situation' | 'rapport_ead';
+      mission: Mission | null;
+      extraInstructions: string;
+    } | null => {
+      const t = rawText.trim();
+      if (!t) return null;
+      const low = t.toLowerCase();
+      // Never intercept pointages, expenses, or pure status/counting questions without an explicit drafting verb
+      if (isDirectActionCommand(t)) return null;
+      const hasDraftVerb =
+        /\b(r[eé]dige|r[eé]diger|co[- ]?r[eé]dige|co[- ]?r[eé]diger|pr[eé]pare|pr[eé]parer|g[eé]n[eè]re|g[eé]n[eé]rer|[eé]cris|[eé]crire|lance\s+(?:la\s+)?r[eé]daction|fais[- ]?moi\s+(?:le|un|une|la)\s+(?:rapport|brouillon|note)|brouillon\s+(?:du|de|d[' ]))\b/i.test(low);
+      const hasReportNoun =
+        /\b(rapport(?:\s+d[' ]?ead|\s+de\s+constatations|\s+technique)?|constatations?|note\s+technique|note\s+de\s+situation|\bead\b|livrable\s+word)\b/i.test(low);
+      if (!hasDraftVerb || !hasReportNoun) return null;
+
+      let deliverableType: 'constatations' | 'note_technique' | 'note_situation' | 'rapport_ead' = 'constatations';
+      if (/\bnote\s+technique\b/i.test(low)) deliverableType = 'note_technique';
+      else if (/\bnote\s+de\s+situation\b/i.test(low)) deliverableType = 'note_situation';
+      else if (/\b(?:rapport\s+d[' ]?)?ead\b|expertise\s+[àa]\s+distance/i.test(low)) deliverableType = 'rapport_ead';
+      else if (/\bconstatations?\b/i.test(low)) deliverableType = 'constatations';
+
+      // Try to resolve the target mission from explicit code, suffix, case_reference, title or client
+      let matched: Mission | null = null;
+      for (const ms of missions) {
+        if (ms.code && low.includes(ms.code.toLowerCase())) {
+          matched = ms;
+          break;
+        }
+        if (ms.case_reference && ms.case_reference.length >= 4 && low.includes(ms.case_reference.toLowerCase())) {
+          matched = ms;
+          break;
+        }
+      }
+      if (!matched) {
+        // Match trailing digits/code after "dossier", "sur", "pour", "n°", "#"
+        const codeHintMatch = low.match(/(?:dossier|sur|pour|du|n[°o]|#)\s+(?:le\s+)?([a-z]{0,4}\d{3,6}[a-z0-9-]*)/i);
+        if (codeHintMatch?.[1]) {
+          const needle = codeHintMatch[1].toLowerCase();
+          matched =
+            missions.find((ms) => ms.code.toLowerCase().endsWith(needle) || ms.code.toLowerCase().includes(needle)) ||
+            null;
+        }
+      }
+      if (!matched) {
+        // Fallback: match by distinctive client / insured / title word (>= 5 chars)
+        const stopWords = new Set(['rapport', 'constatations', 'constatation', 'technique', 'situation', 'dossier', 'redige', 'rédige', 'prepare', 'prépare', 'brouillon', 'genere', 'génère', 'notes', 'photos', 'pieces', 'pièces', 'mission', 'expertise']);
+        const tokens = low.replace(/[^a-z0-9àâäéèêëïîôöùûüç-]+/gi, ' ').split(/\s+/).filter((w) => w.length >= 5 && !stopWords.has(w));
+        for (const tok of tokens) {
+          const hit = missions.find(
+            (ms) =>
+              ms.title.toLowerCase().includes(tok) ||
+              (ms.insurance_client || '').toLowerCase().includes(tok) ||
+              (ms.insured_party || '').toLowerCase().includes(tok)
+          );
+          if (hit) {
+            matched = hit;
+            break;
+          }
+        }
+      }
+      if (!matched && selectedMissionId) {
+        matched = missions.find((ms) => ms.id === selectedMissionId) || null;
+      }
+
+      return {
+        deliverableType,
+        mission: matched,
+        extraInstructions: t,
+      };
+    };
+
+    const buildRoccoAiReportDraftCard = async (
+      targetMission: Mission,
+      deliverableType: 'constatations' | 'note_technique' | 'note_situation' | 'rapport_ead',
+      extraInstructions: string
+    ): Promise<ActionCardData> => {
+      const fullMission = await api.getMission(targetMission.id);
+      const fieldNotes = Array.isArray(fullMission.field_notes) ? fullMission.field_notes : [];
+      const photos = Array.isArray(fullMission.photos) ? fullMission.photos : [];
+      const documents = Array.isArray(fullMission.documents) ? fullMission.documents : [];
+
+      const preselectedPhotos = photos.filter((p: any) => p.is_selected_for_report === 1);
+      const chosenPhotos = (preselectedPhotos.length > 0 ? preselectedPhotos : photos).slice(0, 12);
+      const chosenNotes = fieldNotes.slice(0, 12);
+      const chosenDocs = documents.slice(0, 6);
+
+      const restoreFilenames = [
+        ...chosenPhotos.map((p: any) => p.filename).filter(Boolean),
+        ...chosenDocs.map((d: any) => d.filename).filter(Boolean),
+      ];
+
+      const draftRes = await api.aiDraftMissionReport(
+        targetMission.id,
+        {
+          deliverable_type: deliverableType,
+          field_note_ids: chosenNotes.map((n: any) => n.id),
+          photo_ids: chosenPhotos.map((p: any) => p.id),
+          document_ids: chosenDocs.map((d: any) => d.id),
+          extra_instructions: extraInstructions,
+        },
+        restoreFilenames
+      );
+
+      return {
+        action_type: 'report_ai_draft',
+        confidence: 0.96,
+        matched_mission_id: targetMission.id,
+        matched_mission_code: targetMission.code,
+        summary: `Co-rédaction IA prête pour [${targetMission.code}] ${targetMission.title}`,
+        payload: {
+          deliverable_type: deliverableType,
+          section_facts: draftRes.section_facts || '',
+          section_observations: draftRes.section_observations || '',
+          section_analysis: draftRes.section_analysis || '',
+          section_conclusions: draftRes.section_conclusions || '',
+          missing_points: Array.isArray(draftRes.missing_points) ? draftRes.missing_points : [],
+          suggested_clauses: Array.isArray(draftRes.suggested_clauses) ? draftRes.suggested_clauses : [],
+          extra_instructions: extraInstructions,
+          draft_ready: true,
+          draft_model: draftRes.model,
+          used_counts: {
+            notes: chosenNotes.length,
+            photos: chosenPhotos.length,
+            documents: chosenDocs.length,
+            knowledge: Array.isArray(draftRes.suggested_clauses) ? draftRes.suggested_clauses.length : 0,
+          },
+          used_photo_ids: chosenPhotos.map((p: any) => p.id),
+          had_preselected_photos: preselectedPhotos.length > 0,
+        },
+      };
+    };
+
+    const respondWithReportDraft = async (
+      intent: {
+        deliverableType: 'constatations' | 'note_technique' | 'note_situation' | 'rapport_ead';
+        mission: Mission | null;
+        extraInstructions: string;
+      }
+    ) => {
+      const deliverableLabels: Record<string, string> = {
+        constatations: 'Rapport de constatations',
+        note_technique: 'Note technique',
+        note_situation: 'Note de situation',
+        rapport_ead: "Rapport d'EAD",
+      };
+      const label = deliverableLabels[intent.deliverableType] || 'Rapport';
+
+      if (!intent.mission) {
+        const launcherCard: ActionCardData = {
+          action_type: 'report_ai_draft',
+          confidence: 0.9,
+          matched_mission_id: null,
+          matched_mission_code: null,
+          summary: `Sélectionnez le dossier pour lancer la co-rédaction (${label})`,
+          payload: {
+            deliverable_type: intent.deliverableType,
+            extra_instructions: intent.extraInstructions,
+            draft_ready: false,
+          },
+        };
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `a-${Date.now()}`,
+            sender: 'assistant',
+            text: `Je suis prêt à co-rédiger votre **${label}** avec les notes terrain, photos, pièces du dossier et votre Bibliothèque VP. Choisissez le dossier ci-dessous puis cliquez sur **Lancer la co-rédaction IA** :`,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            model: 'Rocco Studio IA',
+            hasKey: true,
+            actionCard: launcherCard,
+          },
+        ]);
+        return;
+      }
+
+      const draftCard = await buildRoccoAiReportDraftCard(
+        intent.mission,
+        intent.deliverableType,
+        intent.extraInstructions
+      );
+      const counts = draftCard.payload.used_counts;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}`,
+          sender: 'assistant',
+          text: `✍️ Brouillon **${label}** préparé pour **[${intent.mission!.code}] ${intent.mission!.title}** (${counts?.notes || 0} note(s) terrain, ${counts?.photos || 0} photo(s), ${counts?.documents || 0} pièce(s) + Bibliothèque VP). Relisez/ajustez puis ouvrez le Studio Word ou téléchargez le .docx :`,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          model: draftCard.payload.draft_model || 'Gemini Studio IA',
+          hasKey: true,
+          actionCard: draftCard,
+        },
+      ]);
+    };
+
     try {
       const chatHistoryPayload = messages.slice(-6).map((m) => ({
         role: m.sender === 'user' ? 'user' : 'model',
@@ -491,6 +701,12 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
           }
 
           const chatQuery = spokenTranscript || query || res.summary || 'Fais-moi le point.';
+          const voiceDraftIntent = !preservedDoc ? detectReportDraftIntent(chatQuery) : null;
+          if (voiceDraftIntent) {
+            await respondWithReportDraft(voiceDraftIntent);
+            return;
+          }
+
           const chatRes = await api.askAssistant({
             message: chatQuery,
             missionId: selectedMissionId || undefined,
@@ -549,6 +765,24 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
             ? [res.action]
             : [];
 
+        // If voice/ingest classified a report deliverable (constatations / note technique / situation / EAD), upgrade straight into full AI co-drafting
+        const firstRaw = rawList.length === 1 ? rawList[0] : null;
+        const aiDraftableTypes = new Set(['constatations', 'note_technique', 'note_situation', 'rapport_ead']);
+        if (
+          firstRaw &&
+          firstRaw.action_type === 'deliverable_draft' &&
+          aiDraftableTypes.has(firstRaw.payload?.deliverable_type)
+        ) {
+          const targetId = firstRaw.matched_mission_id || selectedMissionId || null;
+          const targetMission = targetId ? missions.find((ms) => ms.id === targetId) || null : null;
+          await respondWithReportDraft({
+            deliverableType: firstRaw.payload.deliverable_type,
+            mission: targetMission,
+            extraInstructions: spokenTranscript || query || firstRaw.summary || '',
+          });
+          return;
+        }
+
         const mapRawToCard = (act: any): ActionCardData => {
           const defMissionId = act.matched_mission_id || selectedMissionId || null;
           const defMissionCode = act.matched_mission_code || missions.find(m => m.id === defMissionId)?.code || null;
@@ -583,6 +817,13 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
 
         setMessages((prev) => [...prev, assistantMsg]);
       } else {
+        // Direct AI Report Co-Drafting tool when Valentine asks Rocco to draft a report/note
+        const reportDraftIntent = detectReportDraftIntent(query);
+        if (reportDraftIntent) {
+          await respondWithReportDraft(reportDraftIntent);
+          return;
+        }
+
         // Standard conversational chat (preserves activeChatFile in context across follow-up turns)
         const res = await api.askAssistant({
           message: query,
@@ -1017,20 +1258,221 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     );
   };
 
+  const handleGenerateOrRefreshReportCard = async (msgId: string, card: ActionCardData) => {
+    if (!card.matched_mission_id) return;
+    setSubmittingActionId(msgId);
+    try {
+      const fullMission = await api.getMission(card.matched_mission_id);
+      const fieldNotes = Array.isArray(fullMission.field_notes) ? fullMission.field_notes : [];
+      const photos = Array.isArray(fullMission.photos) ? fullMission.photos : [];
+      const documents = Array.isArray(fullMission.documents) ? fullMission.documents : [];
+
+      const preselectedPhotos = photos.filter((p: any) => p.is_selected_for_report === 1);
+      const chosenPhotos = (preselectedPhotos.length > 0 ? preselectedPhotos : photos).slice(0, 12);
+      const chosenNotes = fieldNotes.slice(0, 12);
+      const chosenDocs = documents.slice(0, 6);
+      const deliverableType = (card.payload.deliverable_type || 'constatations') as
+        | 'constatations'
+        | 'note_technique'
+        | 'note_situation'
+        | 'rapport_ead';
+
+      const restoreFilenames = [
+        ...chosenPhotos.map((p: any) => p.filename).filter(Boolean),
+        ...chosenDocs.map((d: any) => d.filename).filter(Boolean),
+      ];
+
+      const draftRes = await api.aiDraftMissionReport(
+        card.matched_mission_id,
+        {
+          deliverable_type: deliverableType,
+          field_note_ids: chosenNotes.map((n: any) => n.id),
+          photo_ids: chosenPhotos.map((p: any) => p.id),
+          document_ids: chosenDocs.map((d: any) => d.id),
+          extra_instructions: card.payload.extra_instructions || '',
+        },
+        restoreFilenames
+      );
+
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.id === msgId && msg.actionCard
+            ? {
+                ...msg,
+                model: draftRes.model || msg.model,
+                actionCard: {
+                  ...msg.actionCard,
+                  payload: {
+                    ...msg.actionCard.payload,
+                    deliverable_type: deliverableType,
+                    section_facts: draftRes.section_facts || '',
+                    section_observations: draftRes.section_observations || '',
+                    section_analysis: draftRes.section_analysis || '',
+                    section_conclusions: draftRes.section_conclusions || '',
+                    missing_points: Array.isArray(draftRes.missing_points) ? draftRes.missing_points : [],
+                    suggested_clauses: Array.isArray(draftRes.suggested_clauses) ? draftRes.suggested_clauses : [],
+                    draft_ready: true,
+                    draft_model: draftRes.model,
+                    used_counts: {
+                      notes: chosenNotes.length,
+                      photos: chosenPhotos.length,
+                      documents: chosenDocs.length,
+                      knowledge: Array.isArray(draftRes.suggested_clauses) ? draftRes.suggested_clauses.length : 0,
+                    },
+                    used_photo_ids: chosenPhotos.map((p: any) => p.id),
+                    had_preselected_photos: preselectedPhotos.length > 0,
+                  },
+                },
+              }
+            : msg
+        )
+      );
+    } catch (err: any) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `err-${Date.now()}`,
+          sender: 'assistant',
+          text: `⚠️ Erreur lors de la co-rédaction IA : ${err?.message || 'Réessayez.'}`,
+          timestamp: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
+        },
+      ]);
+    } finally {
+      setSubmittingActionId(null);
+    }
+  };
+
+  const handleSaveReportDraftFromRocco = async (
+    msgId: string,
+    card: ActionCardData,
+    mode: 'studio' | 'docx'
+  ) => {
+    if (!card.matched_mission_id) return;
+    setSubmittingActionId(msgId);
+    try {
+      const missionId = card.matched_mission_id;
+      // If no photos were preselected before Rocco ran, mark the ones used in the draft as selected so [Photo N] matches Word
+      if (!card.payload.had_preselected_photos && Array.isArray(card.payload.used_photo_ids) && card.payload.used_photo_ids.length > 0) {
+        await Promise.all(
+          card.payload.used_photo_ids.map((pid) =>
+            api.updatePhoto(pid, { is_selected_for_report: true }).catch(() => null)
+          )
+        );
+      }
+
+      await api.saveReportDraft(missionId, {
+        section_facts: card.payload.section_facts || '',
+        section_observations: card.payload.section_observations || '',
+        section_analysis: card.payload.section_analysis || '',
+        section_conclusions: card.payload.section_conclusions || '',
+      });
+
+      let cloudSuffix = '';
+      try {
+        await pushCabinetStateToFirestore();
+        cloudSuffix = ' — Sauvegardé dans le Cloud ✓';
+      } catch {
+        scheduleAutoSyncToFirestore(800);
+      }
+
+      if (mode === 'docx') {
+        const fullMission = await api.getMission(missionId);
+        const selectedFilenames = (fullMission.photos || [])
+          .filter((p: any) => p.is_selected_for_report === 1)
+          .map((p: any) => p.filename)
+          .filter(Boolean);
+        if (selectedFilenames.length > 0) {
+          await restoreMissingUploadsToServer(selectedFilenames).catch(() => null);
+        }
+
+        const { blob, fileName } = await api.generateDeliverableDocx(missionId, {
+          deliverable_type: card.payload.deliverable_type || 'constatations',
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+
+        setMessages((prev) =>
+          prev.map((msg) =>
+            msg.id === msgId
+              ? {
+                  ...msg,
+                  actionCard: {
+                    ...card,
+                    committed: true,
+                    committedMessage: `Brouillon enregistré et Word « ${fileName} » téléchargé !${cloudSuffix}`,
+                  },
+                }
+              : msg
+          )
+        );
+        window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+        onRefreshData?.();
+      } else {
+        setMessages((prev) =>
+          prev.map((msg) =>
+            msg.id === msgId
+              ? {
+                  ...msg,
+                  actionCard: {
+                    ...card,
+                    committed: true,
+                    committedMessage: `Brouillon enregistré dans le Studio Word du dossier ${card.matched_mission_code || ''}${cloudSuffix}`,
+                  },
+                }
+              : msg
+          )
+        );
+        window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+        onRefreshData?.();
+        if (onNavigateToMission) {
+          onNavigateToMission(card.matched_mission_code || missionId, 'rapports');
+          onClose();
+        }
+      }
+    } catch (err: any) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `err-${Date.now()}`,
+          sender: 'assistant',
+          text: `⚠️ ${err?.message || 'Erreur lors de la sauvegarde ou génération Word.'}`,
+          timestamp: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
+        },
+      ]);
+    } finally {
+      setSubmittingActionId(null);
+    }
+  };
+
   // Quick suggestions tailored to current view
   const quickSuggestions = [
+    ...(currentMission
+      ? [
+          {
+            label: `✍️ Rédiger rapport ${currentMission.code}`,
+            query: `Rédige le rapport de constatations pour le dossier ${currentMission.code}.`,
+          },
+          {
+            label: `🔎 Point sur ${currentMission.code}`,
+            query: `Fais-moi le point synthétique sur le dossier ${currentMission.code} (${currentMission.title}).`,
+          },
+        ]
+      : [
+          {
+            label: '✍️ Co-rédiger un rapport',
+            query: 'Je veux rédiger un rapport de constatations',
+          },
+        ]),
     { label: '📋 Tableau des pointages', query: 'Fais-moi le tableau de pointage par dossier à facturer (dossier, dernier pointage, heures, détail par nature, montant HT) avec le total.' },
     { label: '⏱️ Derniers pointages', query: 'Quels sont mes 10 derniers pointages enregistrés ?' },
     { label: '💶 Prêts à facturer', query: 'Quels dossiers ont atteint leur palier de facturation ?' },
     { label: '🧾 Factures impayées', query: 'Quelles sont mes factures en attente de règlement ?' },
-    ...(currentMission
-      ? [
-          {
-            label: `🔎 Dossier ${currentMission.code}`,
-            query: `Fais-moi le point synthétique sur le dossier ${currentMission.code} (${currentMission.title}).`,
-          },
-        ]
-      : []),
   ];
 
   // Parse inline bold (**...**) and inline code (`...`)
@@ -1356,61 +1798,72 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                               {card.matched_mission_code && onNavigateToMission && (
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    onNavigateToMission(card.matched_mission_code!);
-                                    onClose();
-                                  }}
-                                  className="text-xs font-semibold text-emerald-700 hover:text-emerald-900 underline flex items-center space-x-1 cursor-pointer"
-                                >
-                                  <span>Consulter le dossier {card.matched_mission_code}</span>
-                                  <ChevronRight className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          ) : card.cancelled ? (
-                            <div className="p-2.5 bg-slate-100 text-slate-500 rounded-xl text-xs text-center italic">
-                              Proposition d'enregistrement annulée.
-                            </div>
-                          ) : (
-                            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs">
-                              {/* Header of Action */}
-                              <div className="flex items-center justify-between">
-                                <span className={`inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold ${
-                                  card.action_type === 'expense'
-                                    ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
-                                    : card.action_type === 'new_mission'
-                                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                                    : card.action_type === 'field_photo'
-                                    ? 'bg-cyan-100 text-cyan-900 border border-cyan-300'
-                                    : card.action_type === 'attendance_sheet'
-                                    ? 'bg-teal-100 text-teal-900 border border-teal-300'
-                                    : card.action_type === 'deliverable_draft'
-                                    ? 'bg-sky-100 text-[#0f3854] border border-sky-300'
-                                    : card.action_type === 'field_note'
-                                    ? 'bg-purple-100 text-purple-900 border border-purple-300'
-                                    : card.action_type === 'activity'
-                                    ? 'bg-blue-100 text-blue-900 border border-blue-300'
-                                    : 'bg-indigo-100 text-indigo-900 border border-indigo-300'
-                                }`}>
-                                  {card.action_type === 'expense' && <Receipt className="w-3.5 h-3.5" />}
-                                  {card.action_type === 'document' && <FileText className="w-3.5 h-3.5" />}
-                                  {card.action_type === 'new_mission' && <FolderPlus className="w-3.5 h-3.5" />}
-                                  {card.action_type === 'field_photo' && <ImageIcon className="w-3.5 h-3.5" />}
-                                  {card.action_type === 'attendance_sheet' && <FileText className="w-3.5 h-3.5" />}
-                                  {card.action_type === 'deliverable_draft' && <FileText className="w-3.5 h-3.5" />}
-                                  {card.action_type === 'field_note' && <BookOpen className="w-3.5 h-3.5" />}
-                                  {card.action_type === 'activity' && <Clock className="w-3.5 h-3.5" />}
-                                  <span>
-                                    {card.action_type === 'expense' && 'Note de frais détectée'}
-                                    {card.action_type === 'document' && 'Pièce de procédure détectée'}
-                                    {card.action_type === 'new_mission' && 'Nouveau dossier détecté'}
-                                    {card.action_type === 'field_photo' && 'Photo technique de terrain'}
-                                    {card.action_type === 'attendance_sheet' && "Feuille d'émargement détectée"}
-                                    {card.action_type === 'deliverable_draft' && 'Livrable Word pré-rempli prêt'}
-                                    {card.action_type === 'field_note' && 'Note & analyse technique'}
-                                    {card.action_type === 'activity' && 'Pointage de vacation'}
+                                    onClick={() => {
+                                      onNavigateToMission(
+                                        card.matched_mission_code!,
+                                        card.action_type === 'report_ai_draft' ? 'rapports' : undefined
+                                      );
+                                      onClose();
+                                    }}
+                                    className="text-xs font-semibold text-emerald-700 hover:text-emerald-900 underline flex items-center space-x-1 cursor-pointer"
+                                  >
+                                    <span>
+                                      {card.action_type === 'report_ai_draft'
+                                        ? `Ouvrir le Studio Word (${card.matched_mission_code})`
+                                        : `Consulter le dossier ${card.matched_mission_code}`}
+                                    </span>
+                                    <ChevronRight className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            ) : card.cancelled ? (
+                              <div className="p-2.5 bg-slate-100 text-slate-500 rounded-xl text-xs text-center italic">
+                                Proposition d'enregistrement annulée.
+                              </div>
+                            ) : (
+                              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs">
+                                {/* Header of Action */}
+                                <div className="flex items-center justify-between">
+                                  <span className={`inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold ${
+                                    card.action_type === 'expense'
+                                      ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                                      : card.action_type === 'new_mission'
+                                      ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                      : card.action_type === 'field_photo'
+                                      ? 'bg-cyan-100 text-cyan-900 border border-cyan-300'
+                                      : card.action_type === 'attendance_sheet'
+                                      ? 'bg-teal-100 text-teal-900 border border-teal-300'
+                                      : card.action_type === 'report_ai_draft'
+                                      ? 'bg-[#0f3854] text-white border border-[#0f3854]'
+                                      : card.action_type === 'deliverable_draft'
+                                      ? 'bg-sky-100 text-[#0f3854] border border-sky-300'
+                                      : card.action_type === 'field_note'
+                                      ? 'bg-purple-100 text-purple-900 border border-purple-300'
+                                      : card.action_type === 'activity'
+                                      ? 'bg-blue-100 text-blue-900 border border-blue-300'
+                                      : 'bg-indigo-100 text-indigo-900 border border-indigo-300'
+                                  }`}>
+                                    {card.action_type === 'expense' && <Receipt className="w-3.5 h-3.5" />}
+                                    {card.action_type === 'document' && <FileText className="w-3.5 h-3.5" />}
+                                    {card.action_type === 'new_mission' && <FolderPlus className="w-3.5 h-3.5" />}
+                                    {card.action_type === 'field_photo' && <ImageIcon className="w-3.5 h-3.5" />}
+                                    {card.action_type === 'attendance_sheet' && <FileText className="w-3.5 h-3.5" />}
+                                    {card.action_type === 'report_ai_draft' && <Wand2 className="w-3.5 h-3.5" />}
+                                    {card.action_type === 'deliverable_draft' && <FileText className="w-3.5 h-3.5" />}
+                                    {card.action_type === 'field_note' && <BookOpen className="w-3.5 h-3.5" />}
+                                    {card.action_type === 'activity' && <Clock className="w-3.5 h-3.5" />}
+                                    <span>
+                                      {card.action_type === 'expense' && 'Note de frais détectée'}
+                                      {card.action_type === 'document' && 'Pièce de procédure détectée'}
+                                      {card.action_type === 'new_mission' && 'Nouveau dossier détecté'}
+                                      {card.action_type === 'field_photo' && 'Photo technique de terrain'}
+                                      {card.action_type === 'attendance_sheet' && "Feuille d'émargement détectée"}
+                                      {card.action_type === 'report_ai_draft' && (card.payload.draft_ready ? 'Brouillon de rapport co-rédigé' : 'Lancer une co-rédaction IA')}
+                                      {card.action_type === 'deliverable_draft' && 'Livrable Word pré-rempli prêt'}
+                                      {card.action_type === 'field_note' && 'Note & analyse technique'}
+                                      {card.action_type === 'activity' && 'Pointage de vacation'}
+                                    </span>
                                   </span>
-                                </span>
 
                                 {card.filename && (
                                   <CloudFileAnchor
@@ -1817,6 +2270,134 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                 </div>
                               )}
 
+                              {/* Report AI Co-Drafting Interactive Card */}
+                              {card.action_type === 'report_ai_draft' && (
+                                <div className="space-y-2.5 bg-white p-3 rounded-lg border border-sky-200 text-xs">
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <div>
+                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Type de rapport</label>
+                                      <select
+                                        value={card.payload.deliverable_type || 'constatations'}
+                                        onChange={(e) => updateCardField(m.id, 'deliverable_type', e.target.value)}
+                                        className="w-full p-1.5 border border-slate-300 rounded bg-slate-50 font-semibold text-xs"
+                                      >
+                                        <option value="constatations">Constatations</option>
+                                        <option value="note_technique">Note technique</option>
+                                        <option value="note_situation">Note de situation</option>
+                                        <option value="rapport_ead">Rapport d’EAD</option>
+                                      </select>
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Consigne / angle</label>
+                                      <input
+                                        type="text"
+                                        value={card.payload.extra_instructions || ''}
+                                        onChange={(e) => updateCardField(m.id, 'extra_instructions', e.target.value)}
+                                        placeholder="Ex: rester prudente sur la cause, réserve essieu..."
+                                        className="w-full p-1.5 border border-slate-300 rounded bg-slate-50 text-xs"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  {card.payload.draft_ready && (
+                                    <>
+                                      {card.payload.used_counts && (
+                                        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-sky-50 border border-sky-200 text-[11px] text-[#0f3854]">
+                                          <span>
+                                            Sources : <strong>{card.payload.used_counts.notes}</strong> note(s) · <strong>{card.payload.used_counts.photos}</strong> photo(s) · <strong>{card.payload.used_counts.documents}</strong> pièce(s) · Bibliothèque VP
+                                          </span>
+                                          <button
+                                            type="button"
+                                            disabled={submittingActionId === m.id || !card.matched_mission_id}
+                                            onClick={() => void handleGenerateOrRefreshReportCard(m.id, card)}
+                                            className="inline-flex items-center space-x-1 font-bold text-[#0f3854] hover:underline disabled:opacity-50 cursor-pointer"
+                                          >
+                                            <RefreshCw className={`w-3 h-3 ${submittingActionId === m.id ? 'animate-spin' : ''}`} />
+                                            <span>Regénérer</span>
+                                          </button>
+                                        </div>
+                                      )}
+
+                                      <div className="space-y-2">
+                                        <div>
+                                          <label className="block text-[10px] text-slate-500 font-bold uppercase mb-0.5">I. Rappel des faits & contexte</label>
+                                          <textarea
+                                            rows={3}
+                                            value={card.payload.section_facts || ''}
+                                            onChange={(e) => updateCardField(m.id, 'section_facts', e.target.value)}
+                                            className="w-full text-xs p-2 border border-slate-200 rounded bg-slate-50/50 leading-relaxed"
+                                          />
+                                        </div>
+                                        <div>
+                                          <label className="block text-[10px] text-slate-500 font-bold uppercase mb-0.5">II. Constatations (avec renvois [Photo N])</label>
+                                          <textarea
+                                            rows={4}
+                                            value={card.payload.section_observations || ''}
+                                            onChange={(e) => updateCardField(m.id, 'section_observations', e.target.value)}
+                                            className="w-full text-xs p-2 border border-slate-200 rounded bg-slate-50/50 leading-relaxed"
+                                          />
+                                        </div>
+                                        <div>
+                                          <label className="block text-[10px] text-slate-500 font-bold uppercase mb-0.5">III. Analyse technique prudente</label>
+                                          <textarea
+                                            rows={3}
+                                            value={card.payload.section_analysis || ''}
+                                            onChange={(e) => updateCardField(m.id, 'section_analysis', e.target.value)}
+                                            className="w-full text-xs p-2 border border-slate-200 rounded bg-slate-50/50 leading-relaxed"
+                                          />
+                                        </div>
+                                        <div>
+                                          <label className="block text-[10px] text-slate-500 font-bold uppercase mb-0.5">IV. Conclusions, réserves & suite</label>
+                                          <textarea
+                                            rows={3}
+                                            value={card.payload.section_conclusions || ''}
+                                            onChange={(e) => updateCardField(m.id, 'section_conclusions', e.target.value)}
+                                            className="w-full text-xs p-2 border border-slate-200 rounded bg-slate-50/50 leading-relaxed"
+                                          />
+                                        </div>
+                                      </div>
+
+                                      {Array.isArray(card.payload.missing_points) && card.payload.missing_points.length > 0 && (
+                                        <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg space-y-1">
+                                          <p className="text-[11px] font-bold text-amber-900 flex items-center space-x-1">
+                                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                            <span>Points à vérifier / pièces manquantes</span>
+                                          </p>
+                                          <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-amber-900">
+                                            {card.payload.missing_points.map((pt, i) => (
+                                              <li key={i}>{pt}</li>
+                                            ))}
+                                          </ul>
+                                        </div>
+                                      )}
+
+                                      {Array.isArray(card.payload.suggested_clauses) && card.payload.suggested_clauses.length > 0 && (
+                                        <div className="space-y-1">
+                                          <p className="text-[10px] font-bold text-slate-500 uppercase">Insérer une clause / réserve VP en 1 clic :</p>
+                                          <div className="flex flex-wrap gap-1.5">
+                                            {card.payload.suggested_clauses.map((cl, i) => (
+                                              <button
+                                                key={i}
+                                                type="button"
+                                                onClick={() => {
+                                                  const cur = (card.payload.section_conclusions || '').trim();
+                                                  const nextVal = cur ? `${cur}\n\n${cl.content}` : cl.content;
+                                                  updateCardField(m.id, 'section_conclusions', nextVal);
+                                                }}
+                                                className="px-2 py-1 rounded bg-slate-100 hover:bg-sky-100 border border-slate-200 text-[11px] font-semibold text-[#0f3854] cursor-pointer"
+                                                title={cl.content}
+                                              >
+                                                + {cl.title}
+                                              </button>
+                                            ))}
+                                          </div>
+                                        </div>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              )}
+
                               {/* New Mission Specific Card */}
                               {card.action_type === 'new_mission' && (
                                 <div className="space-y-2 bg-white p-3 rounded-lg border border-slate-200">
@@ -1832,7 +2413,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                               )}
 
                               {/* Buttons */}
-                              <div className="flex items-center justify-end space-x-2 pt-1">
+                              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                                 <button
                                   type="button"
                                   disabled={submittingActionId === m.id}
@@ -1842,7 +2423,40 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                   Annuler
                                 </button>
 
-                                {card.action_type === 'deliverable_draft' ? (
+                                {card.action_type === 'report_ai_draft' ? (
+                                  !card.payload.draft_ready ? (
+                                    <button
+                                      type="button"
+                                      disabled={submittingActionId === m.id || !card.matched_mission_id}
+                                      onClick={() => void handleGenerateOrRefreshReportCard(m.id, card)}
+                                      className="px-3.5 py-1.5 rounded-lg bg-[#0f3854] hover:bg-[#16496d] text-white font-bold transition-all shadow-xs flex items-center space-x-1.5 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      <Wand2 className="w-3.5 h-3.5" />
+                                      <span>{submittingActionId === m.id ? 'Co-rédaction IA en cours...' : 'Lancer la co-rédaction IA'}</span>
+                                    </button>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={submittingActionId === m.id || !card.matched_mission_id}
+                                        onClick={() => void handleSaveReportDraftFromRocco(m.id, card, 'studio')}
+                                        className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold transition-all shadow-xs flex items-center space-x-1.5 disabled:opacity-50 cursor-pointer"
+                                      >
+                                        <ExternalLink className="w-3.5 h-3.5" />
+                                        <span>{submittingActionId === m.id ? 'Enregistrement...' : 'Enregistrer & Studio Word'}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={submittingActionId === m.id || !card.matched_mission_id}
+                                        onClick={() => void handleSaveReportDraftFromRocco(m.id, card, 'docx')}
+                                        className="px-3 py-1.5 rounded-lg bg-[#0f3854] hover:bg-[#16496d] text-white font-bold transition-all shadow-xs flex items-center space-x-1.5 disabled:opacity-50 cursor-pointer"
+                                      >
+                                        <Download className="w-3.5 h-3.5" />
+                                        <span>{submittingActionId === m.id ? 'Génération...' : 'Word (.docx)'}</span>
+                                      </button>
+                                    </>
+                                  )
+                                ) : card.action_type === 'deliverable_draft' ? (
                                   <button
                                     type="button"
                                     disabled={submittingActionId === m.id || !card.matched_mission_id}
@@ -2342,11 +2956,11 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                 }}
               />
 
-              {/* Hidden file picker trigger (accepts images, PDF, and audio voice memos) */}
+              {/* Hidden file picker trigger (accepts images, PDF, Word .docx, text and audio voice memos) */}
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*,application/pdf,audio/*,.m4a,.mp3,.wav,.ogg,.webm"
+                accept="image/*,application/pdf,.docx,.doc,.txt,audio/*,.m4a,.mp3,.wav,.ogg,.webm"
                 className="hidden"
                 onChange={(e) => {
                   if (e.target.files && e.target.files[0]) {

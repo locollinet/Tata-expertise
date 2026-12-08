@@ -822,21 +822,50 @@ Renvoie UNIQUEMENT un JSON valide :
     const selectedDocs = documentIds.length > 0 ? allDocs.filter((d) => documentIds.includes(d.id)) : allDocs.slice(0, 8);
 
     const extractedDocBlocks: string[] = [];
+    const pdfDocParts: any[] = [];
+    let totalPdfBytes = 0;
+    const MAX_DRAFT_PDF_BYTES = 12 * 1024 * 1024;
+    let attachedPdfCount = 0;
+
     for (const d of selectedDocs.slice(0, 6)) {
       const safeName = sanitizeBasename(d.filename);
       const diskPath = safeName ? path.resolve(uploadsDir, safeName) : '';
       let preview = '';
+      let attachedAsPdf = false;
       if (diskPath && fs.existsSync(diskPath)) {
         try {
           const buf = fs.readFileSync(diskPath);
-          const ext = await extractReadableDocumentText(buf, d.original_name, d.mime_type);
-          if (ext.kind !== 'binary' && ext.text) {
-            preview = ext.text.slice(0, 4500);
+          const isRealPdf = buf.length >= 4 && buf.subarray(0, 4).toString() === '%PDF';
+          if (isRealPdf) {
+            if (attachedPdfCount < 3 && totalPdfBytes + buf.length <= MAX_DRAFT_PDF_BYTES) {
+              totalPdfBytes += buf.length;
+              attachedPdfCount++;
+              attachedAsPdf = true;
+              pdfDocParts.push({
+                text: `[Pièce PDF n°${d.piece_number || '?'}] ${d.original_name} (${d.category || 'autre'})${d.caption ? ` — ${d.caption}` : ''} :`,
+              });
+              pdfDocParts.push({
+                inlineData: {
+                  mimeType: 'application/pdf',
+                  data: buf.toString('base64'),
+                },
+              });
+            }
+          } else {
+            const ext = await extractReadableDocumentText(buf, d.original_name, d.mime_type);
+            if (ext.kind !== 'binary' && ext.text) {
+              preview = ext.text.slice(0, 4500);
+            }
           }
         } catch {}
       }
       extractedDocBlocks.push(
-        `- [Pièce n°${d.piece_number || '?'}] ${d.original_name} (${d.category || 'autre'})${d.caption ? ` — ${d.caption}` : ''}${preview ? `\n  Extrait :\n  ${preview.replace(/\n/g, '\n  ')}` : ''}`
+        `- [Pièce n°${d.piece_number || '?'}] ${d.original_name} (${d.category || 'autre'})${d.caption ? ` — ${d.caption}` : ''}` +
+          (attachedAsPdf
+            ? ' [PDF joint intégralement ci-dessous — lis-le attentivement]'
+            : preview
+            ? `\n  Extrait :\n  ${preview.replace(/\n/g, '\n  ')}`
+            : '')
       );
     }
 
@@ -909,7 +938,7 @@ Renvoie UNIQUEMENT un JSON valide :
   "suggested_clauses": [{ "title": "...", "content": "..." }]
 }`;
 
-    const parts: any[] = [{ text: prompt }];
+    const parts: any[] = [{ text: prompt }, ...pdfDocParts];
     // Attach up to 8 selected photos in Vision within a 12 MiB memory budget
     let totalImgBytes = 0;
     const MAX_DRAFT_IMG_BYTES = 12 * 1024 * 1024;

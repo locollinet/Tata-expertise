@@ -91,6 +91,11 @@ export const ReportAIStudioPanel: React.FC<ReportAIStudioPanelProps> = ({
 
     try {
       const selectedPhotosObjs = photos.filter((p) => selectedPhotoIds.includes(p.id));
+      const selectedDocsObjs = docs.filter((d) => selectedDocIds.includes(d.id)).slice(0, 6);
+      const filenamesToRestore = [
+        ...selectedPhotosObjs.map((p) => p.filename),
+        ...selectedDocsObjs.map((d) => d.filename),
+      ].filter(Boolean);
       const res = await api.aiDraftMissionReport(
         mission.id,
         {
@@ -109,7 +114,7 @@ export const ReportAIStudioPanel: React.FC<ReportAIStudioPanelProps> = ({
               }
             : undefined,
         },
-        selectedPhotosObjs.map((p) => p.filename)
+        filenamesToRestore
       );
 
       setSectionFacts(res.section_facts);
@@ -130,6 +135,13 @@ export const ReportAIStudioPanel: React.FC<ReportAIStudioPanelProps> = ({
   const handleSaveAndPushToWord = async () => {
     setErrorMsg(null);
     try {
+      // Align photo is_selected_for_report flags with the Studio IA selection so [Photo N] numbers match the exported .docx
+      const selectedSet = new Set(selectedPhotoIds);
+      const photoUpdates = photos.filter((p) => Boolean(p.is_selected_for_report) !== selectedSet.has(p.id));
+      for (const ph of photoUpdates) {
+        await api.updatePhoto(ph.id, { is_selected_for_report: selectedSet.has(ph.id) });
+      }
+
       await api.saveReportDraft(mission.id, {
         title: mission.report_draft?.title || `Rapport d'expertise — ${mission.title}`,
         section_facts: sectionFacts,

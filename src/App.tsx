@@ -785,7 +785,7 @@ export function App() {
         onClose={() => setIsAssistantOpen(false)}
         selectedMissionId={selectedMissionId}
         missions={missions}
-        onNavigateToMission={handleNavigateToMission}
+        onNavigateToMission={(codeOrId, volet) => handleNavigateToMission(codeOrId, undefined, volet)}
         onOpenCreateMissionWithData={(data) => {
           setCreateMissionInitialData(data);
           setIsCreateMissionOpen(true);
