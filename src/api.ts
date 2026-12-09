@@ -5,7 +5,11 @@ import {
   FieldNote, MissionDeadline, DeadlineType, DeadlineStatus, KnowledgeItem, KnowledgeCategory,
   InboxPhotoRef,
 } from '@shared/types.js';
-import { scheduleAutoSyncToFirestore } from './utils/firestoreSync.js';
+import {
+  scheduleAutoSyncToFirestore,
+  ensureServerHydratedBeforeWrite,
+  observeServerSyncHeaders,
+} from './utils/firestoreSync.js';
 import { uploadFileToCloudStorage, deleteFileFromCloudStorage, restoreMissingUploadsToServer } from './utils/storageSync.js';
 import { compressPhotoForUpload } from './utils/imageCompression.js';
 
@@ -34,6 +38,10 @@ function shouldAutoSync(url: string, method?: string): boolean {
 }
 
 async function fetchJSON<T>(url: string, options?: RequestInit): Promise<T> {
+  const isMutating = shouldAutoSync(url, options?.method);
+  if (isMutating) {
+    await ensureServerHydratedBeforeWrite();
+  }
   const res = await fetch(`${BASE_URL}${url}`, {
     ...options,
     headers: {
@@ -41,6 +49,7 @@ async function fetchJSON<T>(url: string, options?: RequestInit): Promise<T> {
       ...options?.headers,
     },
   });
+  observeServerSyncHeaders(res.headers);
   if (!res.ok) {
     let errMsg = `Erreur HTTP ${res.status}`;
     try {
@@ -50,7 +59,7 @@ async function fetchJSON<T>(url: string, options?: RequestInit): Promise<T> {
     throw new Error(errMsg);
   }
   const data = await res.json();
-  if (shouldAutoSync(url, options?.method)) {
+  if (isMutating) {
     scheduleAutoSyncToFirestore();
   }
   return data;
@@ -123,7 +132,9 @@ export const api = {
       if (data.vat_rate !== undefined) fd.append('vat_rate', String(data.vat_rate));
       if (data.is_refacturable !== undefined) fd.append('is_refacturable', String(data.is_refacturable));
       fd.append('receipt', data.receiptFile);
+      await ensureServerHydratedBeforeWrite();
       const res = await fetch(`${BASE_URL}/expenses`, { method: 'POST', body: fd });
+      observeServerSyncHeaders(res.headers);
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || `Erreur HTTP ${res.status}`);
@@ -156,10 +167,12 @@ export const api = {
   uploadExpenseReceipt: async (id: string, file: File) => {
     const formData = new FormData();
     formData.append('receipt', file);
+    await ensureServerHydratedBeforeWrite();
     const res = await fetch(`/api/expenses/${id}/receipt`, {
       method: 'POST',
       body: formData,
     });
+    observeServerSyncHeaders(res.headers);
     if (!res.ok) throw new Error("Erreur lors de l'upload du justificatif");
     const json = await res.json() as { message: string; receipt_filename: string; receipt_original_name: string };
     if (json.receipt_filename) {
@@ -186,6 +199,7 @@ export const api = {
     activity_ids: string[];
     expense_ids: string[];
     subject?: string;
+    case_title?: string;
     advance_amount?: number;
     group_by_category?: boolean;
     date?: string;
@@ -198,7 +212,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  updateInvoice: (id: string, data: { subject?: string; advance_amount?: number; date?: string; lines?: any[]; client_name?: string; client_address?: string }) =>
+  updateInvoice: (id: string, data: { subject?: string; case_title?: string; advance_amount?: number; date?: string; lines?: any[]; client_name?: string; client_address?: string }) =>
     fetchJSON<{ message: string; totalHT: number; vatAmount: number; totalTTC: number; netPayable: number }>(`/invoices/${id}`, {
       method: 'PUT',
       body: JSON.stringify(data),
@@ -266,10 +280,12 @@ export const api = {
       if (data.file) fd.append('file', data.file);
     }
 
+    await ensureServerHydratedBeforeWrite();
     const res = await fetch(`${BASE_URL}/missions/${missionId}/issued-reports`, {
       method: 'POST',
       body: fd,
     });
+    observeServerSyncHeaders(res.headers);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `Erreur HTTP ${res.status}`);
@@ -312,7 +328,9 @@ export const api = {
     for (const cf of compressedFiles) {
       fd.append('photos', cf, cf.name);
     }
+    await ensureServerHydratedBeforeWrite();
     const res = await fetch(`${BASE_URL}/photos/batch`, { method: 'POST', body: fd });
+    observeServerSyncHeaders(res.headers);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `Erreur upload photos (${res.status})`);
@@ -661,7 +679,9 @@ export const api = {
   }>(`/compta/entries?month=${month}`),
   addAccountingEntry: async (data: (Partial<AccountingEntry> & { category?: string; receiptFile?: File | null }) | FormData) => {
     if (data instanceof FormData) {
+      await ensureServerHydratedBeforeWrite();
       const res = await fetch(`${BASE_URL}/compta/entries`, { method: 'POST', body: data });
+      observeServerSyncHeaders(res.headers);
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || `Erreur HTTP ${res.status}`);
@@ -695,7 +715,9 @@ export const api = {
       if (data.comment) fd.append('comment', data.comment);
       fd.append('receipt', data.receiptFile);
 
+      await ensureServerHydratedBeforeWrite();
       const res = await fetch(`${BASE_URL}/compta/entries`, { method: 'POST', body: fd });
+      observeServerSyncHeaders(res.headers);
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || `Erreur HTTP ${res.status}`);
@@ -716,7 +738,9 @@ export const api = {
   },
   updateAccountingEntry: async (id: string, data: (Partial<AccountingEntry> & { update_recurring_template?: boolean }) | FormData) => {
     if (data instanceof FormData) {
+      await ensureServerHydratedBeforeWrite();
       const res = await fetch(`${BASE_URL}/compta/entries/${id}`, { method: 'PUT', body: data });
+      observeServerSyncHeaders(res.headers);
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || `Erreur HTTP ${res.status}`);
@@ -739,10 +763,12 @@ export const api = {
   uploadAccountingReceipt: async (entryId: string, file: File) => {
     const fd = new FormData();
     fd.append('receipt', file);
+    await ensureServerHydratedBeforeWrite();
     const res = await fetch(`${BASE_URL}/compta/entries/${entryId}/receipt`, {
       method: 'POST',
       body: fd,
     });
+    observeServerSyncHeaders(res.headers);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `Erreur HTTP ${res.status}`);
@@ -759,10 +785,12 @@ export const api = {
   uploadAccountingEntryReceipt: async (entryId: string, file: File) => {
     const fd = new FormData();
     fd.append('receipt', file);
+    await ensureServerHydratedBeforeWrite();
     const res = await fetch(`${BASE_URL}/compta/entries/${entryId}/receipt`, {
       method: 'POST',
       body: fd,
     });
+    observeServerSyncHeaders(res.headers);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `Erreur HTTP ${res.status}`);

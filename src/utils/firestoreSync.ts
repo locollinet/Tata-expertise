@@ -84,6 +84,10 @@ const SYNC_STORAGE_EVENT_KEY = 'vp_expertise_sync_broadcast_v2';
 
 let knownCabinetCloudReady = false;
 let lastHydratedCloudUpdatedAt: string | null = null;
+let knownServerInstanceId: string | null = null;
+let knownServerCloudHydrated = false;
+let lastServerCheckAt = 0;
+let activePreWriteHydrationPromise: Promise<boolean> | null = null;
 let isPushingToCloud = false;
 let activePushPromise: Promise<any> | null = null;
 let needsRepushAfterCurrent = false;
@@ -95,6 +99,145 @@ let consecutiveFailureCount = 0;
 
 // Content hashes of every chunk currently known to be stored in Firestore -> enables ~30x write reduction
 const lastSyncedChunkHashes = new Map<string, string>();
+
+/**
+ * Inspect server sync headers on every API response so a Cloud Run cold-start / container recycle
+ * is detected immediately (even before the next write or visibility event).
+ */
+export function observeServerSyncHeaders(headers: Headers | null | undefined): void {
+  if (!headers) return;
+  const inst = headers.get('X-Sync-Server-Instance');
+  const hydratedHeader = headers.get('X-Sync-Cloud-Hydrated');
+  if (inst) {
+    if (knownServerInstanceId && knownServerInstanceId !== inst) {
+      // Container recycled! Require verification/hydration before trusting local SQLite.
+      knownServerCloudHydrated = hydratedHeader === '1';
+      lastServerCheckAt = 0;
+    }
+    knownServerInstanceId = inst;
+  }
+  if (hydratedHeader === '1') {
+    knownServerCloudHydrated = true;
+    lastServerCheckAt = Date.now();
+  } else if (hydratedHeader === '0') {
+    knownServerCloudHydrated = false;
+  }
+}
+
+async function fetchServerSyncStatus(): Promise<{
+  serverInstanceId: string | null;
+  cloudHydrated: boolean;
+  hasUnsyncedLocalChanges: boolean;
+  lastCloudUpdatedAt: string | null;
+} | null> {
+  try {
+    const res = await fetch('/api/sync/status');
+    observeServerSyncHeaders(res.headers);
+    if (!res.ok) return null;
+    const data = await res.json();
+    const serverInstanceId = typeof data?.serverInstanceId === 'string' ? data.serverInstanceId : null;
+    const cloudHydrated = Boolean(data?.cloudHydrated || data?.lastCloudUpdatedAt);
+    if (serverInstanceId) knownServerInstanceId = serverInstanceId;
+    knownServerCloudHydrated = cloudHydrated;
+    lastServerCheckAt = Date.now();
+    return {
+      serverInstanceId,
+      cloudHydrated,
+      hasUnsyncedLocalChanges: Boolean(data?.hasUnsyncedLocalChanges),
+      lastCloudUpdatedAt: data?.lastCloudUpdatedAt || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * CRITICAL ANTI-DATA-LOSS GUARD:
+ * Before ANY mutating API call (POST/PUT/DELETE) executes from an authorized cabinet session,
+ * guarantee that the Cloud Run container serving SQLite is hydrated from Firestore.
+ * Prevents a freshly cold-started container (populated only with historical_seed.json) from
+ * accepting a new pointage and then overwriting Firestore with stale seeded data!
+ */
+export async function ensureServerHydratedBeforeWrite(): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) return;
+
+  // Fast path: server was verified hydrated within the last 15 seconds (0 extra HTTP overhead during rapid pointage!)
+  if (knownServerCloudHydrated && Date.now() - lastServerCheckAt < 15000) {
+    return;
+  }
+
+  if (activePreWriteHydrationPromise) {
+    await activePreWriteHydrationPromise;
+    return;
+  }
+
+  activePreWriteHydrationPromise = (async (): Promise<boolean> => {
+    const prevInstance = knownServerInstanceId;
+    const status = await fetchServerSyncStatus();
+    if (!status) {
+      // Network error checking status — do not block the actual API call (it will fail naturally if offline)
+      return false;
+    }
+
+    const instanceChanged = Boolean(prevInstance && status.serverInstanceId && prevInstance !== status.serverInstanceId);
+    if (status.cloudHydrated && !instanceChanged) {
+      return false;
+    }
+
+    // Container is fresh / unhydrated (last_cloud_updated_at IS NULL) or instance rotated without hydration!
+    const cloudStatus = await getFirestoreCabinetStatus();
+    if (!cloudStatus.authorized || !cloudStatus.hasCloudData) {
+      // First-ever workspace bootstrap (no Firestore data yet): allow write cleanly
+      knownServerCloudHydrated = true;
+      lastServerCheckAt = Date.now();
+      return false;
+    }
+
+    // Hydrate the freshly restarted server from Firestore BEFORE letting the new pointage/edit write!
+    const res = await hydrateBackendFromFirestore(true, false, 'cold_start');
+    knownServerCloudHydrated = true;
+    lastServerCheckAt = Date.now();
+    if (res.hydrated && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('vp-cloud-rehydrated'));
+    }
+    return res.hydrated;
+  })();
+
+  try {
+    await activePreWriteHydrationPromise;
+  } finally {
+    activePreWriteHydrationPromise = null;
+  }
+}
+
+/**
+ * Called when returning to an open browser tab (Mac/iPhone wake).
+ * Reliably detects Cloud Run scale-to-zero restarts even though seedData() pre-populates 385 missions!
+ */
+export async function checkAndRecoverColdStartOnWake(): Promise<boolean> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) return false;
+
+  const prevInstance = knownServerInstanceId;
+  const status = await fetchServerSyncStatus();
+  if (!status) return false;
+
+  const instanceChanged = Boolean(prevInstance && status.serverInstanceId && prevInstance !== status.serverInstanceId);
+  if (status.cloudHydrated && !instanceChanged) {
+    return false;
+  }
+
+  const cloudStatus = await getFirestoreCabinetStatus();
+  if (!cloudStatus.authorized || !cloudStatus.hasCloudData) {
+    return false;
+  }
+
+  const res = await hydrateBackendFromFirestore(true, false, 'cold_start');
+  knownServerCloudHydrated = true;
+  lastServerCheckAt = Date.now();
+  return Boolean(res.hydrated);
+}
 
 let lastCloudSyncStatus: CloudSyncStatusDetail = {
   state: 'idle',
@@ -499,8 +642,10 @@ async function executeSerializedPush(
   try {
     let payload = providedPayload;
     let exportedMutationCounter = -1;
+    let exportedCloudHydrated: string | null = null;
     if (!payload) {
       const res = await fetch('/api/sync/export-state');
+      observeServerSyncHeaders(res.headers);
       if (!res.ok) {
         throw new Error("Impossible d'exporter l'état du cabinet pour la synchronisation Firebase.");
       }
@@ -508,6 +653,7 @@ async function executeSerializedPush(
       if (headerCounter !== null && headerCounter !== '') {
         exportedMutationCounter = Number(headerCounter);
       }
+      exportedCloudHydrated = res.headers.get('X-Sync-Cloud-Hydrated');
       payload = (await res.json()) as CabinetStatePayload;
     }
 
@@ -572,9 +718,14 @@ async function executeSerializedPush(
 
     const existingWs = await getDoc(wsRef);
     const existingMissionsCount = existingWs.exists() ? Number(existingWs.data()?.totalMissions || 0) : 0;
-    // Safety guard: never overwrite an existing populated cabinet in Firestore with an empty cold-started server DB
+    // Safety guard #1: never overwrite an existing populated cabinet in Firestore with an empty cold-started server DB
     if (existingMissionsCount > 0 && missions.length === 0) {
       throw new Error('Protection anti-écrasement : le serveur vient de redémarrer avec une base vide. Rechargement automatique depuis le Cloud.');
+    }
+    // Safety guard #2: never overwrite an existing populated Firestore cabinet from a freshly restarted container
+    // that only loaded historical_seed.json (X-Sync-Cloud-Hydrated === '0')!
+    if (existingWs.exists() && existingMissionsCount > 0 && !providedPayload && !forceFullWrite && exportedCloudHydrated === '0') {
+      throw new Error('Protection anti-écrasement : le serveur vient de redémarrer avec une base non synchronisée. Rechargement automatique depuis le Cloud.');
     }
 
     const existingChunkIds: string[] =
@@ -696,14 +847,17 @@ async function executeSerializedPush(
     lastHydratedCloudUpdatedAt = finalUpdatedAt;
 
     // Inform shared Express server that this exact mutation counter is now safely persisted in Firestore
-    await fetch('/api/sync/mark-cloud-synced', {
+    const markRes = await fetch('/api/sync/mark-cloud-synced', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         cloudUpdatedAt: finalUpdatedAt,
         expectedMutationCounter: exportedMutationCounter,
       }),
-    }).catch(() => {});
+    }).catch(() => null);
+    if (markRes) observeServerSyncHeaders(markRes.headers);
+    knownServerCloudHydrated = true;
+    lastServerCheckAt = Date.now();
 
     // Notify sibling tabs in the same browser so they refresh UI cleanly without calling import-state
     postTabSyncMessage({
@@ -860,10 +1014,13 @@ export async function hydrateBackendFromFirestore(
     },
     body: JSON.stringify(cloud.payload),
   });
+  observeServerSyncHeaders(res.headers);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.error || "Erreur lors de l'hydratation depuis Firebase Firestore.");
   }
+  knownServerCloudHydrated = true;
+  lastServerCheckAt = Date.now();
 
   const result = await res.json().catch(() => ({}));
   if (result?.skipped) {
@@ -965,7 +1122,7 @@ async function runAutoSyncPush(): Promise<void> {
   }
 }
 
-export function scheduleAutoSyncToFirestore(delayMs = 1800): void {
+export function scheduleAutoSyncToFirestore(delayMs = 900): void {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) return;
   localMutationSeq += 1;
@@ -998,11 +1155,20 @@ export async function flushPendingSyncToFirestore(): Promise<void> {
     clearTimeout(autoSyncTimer);
     autoSyncTimer = null;
   }
-  if (isPushingToCloud) {
-    needsRepushAfterCurrent = true;
-    return;
-  }
   localMutationSeq += 1;
+  if (isPushingToCloud && activePushPromise) {
+    needsRepushAfterCurrent = true;
+    try {
+      await activePushPromise;
+    } catch {
+      // Will re-attempt below
+    }
+    if (autoSyncTimer) {
+      clearTimeout(autoSyncTimer);
+      autoSyncTimer = null;
+    }
+    needsRepushAfterCurrent = false;
+  }
   await runAutoSyncPush();
 }
 

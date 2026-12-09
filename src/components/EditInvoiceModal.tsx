@@ -7,6 +7,7 @@ export interface EditInvoiceSavePayload {
   id: string;
   client_name: string;
   client_address: string;
+  case_title: string;
   subject: string;
   date?: string;
   advance_amount?: number;
@@ -34,6 +35,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
 }) => {
   const [clientName, setClientName] = useState('');
   const [clientAddress, setClientAddress] = useState('');
+  const [caseTitle, setCaseTitle] = useState('');
   const [subject, setSubject] = useState('');
   const [invoiceDate, setInvoiceDate] = useState('');
   const [advance, setAdvance] = useState('0');
@@ -44,6 +46,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
     if (!invoice) return;
     setClientName(invoice.client_name || '');
     setClientAddress(invoice.client_address || '');
+    setCaseTitle(invoice.case_title || '');
     setSubject(invoice.subject || '');
     setInvoiceDate(invoice.date || '');
     setAdvance(String(invoice.advance_amount || 0));
@@ -96,6 +99,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
           id: invoice.id,
           client_name: clientName.trim(),
           client_address: clientAddress.trim(),
+          case_title: caseTitle.trim(),
           subject: subject.trim(),
         });
       } else {
@@ -112,6 +116,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
           id: invoice.id,
           client_name: clientName.trim(),
           client_address: clientAddress.trim(),
+          case_title: caseTitle.trim(),
           subject: subject.trim(),
           date: invoiceDate.trim() || invoice.date,
           advance_amount: parsedAdv,
@@ -195,35 +200,50 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <div className="sm:col-span-2">
-              <label className="block font-medium text-slate-700 mb-1">Objet de la facture</label>
+          <div className="space-y-3">
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">
+                Affaire (ligne AFFAIRE imprimée sur le Word)
+              </label>
               <input
                 type="text"
-                value={subject}
-                onChange={(e) => setSubject(e.target.value)}
-                className="w-full rounded-lg border-slate-300 p-2 border bg-white"
+                value={caseTitle}
+                onChange={(e) => setCaseTitle(e.target.value)}
+                placeholder="ex: EUROPORTE - Incident moteur DE 18 5028-2249 le 13/04/2026"
+                className="w-full rounded-lg border-slate-300 p-2 border bg-white font-semibold text-slate-900"
               />
             </div>
-            <div>
-              <label className="block font-medium text-slate-700 mb-1">Date de facture</label>
-              <input
-                type="date"
-                value={invoiceDate}
-                disabled={isSettled}
-                onChange={(e) => setInvoiceDate(e.target.value)}
-                className="w-full rounded-lg border-slate-300 p-2 border bg-white disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
-              />
-            </div>
-            <div>
-              <label className="block font-medium text-slate-700 mb-1">Acompte déduit (€)</label>
-              <input
-                type="text"
-                value={advance}
-                disabled={isSettled}
-                onChange={(e) => setAdvance(e.target.value)}
-                className="w-full rounded-lg border-slate-300 p-2 border bg-white disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
-              />
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block font-bold text-slate-700 mb-1">Objet de la facture (ligne OBJET)</label>
+                <input
+                  type="text"
+                  value={subject}
+                  onChange={(e) => setSubject(e.target.value)}
+                  className="w-full rounded-lg border-slate-300 p-2 border bg-white"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Date de facture</label>
+                <input
+                  type="date"
+                  value={invoiceDate}
+                  disabled={isSettled}
+                  onChange={(e) => setInvoiceDate(e.target.value)}
+                  className="w-full rounded-lg border-slate-300 p-2 border bg-white disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Acompte déduit (€)</label>
+                <input
+                  type="text"
+                  value={advance}
+                  disabled={isSettled}
+                  onChange={(e) => setAdvance(e.target.value)}
+                  className="w-full rounded-lg border-slate-300 p-2 border bg-white disabled:bg-slate-100 disabled:text-slate-500 disabled:cursor-not-allowed"
+                />
+              </div>
             </div>
           </div>
 

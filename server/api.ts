@@ -16,7 +16,13 @@ import { parseGuaranteeTypes } from '../shared/types.ts';
 import { BASE_VALENTINE_FOLDERS, JUDICIAL_VALENTINE_FOLDERS, VALENTINE_FOLDERS, resolveValentineExportFolder } from '../shared/folderMapping.ts';
 import JSZip from 'jszip';
 import { ensureDecember2026ExactSnapshot, DEC_2026_EXCEL_MIGRATION_KEY } from './decemberReconcile.ts';
-import { ensureExternalInvoices2026109And110, EXTERNAL_INVOICES_109_110_MIGRATION_KEY } from './externalInvoicesMigration.ts';
+import {
+  ensureExternalInvoices2026109And110,
+  EXTERNAL_INVOICES_109_110_MIGRATION_KEY,
+  ensureExternalInvoice2026111,
+  EXTERNAL_INVOICE_111_MIGRATION_KEY,
+} from './externalInvoicesMigration.ts';
+import { buildDefaultInvoiceCaseTitle } from '../shared/addressFormat.ts';
 
 export const apiRouter = Router();
 
@@ -63,17 +69,49 @@ const NON_MUTATING_SYNC_PATHS = [
   '/knowledge/import-file',
 ];
 
-// Track every successful mutating API write so realtime cloud snapshots from another tab never wipe un-pushed edits
+let cachedCloudHydrated: boolean | null = null;
+
+function isServerCloudHydrated(): boolean {
+  if (cachedCloudHydrated === null) {
+    cachedCloudHydrated = Boolean(getSyncMeta('last_cloud_updated_at'));
+  }
+  return cachedCloudHydrated;
+}
+
+function setCloudHydratedFlag(updatedAt: string): void {
+  setSyncMeta('last_cloud_updated_at', updatedAt);
+  cachedCloudHydrated = Boolean(updatedAt);
+}
+
+// Track every successful mutating API write SYNCHRONOUSLY before response bytes leave the server
+// so an immediate follow-up export-state never reads a stale mutation_counter.
+// Also expose lightweight instance + cloud-hydration headers so open tabs detect Cloud Run cold starts immediately.
 apiRouter.use((req, res, next) => {
+  res.setHeader('X-Sync-Server-Instance', SERVER_INSTANCE_ID);
+  res.setHeader('X-Sync-Cloud-Hydrated', isServerCloudHydrated() ? '1' : '0');
+
   const method = req.method.toUpperCase();
   if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
     const isReadOnlyPost = NON_MUTATING_SYNC_PATHS.some((p) => req.path.includes(p));
     if (!isReadOnlyPost) {
-      res.on('finish', () => {
-        if (res.statusCode >= 200 && res.statusCode < 400) {
+      let recorded = false;
+      const recordOnceIfSuccess = () => {
+        if (!recorded && res.statusCode >= 200 && res.statusCode < 400) {
+          recorded = true;
           recordLocalMutation();
         }
-      });
+      };
+      const origJson = res.json.bind(res);
+      res.json = ((body: any) => {
+        recordOnceIfSuccess();
+        return origJson(body);
+      }) as typeof res.json;
+      const origSend = res.send.bind(res);
+      res.send = ((body: any) => {
+        recordOnceIfSuccess();
+        return origSend(body);
+      }) as typeof res.send;
+      res.on('finish', recordOnceIfSuccess);
     }
   }
   next();
@@ -1273,6 +1311,13 @@ apiRouter.put('/missions/:id', (req, res) => {
       // Synchronise l'adresse de facturation, le client et les références UNIQUEMENT sur les brouillons
       // (ne jamais écraser silencieusement une facture déjà émise ou réglée)
       const trimmedBillingAddr = String(resolvedBillingAddr || '').trim();
+      const prevAutoCaseTitle = buildDefaultInvoiceCaseTitle(existing);
+      const nextAutoCaseTitle = buildDefaultInvoiceCaseTitle({
+        title: m.title ?? existing.title,
+        insured_party: m.insured_party !== undefined ? m.insured_party : existing.insured_party,
+        insurance_client: resolvedClient,
+        incident_date: m.incident_date !== undefined ? m.incident_date : existing.incident_date,
+      });
       db.prepare(`
         UPDATE invoices SET
           client_name = ?,
@@ -1281,7 +1326,10 @@ apiRouter.put('/missions/:id', (req, res) => {
             WHEN TRIM(COALESCE(client_address, '')) = '' THEN ?
             ELSE client_address
           END,
-          case_title = ?,
+          case_title = CASE
+            WHEN TRIM(COALESCE(case_title, '')) IN ('', ?, ?) THEN ?
+            ELSE case_title
+          END,
           client_ref = ?,
           updated_at = datetime('now')
         WHERE mission_id = ? AND status = 'brouillon'
@@ -1290,7 +1338,9 @@ apiRouter.put('/missions/:id', (req, res) => {
         trimmedBillingAddr,
         trimmedBillingAddr,
         `${resolvedClient}\nService Sinistres`,
-        m.title ?? existing.title,
+        existing.title || '',
+        prevAutoCaseTitle,
+        nextAutoCaseTitle,
         m.case_reference ?? existing.case_reference,
         existing.id
       );
@@ -1697,6 +1747,7 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     activity_ids = [],
     expense_ids = [],
     subject,
+    case_title,
     advance_amount = 0,
     group_by_category = true,
     date = new Date().toISOString().slice(0, 10),
@@ -1925,6 +1976,9 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     const resolvedInvClient = (client_name !== undefined && String(client_name).trim())
       ? String(client_name).trim()
       : mission.insurance_client;
+    const resolvedCaseTitle = (case_title !== undefined && String(case_title).trim())
+      ? String(case_title).trim()
+      : buildDefaultInvoiceCaseTitle(mission);
     const resolvedInvAddress = (client_address !== undefined && String(client_address).trim())
       ? String(client_address).trim()
       : (mission.billing_address || `${resolvedInvClient}\nService Sinistres`);
@@ -1953,7 +2007,7 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     `).run(
       invoiceId, nextNum, mission.id, mission.code, resolvedInvClient,
       resolvedInvAddress,
-      invoiceSubject, mission.title, mission.case_reference, mission.code,
+      invoiceSubject, resolvedCaseTitle, mission.case_reference, mission.code,
       date, totalHT, vatRate, vatAmount, totalTTC, advance, netPayable,
       initialStatus,
       split_details ? JSON.stringify(split_details) : null
@@ -2045,7 +2099,7 @@ apiRouter.put('/invoices/:id', (req, res) => {
     return res.status(400).json({ error: "Une facture annulée ne peut plus être modifiée." });
   }
 
-  const { subject, advance_amount, date, lines, client_name, client_address } = req.body || {};
+  const { subject, case_title, advance_amount, date, lines, client_name, client_address } = req.body || {};
   const isSettled = inv.status === 'regle' || inv.status === 'regle_partiel';
 
   // Validation stricte de la date si fournie
@@ -2091,7 +2145,7 @@ apiRouter.put('/invoices/:id', (req, res) => {
     if (linesChanged || advanceChanged || dateChanged) {
       return res.status(400).json({
         error:
-          "Cette facture est déjà réglée : les lignes, montants et la date sont verrouillés pour préserver la cohérence comptable. Seuls le destinataire, l'adresse et l'objet restent modifiables (pour corriger un montant, émettez un avoir).",
+          "Cette facture est déjà réglée : les lignes, montants et la date sont verrouillés pour préserver la cohérence comptable. Seuls le destinataire, l'adresse, l'affaire et l'objet restent modifiables (pour corriger un montant, émettez un avoir).",
       });
     }
   }
@@ -2152,6 +2206,10 @@ apiRouter.put('/invoices/:id', (req, res) => {
         : null;
     const finalDate = isSettled ? inv.date : (cleanedDate || inv.date);
     const finalSubject = subject !== undefined && subject !== null ? String(subject).trim() : inv.subject;
+    const finalCaseTitle =
+      case_title !== undefined && case_title !== null && String(case_title).trim() !== ''
+        ? String(case_title).trim()
+        : inv.case_title;
     const finalClientName = resolvedClientName || inv.client_name;
 
     db.prepare(`
@@ -2159,6 +2217,7 @@ apiRouter.put('/invoices/:id', (req, res) => {
         client_name = COALESCE(?, client_name),
         client_address = COALESCE(?, client_address),
         subject = ?,
+        case_title = ?,
         date = ?,
         advance_amount = ?,
         total_ht = ?,
@@ -2171,6 +2230,7 @@ apiRouter.put('/invoices/:id', (req, res) => {
       resolvedClientName,
       resolvedClientAddress,
       finalSubject,
+      finalCaseTitle,
       finalDate,
       advance,
       totalHT,
@@ -6681,11 +6741,19 @@ apiRouter.get('/sync/status', (_req, res) => {
   try {
     const missionsRow = db.prepare('SELECT COUNT(*) as c FROM missions').get() as { c: number };
     const activitiesRow = db.prepare('SELECT COUNT(*) as c FROM activities').get() as { c: number };
+    const lastCloudUpdatedAt = getSyncMeta('last_cloud_updated_at');
+    const mutationCounter = Number(getSyncMeta('mutation_counter') || '0');
+    const lastSyncedMutationCounter = Number(getSyncMeta('last_synced_mutation_counter') || '0');
+    cachedCloudHydrated = Boolean(lastCloudUpdatedAt);
+    res.setHeader('X-Sync-Cloud-Hydrated', cachedCloudHydrated ? '1' : '0');
     res.json({
       serverInstanceId: SERVER_INSTANCE_ID,
-      mutationCounter: Number(getSyncMeta('mutation_counter') || '0'),
+      cloudHydrated: cachedCloudHydrated,
+      mutationCounter,
+      lastSyncedMutationCounter,
+      hasUnsyncedLocalChanges: mutationCounter > lastSyncedMutationCounter,
       lastLocalMutationAt: getSyncMeta('last_local_mutation_at'),
-      lastCloudUpdatedAt: getSyncMeta('last_cloud_updated_at'),
+      lastCloudUpdatedAt,
       missionsCount: missionsRow.c,
       activitiesCount: activitiesRow.c,
     });
@@ -6699,7 +6767,8 @@ apiRouter.post('/sync/mark-cloud-synced', (req, res) => {
     const cloudUpdatedAt = typeof req.body?.cloudUpdatedAt === 'string' ? req.body.cloudUpdatedAt : new Date().toISOString();
     const expectedMutationCounter = Number(req.body?.expectedMutationCounter ?? -1);
     const currentCounter = Number(getSyncMeta('mutation_counter') || '0');
-    setSyncMeta('last_cloud_updated_at', cloudUpdatedAt);
+    setCloudHydratedFlag(cloudUpdatedAt);
+    res.setHeader('X-Sync-Cloud-Hydrated', '1');
     // Only mark local mutations as caught-up if no newer write landed while pushing
     if (expectedMutationCounter >= 0 && currentCounter === expectedMutationCounter) {
       setSyncMeta('last_synced_mutation_counter', String(currentCounter));
@@ -6719,10 +6788,15 @@ apiRouter.get('/sync/export-state', (_req, res) => {
   try {
     seedData();
     const mutationCounter = Number(getSyncMeta('mutation_counter') || '0');
+    const lastCloudUpdatedAt = getSyncMeta('last_cloud_updated_at') || '';
+    cachedCloudHydrated = Boolean(lastCloudUpdatedAt);
     res.setHeader('X-Sync-Mutation-Counter', String(mutationCounter));
     res.setHeader('X-Sync-Server-Instance', SERVER_INSTANCE_ID);
+    res.setHeader('X-Sync-Cloud-Hydrated', lastCloudUpdatedAt ? '1' : '0');
 
-    const missions = (db.prepare('SELECT * FROM missions ORDER BY reception_date DESC, code DESC').all() as any[]).map((m) => ({
+    // Append-only deterministic ASC ordering ensures adding a new pointage / expense / invoice
+    // ONLY modifies the very last Firestore chunk instead of shifting & rewriting all earlier chunks!
+    const missions = (db.prepare('SELECT * FROM missions ORDER BY created_at ASC, id ASC').all() as any[]).map((m) => ({
       ...m,
       adverse_parties: parseJsonSafe<any[]>(m.adverse_parties, []),
       stake_history: parseJsonSafe<any[]>(m.stake_history, []),
@@ -6731,13 +6805,13 @@ apiRouter.get('/sync/export-state', (_req, res) => {
     }));
 
     const linesByInv = new Map<string, any[]>();
-    for (const ln of db.prepare('SELECT * FROM invoice_lines ORDER BY order_index ASC').all() as any[]) {
+    for (const ln of db.prepare('SELECT * FROM invoice_lines ORDER BY order_index ASC, id ASC').all() as any[]) {
       const arr = linesByInv.get(ln.invoice_id);
       if (arr) arr.push(ln);
       else linesByInv.set(ln.invoice_id, [ln]);
     }
 
-    const invoices = (db.prepare('SELECT * FROM invoices ORDER BY date DESC, invoice_number DESC').all() as any[]).map((inv) => ({
+    const invoices = (db.prepare('SELECT * FROM invoices ORDER BY created_at ASC, invoice_number ASC, id ASC').all() as any[]).map((inv) => ({
       ...inv,
       split_details: parseJsonSafe<any>(inv.split_details, null),
       lines: linesByInv.get(inv.id) || [],
@@ -6746,28 +6820,28 @@ apiRouter.get('/sync/export-state', (_req, res) => {
     res.json({
       missions,
       invoices,
-      credit_notes: db.prepare('SELECT * FROM credit_notes ORDER BY date DESC').all(),
-      activities: db.prepare('SELECT * FROM activities ORDER BY date DESC').all(),
-      expenses: db.prepare('SELECT * FROM expenses ORDER BY date DESC').all(),
-      accounting_entries: db.prepare('SELECT * FROM accounting_entries ORDER BY date DESC').all(),
-      report_drafts: db.prepare('SELECT * FROM report_drafts').all(),
-      recurring_expenses: db.prepare('SELECT * FROM recurring_expenses').all(),
-      attendees: db.prepare('SELECT * FROM attendees').all(),
-      communications: db.prepare('SELECT * FROM communications').all(),
-      damage_lines: db.prepare('SELECT * FROM damage_lines').all(),
-      issued_reports: db.prepare('SELECT * FROM issued_reports').all(),
-      travel_orders: db.prepare('SELECT * FROM travel_orders').all(),
-      registered_mails: db.prepare('SELECT * FROM registered_mails').all(),
-      documents: db.prepare('SELECT * FROM documents').all(),
-      photos: db.prepare('SELECT * FROM photos').all(),
-      client_directory: db.prepare('SELECT * FROM client_directory ORDER BY name ASC').all(),
-      field_notes: (db.prepare('SELECT * FROM field_notes ORDER BY visit_date DESC, created_at DESC').all() as any[]).map((fn) => ({
+      credit_notes: db.prepare('SELECT * FROM credit_notes ORDER BY created_at ASC, id ASC').all(),
+      activities: db.prepare('SELECT * FROM activities ORDER BY created_at ASC, id ASC').all(),
+      expenses: db.prepare('SELECT * FROM expenses ORDER BY created_at ASC, id ASC').all(),
+      accounting_entries: db.prepare('SELECT * FROM accounting_entries ORDER BY date ASC, id ASC').all(),
+      report_drafts: db.prepare('SELECT * FROM report_drafts ORDER BY id ASC').all(),
+      recurring_expenses: db.prepare('SELECT * FROM recurring_expenses ORDER BY id ASC').all(),
+      attendees: db.prepare('SELECT * FROM attendees ORDER BY id ASC').all(),
+      communications: db.prepare('SELECT * FROM communications ORDER BY created_at ASC, id ASC').all(),
+      damage_lines: db.prepare('SELECT * FROM damage_lines ORDER BY id ASC').all(),
+      issued_reports: db.prepare('SELECT * FROM issued_reports ORDER BY created_at ASC, id ASC').all(),
+      travel_orders: db.prepare('SELECT * FROM travel_orders ORDER BY created_at ASC, id ASC').all(),
+      registered_mails: db.prepare('SELECT * FROM registered_mails ORDER BY created_at ASC, id ASC').all(),
+      documents: db.prepare('SELECT * FROM documents ORDER BY created_at ASC, id ASC').all(),
+      photos: db.prepare('SELECT * FROM photos ORDER BY created_at ASC, id ASC').all(),
+      client_directory: db.prepare('SELECT * FROM client_directory ORDER BY name ASC, id ASC').all(),
+      field_notes: (db.prepare('SELECT * FROM field_notes ORDER BY created_at ASC, id ASC').all() as any[]).map((fn) => ({
         ...fn,
         tags: parseJsonSafe<string[]>(fn.tags, []),
         inbox_photos: parseJsonSafe<any[]>(fn.inbox_photos_json, []),
       })),
-      mission_deadlines: db.prepare('SELECT * FROM mission_deadlines ORDER BY due_date ASC, created_at ASC').all(),
-      knowledge_items: (db.prepare('SELECT * FROM knowledge_items ORDER BY category ASC, title ASC').all() as any[]).map((k) => ({
+      mission_deadlines: db.prepare('SELECT * FROM mission_deadlines ORDER BY created_at ASC, id ASC').all(),
+      knowledge_items: (db.prepare('SELECT * FROM knowledge_items ORDER BY category ASC, id ASC').all() as any[]).map((k) => ({
         ...k,
         tags: parseJsonSafe<string[]>(k.tags, []),
         is_active: Boolean(k.is_active),
@@ -6835,6 +6909,9 @@ apiRouter.post('/sync/import-state', (req, res) => {
       const incomingHasExtInvMigration = Array.isArray(payload.sync_migrations) && payload.sync_migrations.some(
         (m: any) => m && m.key === EXTERNAL_INVOICES_109_110_MIGRATION_KEY && String(m.value) === '1'
       );
+      const incomingHasInv111Migration = Array.isArray(payload.sync_migrations) && payload.sync_migrations.some(
+        (m: any) => m && m.key === EXTERNAL_INVOICE_111_MIGRATION_KEY && String(m.value) === '1'
+      );
       if (hasUnsyncedLocalMutations) {
         return res.json({
           success: true,
@@ -6847,16 +6924,19 @@ apiRouter.post('/sync/import-state', (req, res) => {
       if (incomingCloudUpdatedAt && incomingCloudUpdatedAt <= lastCloudUpdatedAt) {
         const decFix = ensureDecember2026ExactSnapshot({ markMutation: true });
         const extInvFix = ensureExternalInvoices2026109And110({ markMutation: true });
+        const inv111Fix = ensureExternalInvoice2026111({ markMutation: true });
         const needsPushForMigrations =
           decFix.applied ||
           extInvFix.applied ||
+          inv111Fix.applied ||
           (!incomingHasDecMigration && getSyncMeta(DEC_2026_EXCEL_MIGRATION_KEY) === '1') ||
-          (!incomingHasExtInvMigration && getSyncMeta(EXTERNAL_INVOICES_109_110_MIGRATION_KEY) === '1');
+          (!incomingHasExtInvMigration && getSyncMeta(EXTERNAL_INVOICES_109_110_MIGRATION_KEY) === '1') ||
+          (!incomingHasInv111Migration && getSyncMeta(EXTERNAL_INVOICE_111_MIGRATION_KEY) === '1');
         return res.json({
           success: true,
           skipped: true,
           reason: 'already_up_to_date',
-          migrated: decFix.applied || extInvFix.applied,
+          migrated: decFix.applied || extInvFix.applied || inv111Fix.applied,
           needsCloudPush: needsPushForMigrations,
           missions: currentMissionsCount,
         });
@@ -7332,13 +7412,14 @@ apiRouter.post('/sync/import-state', (req, res) => {
     tx();
 
     const appliedAt = incomingCloudUpdatedAt || new Date().toISOString();
-    setSyncMeta('last_cloud_updated_at', appliedAt);
+    setCloudHydratedFlag(appliedAt);
     setSyncMeta('last_synced_mutation_counter', String(Number(getSyncMeta('mutation_counter') || '0')));
 
     // Automatically apply one-time migrations if Firestore did not yet carry their sentinels.
     const decFix = ensureDecember2026ExactSnapshot({ markMutation: true });
     const extInvFix = ensureExternalInvoices2026109And110({ markMutation: true });
-    const anyMigrated = decFix.applied || extInvFix.applied;
+    const inv111Fix = ensureExternalInvoice2026111({ markMutation: true });
+    const anyMigrated = decFix.applied || extInvFix.applied || inv111Fix.applied;
 
     res.json({
       success: true,
@@ -7346,7 +7427,7 @@ apiRouter.post('/sync/import-state', (req, res) => {
       migrated: anyMigrated,
       needsCloudPush: anyMigrated,
       missions: (payload.missions || []).length,
-      invoices: (payload.invoices || []).length + extInvFix.insertedInvoices,
+      invoices: (payload.invoices || []).length + extInvFix.insertedInvoices + inv111Fix.insertedInvoices,
       accounting_entries: (payload.accounting_entries || []).length,
       report_drafts: (payload.report_drafts || []).length,
       documents: (payload.documents || []).length,

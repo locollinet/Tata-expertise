@@ -3,6 +3,7 @@ import path from 'path';
 import { db } from './db.ts';
 
 export const EXTERNAL_INVOICES_109_110_MIGRATION_KEY = 'migration_external_invoices_2026_109_110_v1';
+export const EXTERNAL_INVOICE_111_MIGRATION_KEY = 'migration_external_invoice_2026_111_v1';
 
 interface ExternalInvoiceLineSpec {
   id: string;
@@ -177,6 +178,113 @@ export const EXTERNAL_INVOICES_2026_109_110: ExternalInvoiceSpec[] = [
   },
 ];
 
+export const EXTERNAL_INVOICE_2026_111: ExternalInvoiceSpec = {
+  id: 'inv-2026-111',
+  invoice_number: '2026-111',
+  mission_code: 'VP2026E19',
+  client_name: 'HELVETIA',
+  client_address: '25 Quai Lamandé\n76600 LE HAVRE',
+  subject: "Mission d'expertise depuis le 06/07/2026 - Réunion d'expertise à Pégomas le 19/11/2026",
+  case_title: 'EUROPORTE - Incident moteur DE 18 5028-2249 le 13/04/2026',
+  client_ref: '202602039356',
+  our_ref: 'VP2026E19',
+  date: '2026-12-08',
+  total_ht: 10301.95,
+  vat_rate: 0.2,
+  vat_amount: 2060.39,
+  total_ttc: 12362.34,
+  advance_amount: 0,
+  net_payable: 12362.34,
+  status: 'emis',
+  lines: [
+    {
+      id: 'il-2026-111-1',
+      description: 'Étude de documents, analyse, gestion du dossier',
+      quantity: 1,
+      time_spent: 23.75,
+      unit_price_ht: 190,
+      total_ht: 4512.5,
+      order_index: 1,
+    },
+    {
+      id: 'il-2026-111-2',
+      description: 'Expertise du 19/11/2026',
+      quantity: 1,
+      time_spent: 5.5,
+      unit_price_ht: 190,
+      total_ht: 1045,
+      order_index: 2,
+    },
+    {
+      id: 'il-2026-111-3',
+      description: 'Réunions avec les assurés',
+      quantity: 1,
+      time_spent: 5,
+      unit_price_ht: 190,
+      total_ht: 950,
+      order_index: 3,
+    },
+    {
+      id: 'il-2026-111-4',
+      description: 'Déplacement expert',
+      quantity: 1,
+      time_spent: 13.5,
+      unit_price_ht: 135,
+      total_ht: 1822.5,
+      order_index: 4,
+    },
+    {
+      id: 'il-2026-111-5',
+      description: 'Frais de déplacement (train)',
+      quantity: 1,
+      time_spent: 1,
+      unit_price_ht: 332,
+      total_ht: 332,
+      order_index: 5,
+    },
+    {
+      id: 'il-2026-111-6',
+      description: 'Repas',
+      quantity: 1,
+      time_spent: 1,
+      unit_price_ht: 38.2,
+      total_ht: 38.2,
+      order_index: 6,
+    },
+    {
+      id: 'il-2026-111-7',
+      description: 'Hôtel',
+      quantity: 1,
+      time_spent: 1,
+      unit_price_ht: 81.75,
+      total_ht: 81.75,
+      order_index: 7,
+    },
+    {
+      id: 'il-2026-111-8',
+      description: 'Rédaction Expert',
+      quantity: 1,
+      time_spent: 8,
+      unit_price_ht: 190,
+      total_ht: 1520,
+      order_index: 8,
+    },
+  ],
+  pdfSourceRelPath: 'server/assets/Facture_2026-111.pdf',
+  pdfDiskFilename: 'Facture_2026-111.pdf',
+  docId: 'doc-facture-2026-111',
+  docCaption: 'Note d’honoraires n° 2026-111 — 08/12/2026 — 10 301,95 € HT / 12 362,34 € TTC',
+  missionUpdate: {
+    billing_address: '25 Quai Lamandé\n76600 LE HAVRE',
+    current_step: "Réunion d'expertise à Pégomas le 19/11/2026 — Note d’honoraires n° 2026-111 émise le 08/12/2026.",
+    operation: {
+      targetLabel: '3',
+      expertise_date: '2026-11-19',
+      report_date: '2026-12-08',
+    },
+  },
+};
+
 function getMeta(key: string): string | null {
   const row = db.prepare('SELECT value FROM sync_meta WHERE key = ?').get(key) as { value: string } | undefined;
   return row ? row.value : null;
@@ -187,7 +295,7 @@ function setMeta(key: string, value: string): void {
 }
 
 /**
- * Ensures the bundled original PDF copies of invoices 2026-109 and 2026-110
+ * Ensures the bundled original PDF copies of external invoices (2026-109, 2026-110, 2026-111)
  * are present in data/uploads even after a fresh Cloud Run cold start.
  */
 export function ensureExternalInvoicePdfFiles(): Map<string, number> {
@@ -196,7 +304,7 @@ export function ensureExternalInvoicePdfFiles(): Map<string, number> {
     fs.mkdirSync(uploadsDir, { recursive: true });
   }
   const sizes = new Map<string, number>();
-  for (const spec of EXTERNAL_INVOICES_2026_109_110) {
+  for (const spec of [...EXTERNAL_INVOICES_2026_109_110, EXTERNAL_INVOICE_2026_111]) {
     const srcPath = path.resolve(process.cwd(), spec.pdfSourceRelPath);
     const destPath = path.join(uploadsDir, spec.pdfDiskFilename);
     try {
@@ -466,3 +574,306 @@ export function ensureExternalInvoices2026109And110(options?: {
 
   return { applied: true, insertedInvoices };
 }
+
+/**
+ * One-time, idempotent integration of the final sent invoice 2026-111 (VP2026E19 — HELVETIA / EUROPORTE).
+ * Promotes the existing draft (if present, e.g. inv-eddb526f) to 'emis' with the exact final AFFAIRE / OBJET
+ * and address from Facture_2026-111.pdf, marks all linked activities & expenses as 'facture', creates the
+ * December 2026 accounting entry, syncs the mission synthesis table (slot 3), and attaches the final PDF.
+ */
+export function ensureExternalInvoice2026111(options?: {
+  markMutation?: boolean;
+}): {
+  applied: boolean;
+  insertedInvoices: number;
+} {
+  const pdfSizes = ensureExternalInvoicePdfFiles();
+
+  if (getMeta(EXTERNAL_INVOICE_111_MIGRATION_KEY) === '1') {
+    return { applied: false, insertedInvoices: 0 };
+  }
+
+  const missionsCount = (db.prepare('SELECT COUNT(*) as c FROM missions').get() as { c: number }).c;
+  if (missionsCount === 0) {
+    return { applied: false, insertedInvoices: 0 };
+  }
+
+  const spec = EXTERNAL_INVOICE_2026_111;
+  const mission = db
+    .prepare('SELECT * FROM missions WHERE UPPER(code) = UPPER(?)')
+    .get(spec.mission_code) as any;
+  if (!mission) {
+    console.warn(`[ExternalInvoices] Mission ${spec.mission_code} not found, skipping ${spec.invoice_number}`);
+    return { applied: false, insertedInvoices: 0 };
+  }
+
+  let insertedInvoices = 0;
+
+  const tx = db.transaction(() => {
+    // 1. Find existing 2026-111 invoice (draft inv-eddb526f or existing record) and promote/update it cleanly
+    const existingInv = db
+      .prepare('SELECT * FROM invoices WHERE invoice_number = ? OR id = ?')
+      .get(spec.invoice_number, spec.id) as any;
+
+    const invoiceId = existingInv?.id || spec.id;
+
+    if (existingInv) {
+      const nextStatus =
+        existingInv.status === 'regle' || existingInv.status === 'regle_partiel'
+          ? existingInv.status
+          : 'emis';
+
+      db.prepare(`
+        UPDATE invoices SET
+          client_name = ?,
+          client_address = ?,
+          subject = ?,
+          case_title = ?,
+          client_ref = ?,
+          our_ref = ?,
+          date = ?,
+          total_ht = ?,
+          vat_rate = ?,
+          vat_amount = ?,
+          total_ttc = ?,
+          advance_amount = ?,
+          net_payable = ?,
+          status = ?,
+          updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        spec.client_name,
+        spec.client_address,
+        spec.subject,
+        spec.case_title,
+        spec.client_ref,
+        spec.our_ref,
+        spec.date,
+        spec.total_ht,
+        spec.vat_rate,
+        spec.vat_amount,
+        spec.total_ttc,
+        spec.advance_amount,
+        spec.net_payable,
+        nextStatus,
+        invoiceId
+      );
+
+      // Ensure all 8 exact lines exist if missing
+      const existingLineCount = (
+        db.prepare('SELECT COUNT(*) as c FROM invoice_lines WHERE invoice_id = ?').get(invoiceId) as { c: number }
+      ).c;
+      if (existingLineCount === 0) {
+        const insertLine = db.prepare(`
+          INSERT OR REPLACE INTO invoice_lines (
+            id, invoice_id, activity_id, expense_id, description, quantity, time_spent,
+            unit_price_ht, total_ht, order_index
+          ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const ln of spec.lines) {
+          insertLine.run(
+            ln.id,
+            invoiceId,
+            ln.description,
+            ln.quantity,
+            ln.time_spent,
+            ln.unit_price_ht,
+            ln.total_ht,
+            ln.order_index
+          );
+        }
+      }
+    } else {
+      db.prepare(`
+        INSERT INTO invoices (
+          id, invoice_number, mission_id, mission_code, client_name, client_address,
+          subject, case_title, client_ref, our_ref, date, total_ht, vat_rate, vat_amount,
+          total_ttc, advance_amount, net_payable, status, payment_date, payment_method,
+          paid_amount, split_details
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, NULL, NULL,
+          0, NULL
+        )
+      `).run(
+        invoiceId,
+        spec.invoice_number,
+        mission.id,
+        mission.code,
+        spec.client_name,
+        spec.client_address,
+        spec.subject,
+        spec.case_title,
+        spec.client_ref,
+        spec.our_ref,
+        spec.date,
+        spec.total_ht,
+        spec.vat_rate,
+        spec.vat_amount,
+        spec.total_ttc,
+        spec.advance_amount,
+        spec.net_payable,
+        spec.status
+      );
+      insertedInvoices = 1;
+
+      const insertLine = db.prepare(`
+        INSERT OR REPLACE INTO invoice_lines (
+          id, invoice_id, activity_id, expense_id, description, quantity, time_spent,
+          unit_price_ht, total_ht, order_index
+        ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const ln of spec.lines) {
+        insertLine.run(
+          ln.id,
+          invoiceId,
+          ln.description,
+          ln.quantity,
+          ln.time_spent,
+          ln.unit_price_ht,
+          ln.total_ht,
+          ln.order_index
+        );
+      }
+    }
+
+    // 2. Move all reserved activities & expenses linked to this invoice (and any pre-invoice unbilled items on VP2026E19) to 'facture'
+    db.prepare(`
+      UPDATE activities
+      SET status = 'facture', invoice_id = ?
+      WHERE invoice_id = ?
+         OR (mission_id = ? AND status IN ('a_facturer', 'reserve') AND date <= ?)
+    `).run(invoiceId, invoiceId, mission.id, spec.date);
+
+    db.prepare(`
+      UPDATE expenses
+      SET status = 'facture', invoice_id = ?
+      WHERE invoice_id = ?
+         OR (mission_id = ? AND status IN ('a_facturer', 'reserve') AND date <= ?)
+    `).run(invoiceId, invoiceId, mission.id, spec.date);
+
+    // 3. Upsert December 2026 accounting entry (exact same schema as POST /invoices/:id/emit)
+    const month = spec.date.slice(0, 7);
+    db.prepare(`
+      INSERT OR REPLACE INTO accounting_entries (
+        id, month, type, piece_number, date, invoice_number, mission_code, object, party,
+        amount_ht, vat_amount, amount_ttc, comment
+      ) VALUES (?, ?, 'recette', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      `acc-${spec.invoice_number}`,
+      month,
+      `R-${spec.invoice_number.split('-')[1] || spec.invoice_number}`,
+      spec.date,
+      spec.invoice_number,
+      mission.code,
+      `Note d'honoraires n° ${spec.invoice_number}`,
+      spec.client_name,
+      spec.total_ht,
+      spec.vat_amount,
+      spec.total_ttc,
+      spec.subject
+    );
+
+    // 4. Sync mission synthesis table (slot 3), clean multi-line billing_address, and current_step
+    let ops: any[] = [];
+    try {
+      ops = JSON.parse(mission.expertise_operations || '[]');
+      if (!Array.isArray(ops)) ops = [];
+    } catch {
+      ops = [];
+    }
+
+    const existingOpIdx = ops.findIndex((o: any) => o && o.invoice_number === spec.invoice_number);
+    if (existingOpIdx >= 0) {
+      ops[existingOpIdx] = {
+        ...ops[existingOpIdx],
+        expertise_date: ops[existingOpIdx].expertise_date || spec.missionUpdate.operation.expertise_date,
+        report_date: ops[existingOpIdx].report_date || spec.missionUpdate.operation.report_date,
+        invoice_number: spec.invoice_number,
+        invoice_amount_ht: spec.total_ttc,
+        invoice_date: spec.date,
+      };
+    } else {
+      const emptySlotIdx = ops.findIndex((o: any) => o && !o.invoice_number && o.label !== 'Définitif');
+      if (emptySlotIdx >= 0) {
+        ops[emptySlotIdx] = {
+          ...ops[emptySlotIdx],
+          expertise_date: ops[emptySlotIdx].expertise_date || spec.missionUpdate.operation.expertise_date,
+          report_date: ops[emptySlotIdx].report_date || spec.missionUpdate.operation.report_date,
+          invoice_number: spec.invoice_number,
+          invoice_amount_ht: spec.total_ttc,
+          invoice_date: spec.date,
+        };
+      } else {
+        ops.push({
+          id: `op-${spec.invoice_number}`,
+          label: spec.missionUpdate.operation.targetLabel,
+          expertise_date: spec.missionUpdate.operation.expertise_date,
+          report_date: spec.missionUpdate.operation.report_date,
+          quantum: mission.stake_amount ?? null,
+          invoice_number: spec.invoice_number,
+          invoice_amount_ht: spec.total_ttc,
+          invoice_date: spec.date,
+        });
+      }
+    }
+
+    const isGenericStep =
+      !mission.current_step ||
+      mission.current_step === "Opérations d'expertise en cours.";
+    const nextStep =
+      spec.missionUpdate.current_step && isGenericStep
+        ? spec.missionUpdate.current_step
+        : mission.current_step;
+
+    db.prepare(`
+      UPDATE missions
+      SET billing_address = ?,
+          expertise_operations = ?,
+          current_step = ?,
+          updated_at = datetime('now')
+      WHERE id = ?
+    `).run(
+      spec.missionUpdate.billing_address || mission.billing_address || '',
+      JSON.stringify(ops),
+      nextStep,
+      mission.id
+    );
+
+    // 5. Attach final sent PDF to mission documents (without duplicating)
+    const existingDoc = db
+      .prepare('SELECT id FROM documents WHERE id = ? OR (mission_id = ? AND original_name = ?)')
+      .get(spec.docId, mission.id, spec.pdfDiskFilename);
+    if (!existingDoc) {
+      const fileSize = pdfSizes.get(spec.pdfDiskFilename) || 0;
+      db.prepare(`
+        INSERT INTO documents (
+          id, mission_id, mission_code, piece_number, section, sub_section,
+          filename, original_name, mime_type, file_size, category, caption,
+          is_selected_for_report, source_origin
+        ) VALUES (?, ?, ?, NULL, 'rapports', '', ?, ?, 'application/pdf', ?, 'facture_emise', ?, 0, 'facture_externe')
+      `).run(
+        spec.docId,
+        mission.id,
+        mission.code,
+        spec.pdfDiskFilename,
+        spec.pdfDiskFilename,
+        fileSize,
+        spec.docCaption
+      );
+    }
+
+    setMeta(EXTERNAL_INVOICE_111_MIGRATION_KEY, '1');
+    if (options?.markMutation) {
+      const prevCounter = Number(getMeta('mutation_counter') || '0');
+      setMeta('mutation_counter', String(prevCounter + 1));
+      setMeta('last_local_mutation_at', new Date().toISOString());
+    }
+  });
+
+  tx();
+  console.log(`[ExternalInvoices] Integrated final sent invoice 2026-111 (VP2026E19).`);
+  return { applied: true, insertedInvoices };
+}
+

@@ -23,6 +23,7 @@ import {
 } from '@shared/types.js';
 import { compareMissionCodesChrono } from '@shared/missionOrder.js';
 import { api } from '../api.js';
+import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 
 export interface WeeklyEnrichedActivity extends Activity {
   mission_title?: string;
@@ -225,14 +226,18 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
 
   // Activities falling inside the displayed week
   const weekActivities = useMemo(() => {
-    return activities.filter((a) => a.date >= weekStartIso && a.date <= weekEndIso);
+    return activities.filter((a) => {
+      const dt = (a.date || '').slice(0, 10);
+      return dt >= weekStartIso && dt <= weekEndIso;
+    });
   }, [activities, weekStartIso, weekEndIso]);
 
   // Map cellKey (`missionId__dateIso`) -> activities[]
   const cellMap = useMemo(() => {
     const map = new Map<string, WeeklyEnrichedActivity[]>();
     for (const act of weekActivities) {
-      const key = `${act.mission_id}__${act.date}`;
+      const dt = (act.date || '').slice(0, 10);
+      const key = `${act.mission_id}__${dt}`;
       const list = map.get(key);
       if (list) list.push(act);
       else map.set(key, [act]);
@@ -460,6 +465,7 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
         billable: true,
       });
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      void flushPendingSyncToFirestore();
       await onActivitiesMutated();
       const msg = `${formatHoursFr(parsed)} h enregistrées sur ${activeCellRow.code} (${formatDayFullFr(activeCell.dateIso)}).`;
       showBanner('success', msg);
@@ -517,6 +523,7 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
         notes: editEntryNotes.trim(),
       });
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      void flushPendingSyncToFirestore();
       await onActivitiesMutated();
       setEditingEntryId(null);
       showBanner('success', `Pointage mis à jour (${formatHoursFr(parsed)} h sur ${activeCellRow.code}).`);
@@ -528,12 +535,13 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
   };
 
   const handleDeleteExistingEntry = async (act: WeeklyEnrichedActivity) => {
-    if (act.status === 'facture') return;
+    if (act.status !== 'a_facturer') return;
     setBusyEntryId(act.id);
     setCellError(null);
     try {
       await api.deleteActivity(act.id);
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      void flushPendingSyncToFirestore();
       await onActivitiesMutated();
       showBanner('info', `Pointage supprimé (${formatHoursFr(act.hours)} h).`);
     } catch (err: any) {

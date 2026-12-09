@@ -65,3 +65,49 @@ export function formatClientAddressLines(clientName: string, rawAddress: string)
   }
   return result;
 }
+
+/**
+ * Construit l'intitulé standard de la ligne AFFAIRE sur les notes d'honoraires :
+ * "[Nom de l'assuré ou du client] - [Sujet du dossier] le [DD/MM/YYYY]"
+ * en évitant tout doublon si le nom de l'assuré ou la date du sinistre est déjà présent dans le titre.
+ */
+export function buildDefaultInvoiceCaseTitle(mission: {
+  title?: string | null;
+  insured_party?: string | null;
+  insurance_client?: string | null;
+  incident_date?: string | null;
+}): string {
+  const baseTitle = String(mission.title || '').trim();
+  const rawInsured = String(mission.insured_party || '').trim();
+  const rawClient = String(mission.insurance_client || '').trim();
+
+  const isPlaceholder = (val: string) =>
+    !val || val === '-' || val.toLowerCase() === 'n/a' || val.toLowerCase() === '= client' || val.toLowerCase() === 'client';
+
+  const partyName = !isPlaceholder(rawInsured) ? rawInsured : (!isPlaceholder(rawClient) ? rawClient : '');
+
+  let result = baseTitle;
+  if (partyName) {
+    if (!result) {
+      result = partyName;
+    } else if (!result.toLowerCase().includes(partyName.toLowerCase())) {
+      result = `${partyName} - ${result}`;
+    }
+  }
+
+  const rawDate = String(mission.incident_date || '').trim();
+  let formattedDate = '';
+  const isoMatch = rawDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    formattedDate = `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1]}`;
+  } else if (/^\d{2}\/\d{2}\/\d{4}$/.test(rawDate)) {
+    formattedDate = rawDate;
+  }
+
+  if (formattedDate && result && !result.includes(formattedDate)) {
+    result = `${result} le ${formattedDate}`;
+  }
+
+  return result;
+}
+

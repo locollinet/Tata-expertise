@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Receipt, Check, Download, AlertCircle, X, CornerDownRight, ShieldCheck, Search, Edit3, Layers, ArrowRight, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
 import { Invoice, Mission } from '@shared/types.js';
+import { buildDefaultInvoiceCaseTitle } from '@shared/addressFormat.js';
 import { api } from '../api.js';
 import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac } from '../utils/localFolderSync.js';
@@ -82,6 +83,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [selectedActivities, setSelectedActivities] = useState<string[]>([]);
   const [selectedExpenses, setSelectedExpenses] = useState<string[]>([]);
   const [groupByCategory, setGroupByCategory] = useState(true);
+  const [caseTitle, setCaseTitle] = useState('');
   const [subject, setSubject] = useState('');
   const [prepClientName, setPrepClientName] = useState('');
   const [prepClientAddress, setPrepClientAddress] = useState('');
@@ -164,11 +166,13 @@ export const BillingView: React.FC<BillingViewProps> = ({
       setSelectedExpenses(unbilledExpIds);
       setPrepClientName(detail.insurance_client || '');
       setPrepClientAddress(detail.billing_address || '');
-      const lastInvDate =
-        detail.last_invoice_date ||
-        (detail.invoices && detail.invoices.length > 0 ? detail.invoices[0].date : null);
-      const refDate = lastInvDate || detail.reception_date;
-      setSubject(`Mission d’expertise depuis le ${refDate.split('-').reverse().join('/')}`);
+      setCaseTitle(buildDefaultInvoiceCaseTitle(detail));
+      const lastEmittedInv = (detail.invoices || []).find(
+        (i: any) => i.status !== 'brouillon' && i.status !== 'annule'
+      );
+      const lastInvDate = detail.last_invoice_date || lastEmittedInv?.date || null;
+      const refDate = lastInvDate || detail.reception_date || new Date().toISOString().slice(0, 10);
+      setSubject(`Mission d’expertise depuis le ${String(refDate).split('-').reverse().join('/')}`);
     } catch (err) {
       console.error(err);
     }
@@ -423,6 +427,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         activity_ids: selectedActivities,
         expense_ids: selectedExpenses,
         subject,
+        case_title: caseTitle.trim() || undefined,
         advance_amount: parsedAdvance,
         group_by_category: groupByCategory,
         split_details: splitPayload,
@@ -496,9 +501,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
             .map((e: any) => e.id);
           if (actIds.length === 0 && expIds.length === 0) continue;
 
+          const issuedInvoices = (detail.invoices || []).filter(
+            (inv: any) => inv.status !== 'brouillon' && inv.status !== 'annule'
+          );
           const lastInvDate =
             detail.last_invoice_date ||
-            (detail.invoices && detail.invoices.length > 0 ? detail.invoices[0].date : null);
+            (issuedInvoices.length > 0 ? issuedInvoices[0].date : null);
           const refDate = lastInvDate || detail.reception_date || new Date().toISOString().slice(0, 10);
           const autoSubject = `Mission d’expertise depuis le ${String(refDate).split('-').reverse().join('/')}`;
 
@@ -585,6 +593,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
     id: string;
     client_name: string;
     client_address: string;
+    case_title?: string;
     subject: string;
     date?: string;
     advance_amount?: number;
@@ -596,6 +605,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
         client_address: payload.client_address,
         subject: payload.subject,
       };
+      if (payload.case_title !== undefined) updateBody.case_title = payload.case_title;
       if (payload.date !== undefined) updateBody.date = payload.date;
       if (payload.advance_amount !== undefined) updateBody.advance_amount = payload.advance_amount;
       if (payload.lines !== undefined) updateBody.lines = payload.lines;
@@ -1405,6 +1415,22 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   placeholder={"25 Quai Lamandé\n76600 LE HAVRE"}
                   className="w-full text-xs rounded-lg border-slate-300 bg-slate-50 focus:bg-white p-1.5 border text-slate-800 leading-snug"
                 />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  AFFAIRE (imprimée sur le Word)
+                </label>
+                <input
+                  type="text"
+                  value={caseTitle}
+                  onChange={(e) => setCaseTitle(e.target.value)}
+                  placeholder="ex: EUROPORTE - Incident moteur DE 18 5028-2249 le 13/04/2026"
+                  className="w-full text-xs rounded-lg border-slate-300 bg-white p-2 border font-semibold text-slate-900"
+                />
+                <span className="block text-[10px] text-slate-500 mt-1">
+                  ✓ Pré-rempli automatiquement (Assuré/Client – Sujet – Date sinistre), modifiable si besoin
+                </span>
               </div>
 
               <div>

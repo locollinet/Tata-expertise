@@ -22,6 +22,7 @@ import {
 } from '@shared/types.js';
 import { compareMissionCodesChrono } from '@shared/missionOrder.js';
 import { api } from '../api.js';
+import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 import type { WeeklyEnrichedActivity } from './WeeklyTimesheetGrid.js';
 
 interface MonthlyAnnualTimesheetGridProps {
@@ -529,7 +530,7 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
     setActiveCell({ missionId: mission.id, missionCode: mission.code, dateIso });
     setCellError(null);
 
-    if (entries.length === 1 && entries[0].status !== 'facture') {
+    if (entries.length === 1 && entries[0].status === 'a_facturer') {
       const single = entries[0];
       setEditingActivityId(single.id);
       setCellHours(String(single.hours));
@@ -564,7 +565,7 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
   }, [activeCell, missionById, missionByCode]);
 
   const startEditExistingEntry = (act: WeeklyEnrichedActivity) => {
-    if (act.status === 'facture') return;
+    if (act.status !== 'a_facturer') return;
     setEditingActivityId(act.id);
     setCellHours(String(act.hours));
     setCellCategory(normalizeCategory(act.category));
@@ -621,6 +622,7 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
         });
       }
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      void flushPendingSyncToFirestore();
       await onActivitiesMutated();
       closeCellEditor();
     } catch (err: any) {
@@ -631,7 +633,7 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
   };
 
   const handleDeleteEntry = async (act: WeeklyEnrichedActivity) => {
-    if (act.status === 'facture') return;
+    if (act.status !== 'a_facturer') return;
     setDeletingId(act.id);
     setCellError(null);
     try {
@@ -640,6 +642,7 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
         resetFormForNewEntry();
       }
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      void flushPendingSyncToFirestore();
       await onActivitiesMutated();
     } catch (err: any) {
       setCellError(err?.message || 'Suppression impossible.');
@@ -1543,7 +1546,8 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
                   </div>
                   <div className="space-y-1.5 max-h-36 overflow-y-auto">
                     {activeCellEntries.map((act) => {
-                      const isLocked = act.status === 'facture';
+                      const isLocked = act.status !== 'a_facturer';
+                      const isReserved = act.status === 'reserve';
                       const isEditing = editingActivityId === act.id;
                       return (
                         <div
@@ -1572,10 +1576,14 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
                           <div className="flex items-center gap-1 shrink-0">
                             {isLocked ? (
                               <span
-                                title="Déjà facturé"
-                                className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500 px-1.5 py-0.5 bg-slate-200/70 rounded"
+                                title={isReserved ? 'Inclus dans un brouillon de facture' : 'Déjà facturé'}
+                                className={`inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                  isReserved
+                                    ? 'text-amber-700 bg-amber-100/80'
+                                    : 'text-slate-500 bg-slate-200/70'
+                                }`}
                               >
-                                <Lock className="w-3 h-3" /> Facturé
+                                <Lock className="w-3 h-3" /> {isReserved ? 'Brouillon' : 'Facturé'}
                               </span>
                             ) : (
                               <>

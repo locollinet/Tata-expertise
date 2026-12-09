@@ -42,7 +42,12 @@ import {
 } from '../utils/localFolderSync.js';
 import { CloudFileAnchor, CloudMediaImg, useResolvedUploadUrl } from '../components/CloudFileLink.js';
 import { uploadFileToCloudStorage, restoreMissingUploadsToServer } from '../utils/storageSync.js';
-import { scheduleAutoSyncToFirestore, flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
+import {
+  scheduleAutoSyncToFirestore,
+  flushPendingSyncToFirestore,
+  ensureServerHydratedBeforeWrite,
+  observeServerSyncHeaders,
+} from '../utils/firestoreSync.js';
 import { compressPhotoForUpload } from '../utils/imageCompression.js';
 import { SmartMemoDeadlinesCard } from '../components/SmartMemoDeadlinesCard.js';
 import { FieldNotesPanel } from '../components/FieldNotesPanel.js';
@@ -596,10 +601,12 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
         for (const item of grp.items) {
           formData.append('files', item.file);
         }
+        await ensureServerHydratedBeforeWrite();
         const res = await fetch(`/api/missions/${mission.id}/documents`, {
           method: 'POST',
           body: formData,
         });
+        observeServerSyncHeaders(res.headers);
         if (res.ok) {
           const result = await res.json();
           const createdDocs: MissionDocument[] = result.documents || [];
@@ -693,10 +700,12 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
         formData.append('files', f, f.name);
       }
 
+      await ensureServerHydratedBeforeWrite();
       const res = await fetch(`/api/missions/${mission.id}/documents`, {
         method: 'POST',
         body: formData,
       });
+      observeServerSyncHeaders(res.headers);
       if (!res.ok) {
         const err = await res.json();
         throw new Error(err.error || 'Erreur lors du dépôt des pièces');
@@ -962,6 +971,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
     id: string;
     client_name: string;
     client_address: string;
+    case_title?: string;
     subject: string;
     date?: string;
     advance_amount?: number;
@@ -973,6 +983,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
         client_address: payload.client_address,
         subject: payload.subject,
       };
+      if (payload.case_title !== undefined) updateBody.case_title = payload.case_title;
       if (payload.date !== undefined) updateBody.date = payload.date;
       if (payload.advance_amount !== undefined) updateBody.advance_amount = payload.advance_amount;
       if (payload.lines !== undefined) updateBody.lines = payload.lines;

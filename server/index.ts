@@ -8,7 +8,7 @@ import { initDatabase, db } from './db.ts';
 import { apiRouter } from './api.ts';
 import { seedData } from './seed.ts';
 import { ensureDecember2026ExactSnapshot } from './decemberReconcile.ts';
-import { ensureExternalInvoices2026109And110 } from './externalInvoicesMigration.ts';
+import { ensureExternalInvoices2026109And110, ensureExternalInvoice2026111 } from './externalInvoicesMigration.ts';
 
 dotenv.config();
 
@@ -25,6 +25,7 @@ initDatabase();
 seedData();
 ensureDecember2026ExactSnapshot();
 ensureExternalInvoices2026109And110();
+ensureExternalInvoice2026111();
 
 app.use(cors());
 app.use(express.json());

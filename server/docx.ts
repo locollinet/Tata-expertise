@@ -211,8 +211,8 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
         line => `
       <w:p>
         <w:pPr>
-          <w:spacing w:after="20" w:line="260" w:lineRule="auto"/>
-          <w:ind w:left="3402" w:right="-400"/>
+          <w:spacing w:after="40" w:line="260" w:lineRule="auto"/>
+          <w:ind w:left="3685" w:right="-400"/>
           <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>
         </w:pPr>
         <w:r>
@@ -223,9 +223,9 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
       )
       .join('');
 
-    // Ensure consistent vertical position of AFFAIRE : (aligned with Valentine Pécheux on the left sidebar)
+    // Ensure consistent vertical position of AFFAIRE : (aligned with Valentine Pécheux on the left sidebar, comme sur Facture_2026-111)
     const lines = invoice.lines || [];
-    const targetHeaderLines = lines.length >= 10 ? 6 : lines.length >= 7 ? 7 : 8;
+    const targetHeaderLines = lines.length >= 11 ? 6 : 8;
     const emptyLinesAfterClientCount = Math.max(2, targetHeaderLines - clientLines.length);
     const emptyLinesAfterClientXml = Array.from({ length: emptyLinesAfterClientCount })
       .map(
@@ -233,7 +233,7 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
       <w:p>
         <w:pPr>
           <w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>
-          <w:ind w:left="${idx === 0 ? '3402' : idx === 1 ? '3828' : '4394'}"/>
+          <w:ind w:left="${idx === 0 ? '3685' : idx === 1 ? '3828' : '4394'}"/>
           <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="${idx === emptyLinesAfterClientCount - 1 ? '18' : '20'}"/></w:rPr>
         </w:pPr>
       </w:p>`
@@ -241,8 +241,7 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
       .join('');
 
     // Largeur utile exacte entre marge gauche (3828 dxa) et marge droite (1274 dxa) sur A4 (11906 dxa) = 6804 dxa (12,0 cm = 4320540 EMU)
-    // Colonne Objet élargie à 3824 dxa + police 7.5pt (sz=15) et lignes aérées pour que
-    // « Étude de documents, analyse, gestion du dossier » tienne sur une seule ligne sans retour à la ligne.
+    // Colonne Objet élargie à 3824 dxa + police 7.5pt (sz=15) et lignes régulières (11,75 pt/ligne, identique au PDF Facture_2026-111)
     const COL_OBJET = 3824;
     const COL_QTE = 440;
     const COL_TPS = 480;
@@ -251,10 +250,10 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
     const COL_LEFT_3 = COL_OBJET + COL_QTE + COL_TPS; // 4744 dxa
     const TABLE_WIDTH = COL_LEFT_3 + COL_PU + COL_MT; // 6804 dxa
 
-    // Aération équilibrée des lignes pour garantir une tenue propre sur 1 page sans toucher le pied de page
-    const rowSpacing = lines.length >= 10 ? 20 : lines.length >= 7 ? 32 : 55;
-    const rowHeight = lines.length >= 10 ? 205 : lines.length >= 7 ? 235 : 280;
-    const itemFontSz = 15; // 7.5pt Century Gothic : net, aéré, une seule ligne
+    // Densité calibrée exactement sur le rendu final validé par Valentine (Facture_2026-111 : 11,75 pt / ligne)
+    const rowSpacing = lines.length >= 11 ? 12 : 18;
+    const rowHeight = lines.length >= 11 ? 205 : 235;
+    const itemFontSz = 15; // 7.5pt Century Gothic : net, régulier, une seule ligne
 
     const itemRowsXml = lines
       .map(line => {
@@ -503,8 +502,8 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
         </w:tblBorders>
       </w:tblPr>
       <w:tblGrid>
-        <w:gridCol w:w="1250"/>
-        <w:gridCol w:w="${TABLE_WIDTH - 1250}"/>
+        <w:gridCol w:w="990"/>
+        <w:gridCol w:w="${TABLE_WIDTH - 990}"/>
       </w:tblGrid>
       ${[
         ['AFFAIRE\u00A0:', invoice.case_title],
@@ -516,10 +515,10 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
           ([label, val]) => `
       <w:tr>
         <w:tc>
-          <w:tcPr><w:tcW w:w="1250" w:type="dxa"/><w:vAlign w:val="top"/></w:tcPr>
+          <w:tcPr><w:tcW w:w="990" w:type="dxa"/><w:vAlign w:val="top"/></w:tcPr>
           <w:p>
             <w:pPr>
-              <w:spacing w:before="0" w:after="65" w:line="250" w:lineRule="auto"/>
+              <w:spacing w:before="0" w:after="85" w:line="240" w:lineRule="auto"/>
               <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
             </w:pPr>
             <w:r>
@@ -529,10 +528,10 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
           </w:p>
         </w:tc>
         <w:tc>
-          <w:tcPr><w:tcW w:w="${TABLE_WIDTH - 1250}" w:type="dxa"/><w:vAlign w:val="top"/></w:tcPr>
+          <w:tcPr><w:tcW w:w="${TABLE_WIDTH - 990}" w:type="dxa"/><w:vAlign w:val="top"/></w:tcPr>
           <w:p>
             <w:pPr>
-              <w:spacing w:before="0" w:after="65" w:line="250" w:lineRule="auto"/>
+              <w:spacing w:before="0" w:after="85" w:line="240" w:lineRule="auto"/>
               <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>
             </w:pPr>
             <w:r>
@@ -546,9 +545,9 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
         .join('')}
     </w:tbl>
 
-    <!-- Espacement avant le tableau -->
-    <w:p><w:pPr><w:spacing w:before="0" w:after="${lines.length >= 10 ? '20' : '60'}" w:line="220" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></w:pPr></w:p>
-    ${lines.length >= 7 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="60" w:line="220" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr></w:pPr></w:p>'}
+    <!-- Espacement avant le tableau (positionné juste sous www.vpexpertise.com, comme sur Facture_2026-111) -->
+    <w:p><w:pPr><w:spacing w:before="0" w:after="${lines.length >= 11 ? '40' : '80'}" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr></w:p>
+    ${lines.length >= 10 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="80" w:line="240" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr></w:p>'}
 
     <!-- Tableau des honoraires & frais : largeur exacte 6804 dxa (12,0 cm = cx 4320540 EMU) -->
     <w:tbl>
@@ -962,7 +961,8 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
     </w:tbl>
 
     ${splitXml}
-    ${lines.length >= 6 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="40"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="006A8E"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>'}
+    ${lines.length >= 10 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="80"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="006A8E"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>'}
+    ${lines.length >= 11 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="80"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="006A8E"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>'}
 
     <w:p>
       <w:pPr>

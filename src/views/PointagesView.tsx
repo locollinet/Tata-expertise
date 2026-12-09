@@ -21,6 +21,7 @@ import {
 import { Activity, ActivityCategory, ACTIVITY_CATEGORY_LABELS, Mission } from '@shared/types.js';
 import { compareMissionCodesChrono } from '@shared/missionOrder.js';
 import { api } from '../api.js';
+import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 import { WeeklyTimesheetGrid } from '../components/WeeklyTimesheetGrid.js';
 import { MonthlyAnnualTimesheetGrid } from '../components/MonthlyAnnualTimesheetGrid.js';
 
@@ -247,6 +248,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
       setExpressToast(`✓ ${formatHoursFr(parsedH)} h pointées sur ${target?.code || 'le dossier'}`);
       setTimeout(() => setExpressToast(null), 3500);
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      void flushPendingSyncToFirestore();
       await loadActivities();
       onDataChanged();
     } catch (err: any) {
@@ -447,7 +449,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
   };
 
   const handleDeleteActivity = async (act: EnrichedActivity) => {
-    if (act.status === 'facture') return;
+    if (act.status !== 'a_facturer') return;
     if (!window.confirm(`Supprimer le pointage du ${formatDateFr(act.date)} (${formatHoursFr(act.hours)} h sur ${act.mission_code}) ?`)) {
       return;
     }
@@ -455,6 +457,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
     try {
       await api.deleteActivity(act.id);
       setActivities((prev) => prev.filter((x) => x.id !== act.id));
+      void flushPendingSyncToFirestore();
       onDataChanged();
     } catch (err: any) {
       setError(err?.message || 'Erreur lors de la suppression du pointage.');

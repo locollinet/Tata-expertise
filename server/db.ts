@@ -433,8 +433,14 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_invoices_number ON invoices(invoice_number);
     CREATE INDEX IF NOT EXISTS idx_invoice_lines_invoice_id ON invoice_lines(invoice_id);
     CREATE INDEX IF NOT EXISTS idx_activities_status_mission ON activities(status, mission_id);
+    CREATE INDEX IF NOT EXISTS idx_activities_mission_id ON activities(mission_id);
+    CREATE INDEX IF NOT EXISTS idx_activities_date ON activities(date);
+    CREATE INDEX IF NOT EXISTS idx_activities_invoice_id ON activities(invoice_id);
     CREATE INDEX IF NOT EXISTS idx_expenses_status_mission ON expenses(status, mission_id);
+    CREATE INDEX IF NOT EXISTS idx_expenses_mission_id ON expenses(mission_id);
+    CREATE INDEX IF NOT EXISTS idx_expenses_invoice_id ON expenses(invoice_id);
     CREATE INDEX IF NOT EXISTS idx_accounting_month ON accounting_entries(month);
+    CREATE INDEX IF NOT EXISTS idx_accounting_invoice_number ON accounting_entries(invoice_number);
     CREATE INDEX IF NOT EXISTS idx_field_notes_mission ON field_notes(mission_id);
     CREATE INDEX IF NOT EXISTS idx_deadlines_mission_date ON mission_deadlines(mission_id, due_date);
     CREATE INDEX IF NOT EXISTS idx_deadlines_status_date ON mission_deadlines(status, due_date);

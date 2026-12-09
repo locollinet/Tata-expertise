@@ -22,6 +22,8 @@ import { auth } from './firebase.js';
 import {
   hydrateBackendFromFirestore,
   scheduleAutoSyncToFirestore,
+  flushPendingSyncToFirestore,
+  checkAndRecoverColdStartOnWake,
   isAuthorizedCabinetEmail,
   subscribeToCabinetWorkspace,
   retryCloudSyncNow,
@@ -293,12 +295,9 @@ export function App() {
       const u = auth.currentUser;
       if (!u || !u.emailVerified || !isAuthorizedCabinetEmail(u.email)) return;
       try {
-        const currentMissions = await api.getMissions();
-        if (currentMissions.length === 0) {
-          const res = await hydrateBackendFromFirestore(true, false, 'cold_start');
-          if (res.hydrated) {
-            await refreshData(false, true);
-          }
+        const recovered = await checkAndRecoverColdStartOnWake();
+        if (recovered) {
+          await refreshData(false, true);
         }
       } catch {
         // Ignore transient network checks on tab wake
@@ -444,7 +443,7 @@ export function App() {
 
       recordRecentMission(mission.id);
       window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
-      // api.addActivity() already scheduled incremental coalesced sync to Firestore
+      void flushPendingSyncToFirestore();
       await refreshData(false, true);
 
       setFlashToast({
@@ -880,7 +879,7 @@ export function App() {
         defaultMissionId={quickAddDefaultMissionId}
         defaultTab={quickAddDefaultTab}
         editingActivity={editingActivity}
-        onSuccess={() => refreshData(true, true)}
+        onSuccess={() => refreshData(false, true)}
       />
 
       {/* Create Mission Modal */}

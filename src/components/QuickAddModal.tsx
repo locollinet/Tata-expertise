@@ -23,7 +23,12 @@ import { api } from '../api.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac, mirrorEvidenceToFirestore } from '../utils/localFolderSync.js';
 import { uploadFileToCloudStorage } from '../utils/storageSync.js';
 import { compressPhotoForUpload } from '../utils/imageCompression.js';
-import { scheduleAutoSyncToFirestore, flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
+import {
+  scheduleAutoSyncToFirestore,
+  flushPendingSyncToFirestore,
+  ensureServerHydratedBeforeWrite,
+  observeServerSyncHeaders,
+} from '../utils/firestoreSync.js';
 
 interface QuickAddModalProps {
   isOpen: boolean;
@@ -748,48 +753,24 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
 
     // Expense row
     if (r.missionId === 'CABINET') {
+      await api.addAccountingEntry({
+        month: r.date.slice(0, 7),
+        date: r.date,
+        type: 'depense',
+        object: r.expLabel.trim() || 'Frais généraux cabinet',
+        party: 'Fournisseur / Déplacement',
+        amount_ht: calc.ht,
+        vat_rate: r.expVatRate,
+        vat_amount: calc.tva,
+        amount_ttc: calc.ttc,
+        receiptFile: r.receiptFile || undefined,
+      });
       if (r.receiptFile) {
-        const formData = new FormData();
-        formData.append('month', r.date.slice(0, 7));
-        formData.append('date', r.date);
-        formData.append('type', 'depense');
-        formData.append('object', r.expLabel.trim() || 'Frais généraux cabinet');
-        formData.append('party', 'Fournisseur / Déplacement');
-        formData.append('amount_ht', String(calc.ht));
-        formData.append('vat_rate', String(r.expVatRate));
-        formData.append('vat_amount', String(calc.tva));
-        formData.append('amount_ttc', String(calc.ttc));
-        formData.append('receipt', r.receiptFile);
-
-        const res = await fetch('/api/compta/entries', { method: 'POST', body: formData });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(err.error || "Erreur lors de l'enregistrement de la dépense comptable");
-        }
-        const entryJson = await res.json().catch(() => ({}));
-        if (entryJson?.receipt_filename) {
-          await uploadFileToCloudStorage(entryJson.receipt_filename, r.receiptFile, {
-            originalName: entryJson.receipt_original_name || r.receiptFile.name,
-            missionCode: 'Cabinet_VP',
-          });
-        }
         await syncComptaFileToMac({
           month: r.date.slice(0, 7),
           subFolder: 'Justificatifs',
           fileName: `${r.date}_Cabinet_${r.receiptFile.name}`,
           data: r.receiptFile,
-        });
-      } else {
-        await api.addAccountingEntry({
-          month: r.date.slice(0, 7),
-          date: r.date,
-          type: 'depense',
-          object: r.expLabel.trim() || 'Frais généraux cabinet',
-          party: 'Fournisseur / Déplacement',
-          amount_ht: calc.ht,
-          vat_rate: r.expVatRate,
-          vat_amount: calc.tva,
-          amount_ttc: calc.ttc,
         });
       }
       return;
@@ -798,44 +779,22 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
     const qty = parseFrNumber(r.expQty);
     const unit = parseFrNumber(r.expUnitPrice);
 
+    await api.addExpense({
+      mission_id: r.missionId,
+      date: r.date,
+      category: r.expCategory,
+      label: r.expLabel.trim() || 'Frais de déplacement',
+      quantity: qty,
+      unit_price: unit,
+      vat_rate: r.expVatRate,
+      receiptFile: r.receiptFile || undefined,
+    });
     if (r.receiptFile) {
-      const formData = new FormData();
-      formData.append('mission_id', r.missionId);
-      formData.append('date', r.date);
-      formData.append('category', r.expCategory);
-      formData.append('label', r.expLabel.trim() || 'Frais de déplacement');
-      formData.append('quantity', String(qty));
-      formData.append('unit_price', String(unit));
-      formData.append('vat_rate', String(r.expVatRate));
-      formData.append('receipt', r.receiptFile);
-
-      const res = await fetch('/api/expenses', { method: 'POST', body: formData });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || "Erreur lors de l'enregistrement du frais");
-      }
-      const expJson = await res.json();
-      if (expJson.receipt_filename) {
-        await uploadFileToCloudStorage(expJson.receipt_filename, r.receiptFile, {
-          originalName: expJson.receipt_original_name || r.receiptFile.name,
-          missionCode: mObj?.code,
-        });
-      }
       await syncComptaFileToMac({
         month: r.date.slice(0, 7),
         subFolder: 'Justificatifs',
         fileName: `${r.date}_${mObj?.code || 'Frais'}_${r.receiptFile.name}`,
         data: r.receiptFile,
-      });
-    } else {
-      await api.addExpense({
-        mission_id: r.missionId,
-        date: r.date,
-        category: r.expCategory,
-        label: r.expLabel.trim() || 'Frais de déplacement',
-        quantity: qty,
-        unit_price: unit,
-        vat_rate: r.expVatRate,
       });
     }
   };
@@ -956,7 +915,9 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
       formData.append('is_selected_for_report', photoForReport ? '1' : '0');
       formData.append('photo', uploadFile);
 
+      await ensureServerHydratedBeforeWrite();
       const res = await fetch('/api/photos', { method: 'POST', body: formData });
+      observeServerSyncHeaders(res.headers);
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || "Erreur lors de l'enregistrement de la photo");
