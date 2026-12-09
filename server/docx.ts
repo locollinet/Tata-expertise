@@ -363,6 +363,24 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
         ? formatFrCurrency(invoice.advance_amount)
         : '';
 
+    const isVatExempt =
+      Math.abs(Number(invoice.vat_rate ?? 0.2)) < 0.0001 &&
+      Math.abs(Number(invoice.vat_amount ?? 0)) < 0.01;
+    const vatExemptionXml = isVatExempt
+      ? `
+    <w:p>
+      <w:pPr>
+        <w:spacing w:before="100" w:after="40"/>
+        <w:jc w:val="left"/>
+        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="595959"/><w:sz w:val="16"/></w:rPr>
+      </w:pPr>
+      <w:r>
+        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="595959"/><w:sz w:val="16"/></w:rPr>
+        <w:t>Exonération TVA article 262 ter I du CGI</w:t>
+      </w:r>
+    </w:p>`
+      : '';
+
     let splitXml = '';
     try {
       const splitData = typeof invoice.split_details === 'string'
@@ -960,6 +978,7 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
       </w:tr>
     </w:tbl>
 
+    ${vatExemptionXml}
     ${splitXml}
     ${lines.length >= 10 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="80"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="006A8E"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>'}
     ${lines.length >= 11 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="80"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="006A8E"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>'}

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import path from 'path';
+import JSZip from 'jszip';
+import { generateInvoiceDocx } from '../server/docx.ts';
 
 const dbPath = path.resolve(process.cwd(), 'data/vp_expertise.db');
 const db = new Database(dbPath);
@@ -90,4 +92,65 @@ test('Calcul arithmétique déterministe avec barème kilométrique et TVA 20%',
 
   const ttc = totalHT + tva;
   assert.equal(ttc, 421.80);
+});
+
+test('generateInvoiceDocx : mention Exonération TVA art. 262 ter I du CGI uniquement si TVA 0%', async () => {
+  const baseInvoice = {
+    id: 'inv-test-vat',
+    invoice_number: '2026-999',
+    mission_id: 'm-vp2023243',
+    mission_code: 'VP2023243',
+    client_name: 'AXA Belgium',
+    client_address: 'Place du Trône 1, B-1000 Bruxelles',
+    subject: 'Expertise depuis le 08/12/2023',
+    case_title: 'CERTIFER BELGORAIL',
+    client_ref: '9722-521500-01',
+    our_ref: 'VP2023243',
+    date: '2026-12-10',
+    total_ht: 190,
+    vat_rate: 0,
+    vat_amount: 0,
+    total_ttc: 190,
+    advance_amount: 0,
+    net_payable: 190,
+    status: 'brouillon',
+    paid_amount: 0,
+    created_at: '2026-12-10T00:00:00Z',
+    updated_at: '2026-12-10T00:00:00Z',
+    lines: [
+      {
+        id: 'il-test-1',
+        invoice_id: 'inv-test-vat',
+        description: 'Étude de documents, gestion du dossier',
+        quantity: 1,
+        time_spent: 1,
+        unit_price_ht: 190,
+        total_ht: 190,
+        order_index: 1,
+      },
+    ],
+  };
+
+  const exemptBuf = await generateInvoiceDocx(baseInvoice);
+  const exemptZip = await JSZip.loadAsync(exemptBuf);
+  const exemptDocXml = await exemptZip.file('word/document.xml').async('string');
+  assert.ok(
+    exemptDocXml.includes('Exonération TVA article 262 ter I du CGI'),
+    'La facture TVA 0% doit contenir la mention légale art. 262 ter I du CGI'
+  );
+
+  const taxedBuf = await generateInvoiceDocx({
+    ...baseInvoice,
+    vat_rate: 0.2,
+    vat_amount: 38,
+    total_ttc: 228,
+    net_payable: 228,
+  });
+  const taxedZip = await JSZip.loadAsync(taxedBuf);
+  const taxedDocXml = await taxedZip.file('word/document.xml').async('string');
+  assert.equal(
+    taxedDocXml.includes('Exonération TVA article 262 ter I du CGI'),
+    false,
+    'La facture TVA 20% ne doit pas contenir la mention d’exonération TVA'
+  );
 });

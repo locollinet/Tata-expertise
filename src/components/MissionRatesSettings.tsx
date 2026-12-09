@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Sliders, Check, RotateCcw, AlertTriangle, Shield, Save, DollarSign } from 'lucide-react';
 import { Mission } from '@shared/types.js';
 import { api } from '../api.js';
@@ -21,26 +21,50 @@ export const MissionRatesSettings: React.FC<MissionRatesSettingsProps> = ({
   const STANDARD_THRESHOLD = 3500;
   const STANDARD_VAT_RATE = 0.20;
 
+  const resolveMissionVatRate = (raw?: number | null) =>
+    raw !== undefined && raw !== null && Number.isFinite(Number(raw))
+      ? Number(raw)
+      : STANDARD_VAT_RATE;
+
   const [hourlyRate, setHourlyRate] = useState<number>(mission.custom_hourly_rate ?? STANDARD_HOURLY_RATE);
   const [travelRate, setTravelRate] = useState<number>(mission.custom_travel_rate ?? STANDARD_TRAVEL_RATE);
   const [kmRate, setKmRate] = useState<number>(mission.custom_km_rate ?? STANDARD_KM_RATE);
   const [billingThreshold, setBillingThreshold] = useState<number>(mission.custom_billing_threshold ?? STANDARD_THRESHOLD);
+  const [vatRate, setVatRate] = useState<number>(() => resolveMissionVatRate(mission.custom_vat_rate));
 
   const [saving, setSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  useEffect(() => {
+    setHourlyRate(mission.custom_hourly_rate ?? STANDARD_HOURLY_RATE);
+    setTravelRate(mission.custom_travel_rate ?? STANDARD_TRAVEL_RATE);
+    setKmRate(mission.custom_km_rate ?? STANDARD_KM_RATE);
+    setBillingThreshold(mission.custom_billing_threshold ?? STANDARD_THRESHOLD);
+    setVatRate(resolveMissionVatRate(mission.custom_vat_rate));
+  }, [
+    mission.id,
+    mission.custom_hourly_rate,
+    mission.custom_travel_rate,
+    mission.custom_km_rate,
+    mission.custom_billing_threshold,
+    mission.custom_vat_rate,
+  ]);
+
+  const isVatExempt = Math.abs(vatRate) < 0.001;
   const isCustomized =
     hourlyRate !== STANDARD_HOURLY_RATE ||
     travelRate !== STANDARD_TRAVEL_RATE ||
     kmRate !== STANDARD_KM_RATE ||
-    billingThreshold !== STANDARD_THRESHOLD;
+    billingThreshold !== STANDARD_THRESHOLD ||
+    Math.abs(vatRate - STANDARD_VAT_RATE) > 0.001;
 
   const handleResetToStandard = () => {
     setHourlyRate(STANDARD_HOURLY_RATE);
     setTravelRate(STANDARD_TRAVEL_RATE);
     setKmRate(STANDARD_KM_RATE);
     setBillingThreshold(STANDARD_THRESHOLD);
+    setVatRate(STANDARD_VAT_RATE);
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -57,7 +81,7 @@ export const MissionRatesSettings: React.FC<MissionRatesSettingsProps> = ({
         custom_travel_rate: Number(travelRate),
         custom_km_rate: Number(kmRate),
         custom_billing_threshold: Number(billingThreshold),
-        custom_vat_rate: STANDARD_VAT_RATE,
+        custom_vat_rate: Number(vatRate),
       });
 
       // 2. Also persist settings in Firestore cloud when signed in with a verified account
@@ -70,7 +94,7 @@ export const MissionRatesSettings: React.FC<MissionRatesSettingsProps> = ({
             custom_travel_rate: Number(travelRate),
             custom_km_rate: Number(kmRate),
             custom_billing_threshold: Number(billingThreshold),
-            custom_vat_rate: STANDARD_VAT_RATE,
+            custom_vat_rate: Number(vatRate),
             updated_by: user.uid,
             updated_at: new Date().toISOString(),
           });
@@ -235,12 +259,53 @@ export const MissionRatesSettings: React.FC<MissionRatesSettingsProps> = ({
           </div>
         </div>
 
-        {/* TVA standard section (20% fixe) */}
-        <div className="p-4 bg-slate-50/50 rounded-xl border border-slate-200/80 flex items-center gap-2 text-xs text-slate-600">
-          <Shield className="w-4 h-4 text-[#0f3854] shrink-0" />
-          <span>
-            <strong>Taux de TVA appliqué : 20%</strong> (taux normal sur les honoraires et les frais refacturés).
-          </span>
+        {/* Régime de TVA du dossier */}
+        <div className="p-4 bg-slate-50/70 rounded-xl border border-slate-200/80 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+              <Shield className="w-4 h-4 text-[#0f3854] shrink-0" />
+              <span>Régime de TVA du dossier</span>
+            </div>
+            {isVatExempt && (
+              <span className="px-2 py-0.5 bg-sky-50 text-sky-800 border border-sky-200 rounded-md text-[11px] font-semibold">
+                Exonération UE active (0 %)
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setVatRate(STANDARD_VAT_RATE)}
+              className={`text-left p-3 rounded-xl border transition-colors cursor-pointer ${
+                !isVatExempt
+                  ? 'bg-white border-[#0f3854] ring-1 ring-[#0f3854]/30'
+                  : 'bg-white/60 border-slate-200 hover:bg-white'
+              }`}
+            >
+              <div className="text-xs font-bold text-slate-900">TVA 20 % (Standard France)</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Taux normal appliqué sur les honoraires et frais refacturés.
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setVatRate(0)}
+              className={`text-left p-3 rounded-xl border transition-colors cursor-pointer ${
+                isVatExempt
+                  ? 'bg-sky-50/70 border-[#0f3854] ring-1 ring-[#0f3854]/30'
+                  : 'bg-white/60 border-slate-200 hover:bg-white'
+              }`}
+            >
+              <div className="text-xs font-bold text-slate-900">
+                TVA 0 % — Exonération art. 262 ter I du CGI
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Clients UE intracommunautaires / export (ex. AXA Belgium). Mention légale ajoutée sur la facture Word.
+              </div>
+            </button>
+          </div>
         </div>
 
         {/* Action buttons */}
