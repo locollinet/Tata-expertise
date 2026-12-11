@@ -1244,6 +1244,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
           : VALENTINE_FOLDERS.livrables,
         fileName,
         data: blob,
+        nativeOnly: true,
       });
 
       showToast(archiveAsIssued ? `Word « ${fileName} » généré, téléchargé et archivé !` : `Word « ${fileName} » prêt et téléchargé !`);

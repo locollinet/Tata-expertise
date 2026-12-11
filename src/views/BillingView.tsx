@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Receipt, Check, Download, AlertCircle, X, CornerDownRight, ShieldCheck, Search, Edit3, Layers, ArrowRight, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
+import { Receipt, Check, Download, AlertCircle, AlertTriangle, X, CornerDownRight, ShieldCheck, Search, Edit3, Layers, ArrowRight, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
 import { Invoice, Mission } from '@shared/types.js';
-import { buildDefaultInvoiceCaseTitle } from '@shared/addressFormat.js';
+import { buildDefaultInvoiceCaseTitle, hasMissingPostalCode } from '@shared/addressFormat.js';
 import { isInvoiceOverdue4Months } from '@shared/invoiceUtils.js';
 import { api } from '../api.js';
 import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
@@ -1425,6 +1425,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   placeholder={"25 Quai Lamandé\n76600 LE HAVRE"}
                   className="w-full text-xs rounded-lg border-slate-300 bg-slate-50 focus:bg-white p-1.5 border text-slate-800 leading-snug"
                 />
+                {hasMissingPostalCode(prepClientAddress) && (
+                  <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-medium">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <span>Code postal ou ville manquant(e) dans l&apos;adresse destinataire</span>
+                  </div>
+                )}
               </div>
 
               <div>
