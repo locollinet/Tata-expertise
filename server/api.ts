@@ -794,6 +794,106 @@ function upsertClientDirectory(
   }
 }
 
+function isUsableBillingAddress(addr?: string | null): boolean {
+  const s = String(addr || '').trim();
+  if (!s) return false;
+  const low = s.toLowerCase();
+  if (low === '-' || low === 'n/a' || low === 'service sinistres') return false;
+  // Detect legacy synthetic fallback "<Client>\nService Sinistres" with no street or postal code
+  const lines = s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (
+    lines.length <= 2 &&
+    lines.some((l) => /^service\s+sinistres$/i.test(l)) &&
+    !/\d{4,5}/.test(s)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function normalizeClientLookupKey(name?: string | null): string {
+  return String(name || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function resolveClientBillingAddress(
+  clientName?: string | null,
+  preferredAddress?: string | null
+): string {
+  if (isUsableBillingAddress(preferredAddress)) {
+    return String(preferredAddress).trim();
+  }
+  const cleanName = String(clientName || '').trim();
+  if (!cleanName || cleanName.toLowerCase() === 'client' || cleanName === '-') {
+    return isUsableBillingAddress(preferredAddress) ? String(preferredAddress).trim() : '';
+  }
+
+  // 1. Exact case-insensitive match in client_directory
+  const dirExact = db
+    .prepare('SELECT billing_address FROM client_directory WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) ORDER BY updated_at DESC LIMIT 1')
+    .get(cleanName) as any;
+  if (dirExact && isUsableBillingAddress(dirExact.billing_address)) {
+    return String(dirExact.billing_address).trim();
+  }
+
+  // 2. Exact match in existing missions (most recently updated first)
+  const missionRows = db
+    .prepare(`
+      SELECT billing_address FROM missions
+      WHERE LOWER(TRIM(insurance_client)) = LOWER(TRIM(?))
+        AND billing_address IS NOT NULL AND TRIM(billing_address) != ''
+      ORDER BY updated_at DESC, reception_date DESC
+      LIMIT 10
+    `)
+    .all(cleanName) as any[];
+  for (const r of missionRows) {
+    if (isUsableBillingAddress(r.billing_address)) {
+      return String(r.billing_address).trim();
+    }
+  }
+
+  // 3. Exact match in historical invoices (most recent first)
+  const invRows = db
+    .prepare(`
+      SELECT client_address FROM invoices
+      WHERE LOWER(TRIM(client_name)) = LOWER(TRIM(?))
+        AND client_address IS NOT NULL AND TRIM(client_address) != ''
+      ORDER BY date DESC, updated_at DESC
+      LIMIT 10
+    `)
+    .all(cleanName) as any[];
+  for (const r of invRows) {
+    if (isUsableBillingAddress(r.client_address)) {
+      return String(r.client_address).trim();
+    }
+  }
+
+  // 4. Normalized fallback match (handles accent/punctuation/spacing differences like "AXA XL" vs "AXA-XL")
+  const normTarget = normalizeClientLookupKey(cleanName);
+  if (normTarget.length >= 3) {
+    const allDirs = db.prepare('SELECT name, billing_address FROM client_directory ORDER BY updated_at DESC').all() as any[];
+    for (const d of allDirs) {
+      if (normalizeClientLookupKey(d.name) === normTarget && isUsableBillingAddress(d.billing_address)) {
+        return String(d.billing_address).trim();
+      }
+    }
+    const allMissions = db
+      .prepare("SELECT insurance_client, billing_address FROM missions WHERE billing_address IS NOT NULL AND TRIM(billing_address) != '' ORDER BY updated_at DESC LIMIT 200")
+      .all() as any[];
+    for (const m of allMissions) {
+      if (normalizeClientLookupKey(m.insurance_client) === normTarget && isUsableBillingAddress(m.billing_address)) {
+        return String(m.billing_address).trim();
+      }
+    }
+  }
+
+  return '';
+}
+
 apiRouter.get('/clients', (_req, res) => {
   seedData();
   const byKey = new Map<string, {
@@ -1065,6 +1165,8 @@ apiRouter.post('/missions', (req, res) => {
   const nowIso = new Date().toISOString();
   const id = `m-${uuidv4().slice(0, 8)}`;
   try {
+    const resolvedNewBillingAddress = resolveClientBillingAddress(insurance_client, billing_address) || (billing_address ? String(billing_address).trim() : null);
+
     db.prepare(`
       INSERT INTO missions (
         id, code, title, case_reference, guarantee_type, status, insurance_client, client_contact,
@@ -1090,11 +1192,11 @@ apiRouter.post('/missions', (req, res) => {
       court_reference || null, judicial_expert || null, isJudicialFlag, co_signer || '', resolvedAssignedTo, incident_date || null, reception_date,
       description, preliminary_analysis || '', pv_dommages_date || '', JSON.stringify(defaultOps),
       current_step || '', next_action || '', next_deadline || null, billing_contact_name || null,
-      billing_address || null, custom_hourly_rate, custom_travel_rate, custom_km_rate, nowIso, nowIso
+      resolvedNewBillingAddress, custom_hourly_rate, custom_travel_rate, custom_km_rate, nowIso, nowIso
     );
 
     // Mémoriser le client et son adresse de facturation pour les prochaines fiches
-    upsertClientDirectory(insurance_client, billing_address, client_contact, insurer_company);
+    upsertClientDirectory(insurance_client, resolvedNewBillingAddress, client_contact, insurer_company);
 
     // Create default report draft
     db.prepare(`
@@ -1149,8 +1251,11 @@ apiRouter.get('/missions/:id', (req, res) => {
   }));
   const deadlines = db.prepare('SELECT * FROM mission_deadlines WHERE mission_id = ? ORDER BY due_date ASC, created_at ASC').all(mission.id);
 
+  const resolvedBillingAddress = resolveClientBillingAddress(mission.insurance_client, mission.billing_address);
+
   res.json({
     ...mission,
+    resolved_billing_address: resolvedBillingAddress,
     guarantee_type: mission.guarantee_type || 'RC',
     assigned_to: mission.assigned_to || 'Valentine',
     memo_notes: mission.memo_notes || '',
@@ -1252,7 +1357,15 @@ apiRouter.put('/missions/:id', (req, res) => {
     }
 
     const resolvedClient = m.insurance_client ?? existing.insurance_client;
-    const resolvedBillingAddr = m.billing_address !== undefined ? m.billing_address : existing.billing_address;
+    const clientChanged =
+      m.insurance_client !== undefined &&
+      String(m.insurance_client || '').trim().toLowerCase() !== String(existing.insurance_client || '').trim().toLowerCase();
+    const resolvedBillingAddr =
+      m.billing_address !== undefined
+        ? m.billing_address
+        : (!isUsableBillingAddress(existing.billing_address) || clientChanged)
+        ? (resolveClientBillingAddress(resolvedClient, clientChanged ? '' : existing.billing_address) || existing.billing_address)
+        : existing.billing_address;
     const resolvedClientContact = m.client_contact !== undefined ? m.client_contact : existing.client_contact;
     const resolvedInsurer = m.insurer_company !== undefined ? m.insurer_company : existing.insurer_company;
     const resolvedAssignedTo = m.assigned_to !== undefined
@@ -1517,9 +1630,81 @@ apiRouter.delete('/activities/:id', (req, res) => {
   res.json({ message: "Activité supprimée" });
 });
 
+// Répartir un pointage de temps sur 2 dossiers (ex: 50 % / 50 % lors d'un déplacement commun à 2 sinistres)
+apiRouter.post('/activities/:id/split', (req, res) => {
+  const act = db.prepare('SELECT * FROM activities WHERE id = ?').get(req.params.id) as any;
+  if (!act) return res.status(404).json({ error: "Activité introuvable" });
+  if (act.status === 'facture') return res.status(400).json({ error: "Impossible de répartir une activité déjà facturée" });
+  if (act.status === 'reserve') return res.status(400).json({ error: "Impossible de répartir un élément réservé dans un brouillon de facture." });
+
+  const { target_mission_id, keep_percent = 50 } = req.body || {};
+  if (!target_mission_id) return res.status(400).json({ error: "Veuillez sélectionner le second dossier." });
+  if (target_mission_id === act.mission_id) return res.status(400).json({ error: "Veuillez sélectionner un dossier différent du dossier actuel." });
+
+  const targetMission = db.prepare('SELECT id, code, custom_hourly_rate, custom_travel_rate FROM missions WHERE id = ?').get(target_mission_id) as any;
+  if (!targetMission) return res.status(404).json({ error: "Second dossier introuvable" });
+
+  const pct = Number(keep_percent);
+  if (!Number.isFinite(pct) || pct <= 0 || pct >= 100) {
+    return res.status(400).json({ error: "Le pourcentage de répartition doit être compris entre 1 % et 99 %." });
+  }
+  const secondPct = Math.round((100 - pct) * 100) / 100;
+
+  const origHours = Number(act.hours) || 0;
+  const h1 = Math.round(origHours * (pct / 100) * 100) / 100;
+  const h2 = Math.round((origHours - h1) * 100) / 100;
+  if (h1 <= 0 || h2 <= 0) {
+    return res.status(400).json({ error: "La durée est trop faible pour être répartie sur 2 dossiers." });
+  }
+
+  const rate1 = Number(act.hourly_rate) || 190;
+  const rate2 = act.category === 'deplacement'
+    ? Number(targetMission.custom_travel_rate || rate1 || 135)
+    : Number(targetMission.custom_hourly_rate || rate1 || 190);
+  const total1 = Math.round(h1 * rate1 * 100) / 100;
+  const total2 = Math.round(h2 * rate2 * 100) / 100;
+
+  const cleanBaseLabel = String(act.label || '').replace(/\s*\(quote-part\s+\d+(?:[.,]\d+)?\s*%\)\s*$/i, '').trim();
+  const label1 = `${cleanBaseLabel} (quote-part ${pct}%)`;
+  const label2 = `${cleanBaseLabel} (quote-part ${secondPct}%)`;
+  const newId = `act-${uuidv4().slice(0, 8)}`;
+
+  const splitTx = db.transaction(() => {
+    db.prepare(`
+      UPDATE activities SET hours = ?, total_ht = ?, label = ? WHERE id = ?
+    `).run(h1, total1, label1, act.id);
+
+    db.prepare(`
+      INSERT INTO activities (id, mission_id, mission_code, date, category, label, hours, hourly_rate, total_ht, billable, status, notes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'a_facturer', ?)
+    `).run(
+      newId,
+      targetMission.id,
+      targetMission.code,
+      act.date,
+      act.category,
+      label2,
+      h2,
+      rate2,
+      total2,
+      act.billable ?? 1,
+      act.notes || null
+    );
+  });
+
+  splitTx();
+  res.json({
+    original_id: act.id,
+    created_id: newId,
+    message: `Pointage réparti : ${h1} h sur ${act.mission_code} (${pct}%) et ${h2} h sur ${targetMission.code} (${secondPct}%).`,
+  });
+});
+
 // ---------------- EXPENSES / FRAIS ----------------
 const DEFAULT_EXPENSE_SUPPLIER: Record<string, string> = {
   train: 'SNCF Connect',
+  avion: 'Compagnie aérienne',
+  transport: 'Transport (SNCF / RATP / Aérien)',
   peage: 'Société d’Autoroutes',
   location_voiture: 'Loueur Véhicule',
   repas: 'Restaurant / Déplacement',
@@ -1530,8 +1715,131 @@ const DEFAULT_EXPENSE_SUPPLIER: Record<string, string> = {
   autre: 'Frais de mission',
 };
 
+const DEFAULT_EXPENSE_LABELS: Record<string, string> = {
+  km: 'Frais kilométriques',
+  train: 'Frais de déplacement (train)',
+  avion: 'Frais de déplacement (avion)',
+  transport: 'Frais de transport',
+  peage: 'Péage',
+  location_voiture: 'Voiture de location',
+  parking: 'Parking',
+  peage_parking: 'Parking / Péage',
+  taxi: 'Taxi',
+  repas: 'Repas',
+  hotel: 'Hôtel',
+  autre: 'Autre frais',
+};
+
+function syncExpenseAccountingEntry(params: {
+  expenseId: string;
+  missionCode: string;
+  date: string;
+  category: string;
+  label: string;
+  billedHt: number;
+  vatRate: number;
+  vatAmount: number;
+  billedTtc: number;
+  actualCostTtc: number | null;
+  sncfDiscountApplied: boolean;
+  receiptFilename: string | null;
+  receiptOriginalName: string | null;
+  isRefacturable: boolean;
+}) {
+  if (params.category === 'km') {
+    db.prepare('DELETE FROM accounting_entries WHERE id = ?').run(`acc-${params.expenseId}`);
+    return;
+  }
+
+  const month = String(params.date).slice(0, 7);
+  const party = DEFAULT_EXPENSE_SUPPLIER[params.category] || 'Frais déplacement mission';
+
+  let accHt = params.billedHt;
+  let accVat = params.vatAmount;
+  let accTtc = params.billedTtc;
+  let comment = `Frais dossier ${params.missionCode}${params.isRefacturable ? ' (Refacturable client)' : ' (Non refacturable)'}`;
+
+  if (params.sncfDiscountApplied && params.actualCostTtc !== null && params.actualCostTtc > 0) {
+    accTtc = Math.round(params.actualCostTtc * 100) / 100;
+    accHt = Math.round((accTtc / (1 + params.vatRate)) * 100) / 100;
+    accVat = Math.round((accTtc - accHt) * 100) / 100;
+    comment = `Frais dossier ${params.missionCode} — Payé ${accTtc.toFixed(2).replace('.', ',')} € (carte SNCF -30 %, refacturé ${params.billedHt.toFixed(2).replace('.', ',')} € HT)`;
+  }
+
+  db.prepare(`
+    INSERT OR REPLACE INTO accounting_entries (
+      id, month, type, piece_number, date, invoice_number, mission_code, object, party,
+      amount_ht, vat_rate, vat_amount, amount_ttc, frequency, recurring_expense_id,
+      receipt_filename, receipt_original_name, comment
+    ) VALUES (?, ?, 'depense', NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'ponctuel', NULL, ?, ?, ?)
+  `).run(
+    `acc-${params.expenseId}`,
+    month,
+    params.date,
+    params.missionCode,
+    params.label,
+    party,
+    accHt,
+    params.vatRate,
+    accVat,
+    accTtc,
+    params.receiptFilename,
+    params.receiptOriginalName,
+    comment
+  );
+}
+
+apiRouter.get('/expenses', (req, res) => {
+  const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+  const missionFilter = typeof req.query.mission_id === 'string' ? req.query.mission_id.trim() : '';
+  const whereParts: string[] = [];
+  const params: any[] = [];
+  if (statusFilter && statusFilter !== 'all') {
+    whereParts.push('e.status = ?');
+    params.push(statusFilter);
+  }
+  if (missionFilter) {
+    whereParts.push('e.mission_id = ?');
+    params.push(missionFilter);
+  }
+  const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+  const sql = `
+    SELECT e.*,
+           m.title as mission_title,
+           m.insurance_client,
+           m.insured_party,
+           m.status as mission_status,
+           inv.invoice_number as invoice_number,
+           inv.status as invoice_status
+    FROM expenses e
+    LEFT JOIN missions m ON e.mission_id = m.id
+    LEFT JOIN invoices inv ON e.invoice_id = inv.id
+    ${whereClause}
+    ORDER BY e.date DESC, e.created_at DESC, e.id DESC
+  `;
+  const rows = db.prepare(sql).all(...params) as any[];
+  res.json(
+    rows.map((r) => ({
+      ...r,
+      is_refacturable: Boolean(r.is_refacturable),
+      sncf_discount_applied: Boolean(r.sncf_discount_applied),
+    }))
+  );
+});
+
 apiRouter.post('/expenses', upload.single('receipt'), (req, res) => {
-  const { mission_id, date, category, label, quantity = 1, unit_price, vat_rate: customVatRate, is_refacturable = true } = req.body;
+  const {
+    mission_id,
+    date,
+    category,
+    label,
+    quantity = 1,
+    unit_price,
+    vat_rate: customVatRate,
+    is_refacturable = true,
+    actual_cost_ttc,
+    sncf_discount_applied = false,
+  } = req.body;
   if (!mission_id || !date || unit_price === undefined) {
     return res.status(400).json({ error: "Mission, date et prix unitaire requis" });
   }
@@ -1539,19 +1847,7 @@ apiRouter.post('/expenses', upload.single('receipt'), (req, res) => {
   const mission = db.prepare('SELECT code FROM missions WHERE id = ?').get(mission_id) as any;
   if (!mission) return res.status(404).json({ error: "Mission introuvable" });
 
-  const defaultExpenseLabels: Record<string, string> = {
-    km: 'Frais kilométriques',
-    train: 'Frais de déplacement (train)',
-    peage: 'Péage',
-    location_voiture: 'Voiture de location',
-    parking: 'Parking',
-    peage_parking: 'Parking / Péage',
-    taxi: 'Taxi',
-    repas: 'Repas',
-    hotel: 'Hôtel',
-    autre: 'Autre frais',
-  };
-  const resolvedLabel = (label && String(label).trim()) || defaultExpenseLabels[category] || 'Frais de déplacement';
+  const resolvedLabel = (label && String(label).trim()) || DEFAULT_EXPENSE_LABELS[category] || 'Frais de déplacement';
 
   const qty = Number(quantity);
   const up = Number(unit_price);
@@ -1559,6 +1855,11 @@ apiRouter.post('/expenses', upload.single('receipt'), (req, res) => {
   const vat_rate = customVatRate !== undefined ? Number(customVatRate) : 0.20;
   const vat_amount = Math.round(total_ht * vat_rate * 100) / 100;
   const total_ttc = Math.round((total_ht + vat_amount) * 100) / 100;
+  const sncfApplied = sncf_discount_applied === true || sncf_discount_applied === 'true' || sncf_discount_applied === 1 || sncf_discount_applied === '1';
+  const parsedActualCost =
+    actual_cost_ttc !== undefined && actual_cost_ttc !== null && actual_cost_ttc !== '' && Number.isFinite(Number(actual_cost_ttc)) && Number(actual_cost_ttc) > 0
+      ? Math.round(Number(actual_cost_ttc) * 100) / 100
+      : null;
 
   const id = `exp-${uuidv4().slice(0, 8)}`;
   const receipt_filename = req.file ? req.file.filename : null;
@@ -1566,38 +1867,37 @@ apiRouter.post('/expenses', upload.single('receipt'), (req, res) => {
   const refact = is_refacturable === false || is_refacturable === 'false' || is_refacturable === 0 ? 0 : 1;
 
   db.prepare(`
-    INSERT INTO expenses (id, mission_id, mission_code, date, category, label, quantity, unit_price, total_ht, vat_rate, vat_amount, total_ttc, receipt_filename, receipt_original_name, status, is_refacturable)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'a_facturer', ?)
-  `).run(id, mission_id, mission.code, date, category, resolvedLabel, qty, up, total_ht, vat_rate, vat_amount, total_ttc, receipt_filename, receipt_original_name, refact);
+    INSERT INTO expenses (
+      id, mission_id, mission_code, date, category, label, quantity, unit_price,
+      total_ht, vat_rate, vat_amount, total_ttc, actual_cost_ttc, sncf_discount_applied,
+      receipt_filename, receipt_original_name, status, is_refacturable
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'a_facturer', ?)
+  `).run(
+    id, mission_id, mission.code, date, category, resolvedLabel, qty, up,
+    total_ht, vat_rate, vat_amount, total_ttc, parsedActualCost, sncfApplied ? 1 : 0,
+    receipt_filename, receipt_original_name, refact
+  );
 
   // Sync real disbursement expenses (excluding kilometric allowance 'km') into accounting_entries
-  if (category !== 'km') {
-    const month = String(date).slice(0, 7);
-    const party = DEFAULT_EXPENSE_SUPPLIER[category] || 'Frais déplacement mission';
-    db.prepare(`
-      INSERT OR REPLACE INTO accounting_entries (
-        id, month, type, piece_number, date, invoice_number, mission_code, object, party,
-        amount_ht, vat_rate, vat_amount, amount_ttc, frequency, recurring_expense_id,
-        receipt_filename, receipt_original_name, comment
-      ) VALUES (?, ?, 'depense', NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'ponctuel', NULL, ?, ?, ?)
-    `).run(
-      `acc-${id}`,
-      month,
-      date,
-      mission.code,
-      resolvedLabel,
-      party,
-      total_ht,
-      vat_rate,
-      vat_amount,
-      total_ttc,
-      receipt_filename,
-      receipt_original_name,
-      `Frais dossier ${mission.code}${refact ? ' (Refacturable client)' : ' (Non refacturable)'}`
-    );
-  }
+  syncExpenseAccountingEntry({
+    expenseId: id,
+    missionCode: mission.code,
+    date,
+    category,
+    label: resolvedLabel,
+    billedHt: total_ht,
+    vatRate: vat_rate,
+    vatAmount: vat_amount,
+    billedTtc: total_ttc,
+    actualCostTtc: parsedActualCost,
+    sncfDiscountApplied: sncfApplied,
+    receiptFilename: receipt_filename,
+    receiptOriginalName: receipt_original_name,
+    isRefacturable: Boolean(refact),
+  });
 
-  res.json({ id, total_ht, vat_amount, total_ttc, receipt_filename, receipt_original_name, message: "Frais enregistré dans le dossier et synchronisé en comptabilité" });
+  res.json({ id, total_ht, vat_amount, total_ttc, actual_cost_ttc: parsedActualCost, sncf_discount_applied: sncfApplied, receipt_filename, receipt_original_name, message: "Frais enregistré dans le dossier et synchronisé en comptabilité" });
 });
 
 apiRouter.put('/expenses/:id', (req, res) => {
@@ -1606,50 +1906,189 @@ apiRouter.put('/expenses/:id', (req, res) => {
   if (exp.status === 'facture') return res.status(400).json({ error: "Impossible de modifier un frais déjà facturé" });
   if (exp.status === 'reserve') return res.status(400).json({ error: "Impossible de modifier un élément réservé dans un brouillon de facture. Annulez d'abord le brouillon." });
 
+  let targetMissionId = exp.mission_id;
+  let targetMissionCode = exp.mission_code;
+  if (req.body.mission_id && req.body.mission_id !== exp.mission_id) {
+    const targetMission = db.prepare('SELECT id, code FROM missions WHERE id = ?').get(req.body.mission_id) as any;
+    if (!targetMission) return res.status(404).json({ error: "Dossier cible introuvable" });
+    targetMissionId = targetMission.id;
+    targetMissionCode = targetMission.code;
+  }
+
   const qty = req.body.quantity !== undefined ? Number(req.body.quantity) : Number(exp.quantity);
   const up = req.body.unit_price !== undefined ? Number(req.body.unit_price) : Number(exp.unit_price);
-  const label = req.body.label !== undefined ? String(req.body.label).trim() : exp.label;
-  const date = req.body.date !== undefined ? String(req.body.date) : exp.date;
   const category = req.body.category !== undefined ? String(req.body.category) : exp.category;
+  const label = req.body.label !== undefined
+    ? (String(req.body.label).trim() || DEFAULT_EXPENSE_LABELS[category] || exp.label)
+    : exp.label;
+  const date = req.body.date !== undefined ? String(req.body.date) : exp.date;
   const vat_rate = req.body.vat_rate !== undefined ? Number(req.body.vat_rate) : Number(exp.vat_rate ?? 0.20);
+  const refact = req.body.is_refacturable !== undefined
+    ? (req.body.is_refacturable === false || req.body.is_refacturable === 'false' || req.body.is_refacturable === 0 ? 0 : 1)
+    : (exp.is_refacturable ?? 1);
+  const sncfApplied = req.body.sncf_discount_applied !== undefined
+    ? (req.body.sncf_discount_applied === true || req.body.sncf_discount_applied === 'true' || req.body.sncf_discount_applied === 1 || req.body.sncf_discount_applied === '1')
+    : Boolean(exp.sncf_discount_applied);
+  const parsedActualCost = req.body.actual_cost_ttc !== undefined
+    ? (req.body.actual_cost_ttc !== null && req.body.actual_cost_ttc !== '' && Number.isFinite(Number(req.body.actual_cost_ttc)) && Number(req.body.actual_cost_ttc) > 0
+        ? Math.round(Number(req.body.actual_cost_ttc) * 100) / 100
+        : null)
+    : (exp.actual_cost_ttc !== undefined && exp.actual_cost_ttc !== null ? Number(exp.actual_cost_ttc) : null);
+
   const total_ht = Math.round(qty * up * 100) / 100;
   const vat_amount = Math.round(total_ht * vat_rate * 100) / 100;
   const total_ttc = Math.round((total_ht + vat_amount) * 100) / 100;
 
   db.prepare(`
-    UPDATE expenses SET date = ?, category = ?, label = ?, quantity = ?, unit_price = ?, total_ht = ?, vat_rate = ?, vat_amount = ?, total_ttc = ?
+    UPDATE expenses
+    SET mission_id = ?, mission_code = ?, date = ?, category = ?, label = ?, quantity = ?, unit_price = ?,
+        total_ht = ?, vat_rate = ?, vat_amount = ?, total_ttc = ?, actual_cost_ttc = ?, sncf_discount_applied = ?, is_refacturable = ?
     WHERE id = ?
-  `).run(date, category, label, qty, up, total_ht, vat_rate, vat_amount, total_ttc, req.params.id);
+  `).run(
+    targetMissionId, targetMissionCode, date, category, label, qty, up,
+    total_ht, vat_rate, vat_amount, total_ttc, parsedActualCost, sncfApplied ? 1 : 0, refact, req.params.id
+  );
 
-  if (category === 'km') {
-    db.prepare('DELETE FROM accounting_entries WHERE id = ?').run(`acc-${req.params.id}`);
+  syncExpenseAccountingEntry({
+    expenseId: req.params.id,
+    missionCode: targetMissionCode,
+    date,
+    category,
+    label,
+    billedHt: total_ht,
+    vatRate: vat_rate,
+    vatAmount: vat_amount,
+    billedTtc: total_ttc,
+    actualCostTtc: parsedActualCost,
+    sncfDiscountApplied: sncfApplied,
+    receiptFilename: exp.receipt_filename || null,
+    receiptOriginalName: exp.receipt_original_name || null,
+    isRefacturable: Boolean(refact),
+  });
+
+  res.json({ id: req.params.id, mission_id: targetMissionId, mission_code: targetMissionCode, total_ht, total_ttc, message: "Frais mis à jour" });
+});
+
+// Répartir un frais sur 2 dossiers (ex: 50 % / 50 % lors d'un déplacement commun à 2 sinistres)
+apiRouter.post('/expenses/:id/split', (req, res) => {
+  const exp = db.prepare('SELECT * FROM expenses WHERE id = ?').get(req.params.id) as any;
+  if (!exp) return res.status(404).json({ error: "Frais introuvable" });
+  if (exp.status === 'facture') return res.status(400).json({ error: "Impossible de répartir un frais déjà facturé" });
+  if (exp.status === 'reserve') return res.status(400).json({ error: "Impossible de répartir un élément réservé dans un brouillon de facture." });
+
+  const { target_mission_id, keep_percent = 50 } = req.body || {};
+  if (!target_mission_id) return res.status(400).json({ error: "Veuillez sélectionner le second dossier." });
+  if (target_mission_id === exp.mission_id) return res.status(400).json({ error: "Veuillez sélectionner un dossier différent du dossier actuel." });
+
+  const targetMission = db.prepare('SELECT id, code FROM missions WHERE id = ?').get(target_mission_id) as any;
+  if (!targetMission) return res.status(404).json({ error: "Second dossier introuvable" });
+
+  const pct = Number(keep_percent);
+  if (!Number.isFinite(pct) || pct <= 0 || pct >= 100) {
+    return res.status(400).json({ error: "Le pourcentage de répartition doit être compris entre 1 % et 99 %." });
+  }
+  const secondPct = Math.round((100 - pct) * 100) / 100;
+
+  const origQty = Number(exp.quantity) || 1;
+  const origUp = Number(exp.unit_price) || 0;
+  const vatRate = Number(exp.vat_rate ?? 0);
+
+  let qty1 = origQty;
+  let qty2 = origQty;
+  let up1 = origUp;
+  let up2 = origUp;
+
+  if (exp.category === 'km' || origQty > 1) {
+    qty1 = Math.round(origQty * (pct / 100) * 100) / 100;
+    qty2 = Math.round((origQty - qty1) * 100) / 100;
   } else {
-    const month = String(date).slice(0, 7);
-    const party = DEFAULT_EXPENSE_SUPPLIER[category] || 'Frais déplacement mission';
-    db.prepare(`
-      INSERT OR REPLACE INTO accounting_entries (
-        id, month, type, piece_number, date, invoice_number, mission_code, object, party,
-        amount_ht, vat_rate, vat_amount, amount_ttc, frequency, recurring_expense_id,
-        receipt_filename, receipt_original_name, comment
-      ) VALUES (?, ?, 'depense', NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'ponctuel', NULL, ?, ?, ?)
-    `).run(
-      `acc-${req.params.id}`,
-      month,
-      date,
-      exp.mission_code,
-      label,
-      party,
-      total_ht,
-      vat_rate,
-      vat_amount,
-      total_ttc,
-      exp.receipt_filename,
-      exp.receipt_original_name,
-      `Frais dossier ${exp.mission_code}`
-    );
+    qty1 = 1;
+    qty2 = 1;
+    up1 = Math.round(origUp * (pct / 100) * 100) / 100;
+    up2 = Math.round((origUp - up1) * 100) / 100;
   }
 
-  res.json({ id: req.params.id, total_ht, total_ttc, message: "Frais mis à jour" });
+  const ht1 = Math.round(qty1 * up1 * 100) / 100;
+  const vat1 = Math.round(ht1 * vatRate * 100) / 100;
+  const ttc1 = Math.round((ht1 + vat1) * 100) / 100;
+
+  const ht2 = Math.round(qty2 * up2 * 100) / 100;
+  const vat2 = Math.round(ht2 * vatRate * 100) / 100;
+  const ttc2 = Math.round((ht2 + vat2) * 100) / 100;
+
+  const sncfApplied = Boolean(exp.sncf_discount_applied);
+  const origActual = exp.actual_cost_ttc !== null && exp.actual_cost_ttc !== undefined && Number(exp.actual_cost_ttc) > 0
+    ? Number(exp.actual_cost_ttc)
+    : null;
+  const actual1 = origActual !== null ? Math.round(origActual * (pct / 100) * 100) / 100 : null;
+  const actual2 = origActual !== null && actual1 !== null ? Math.round((origActual - actual1) * 100) / 100 : null;
+
+  const cleanBaseLabel = String(exp.label || '').replace(/\s*\(quote-part\s+\d+(?:[.,]\d+)?\s*%\)\s*$/i, '').trim();
+  const label1 = `${cleanBaseLabel} (quote-part ${pct}%)`;
+  const label2 = `${cleanBaseLabel} (quote-part ${secondPct}%)`;
+  const newId = `exp-${uuidv4().slice(0, 8)}`;
+
+  const splitTx = db.transaction(() => {
+    db.prepare(`
+      UPDATE expenses
+      SET label = ?, quantity = ?, unit_price = ?, total_ht = ?, vat_amount = ?, total_ttc = ?, actual_cost_ttc = ?
+      WHERE id = ?
+    `).run(label1, qty1, up1, ht1, vat1, ttc1, actual1, exp.id);
+
+    db.prepare(`
+      INSERT INTO expenses (
+        id, mission_id, mission_code, date, category, label, quantity, unit_price,
+        total_ht, vat_rate, vat_amount, total_ttc, actual_cost_ttc, sncf_discount_applied,
+        receipt_filename, receipt_original_name, status, is_refacturable
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'a_facturer', ?)
+    `).run(
+      newId, targetMission.id, targetMission.code, exp.date, exp.category, label2, qty2, up2,
+      ht2, vatRate, vat2, ttc2, actual2, sncfApplied ? 1 : 0,
+      exp.receipt_filename || null, exp.receipt_original_name || null, exp.is_refacturable ?? 1
+    );
+
+    syncExpenseAccountingEntry({
+      expenseId: exp.id,
+      missionCode: exp.mission_code,
+      date: exp.date,
+      category: exp.category,
+      label: label1,
+      billedHt: ht1,
+      vatRate,
+      vatAmount: vat1,
+      billedTtc: ttc1,
+      actualCostTtc: actual1,
+      sncfDiscountApplied: sncfApplied,
+      receiptFilename: exp.receipt_filename || null,
+      receiptOriginalName: exp.receipt_original_name || null,
+      isRefacturable: Boolean(exp.is_refacturable ?? 1),
+    });
+
+    syncExpenseAccountingEntry({
+      expenseId: newId,
+      missionCode: targetMission.code,
+      date: exp.date,
+      category: exp.category,
+      label: label2,
+      billedHt: ht2,
+      vatRate,
+      vatAmount: vat2,
+      billedTtc: ttc2,
+      actualCostTtc: actual2,
+      sncfDiscountApplied: sncfApplied,
+      receiptFilename: exp.receipt_filename || null,
+      receiptOriginalName: exp.receipt_original_name || null,
+      isRefacturable: Boolean(exp.is_refacturable ?? 1),
+    });
+  });
+
+  splitTx();
+  res.json({
+    original_id: exp.id,
+    created_id: newId,
+    message: `Frais réparti : ${ht1.toFixed(2).replace('.', ',')} € HT sur ${exp.mission_code} (${pct}%) et ${ht2.toFixed(2).replace('.', ',')} € HT sur ${targetMission.code} (${secondPct}%).`,
+  });
 });
 
 apiRouter.delete('/expenses/:id', (req, res) => {
@@ -1658,13 +2097,20 @@ apiRouter.delete('/expenses/:id', (req, res) => {
   if (exp.status === 'facture') return res.status(400).json({ error: "Impossible de supprimer un frais déjà facturé" });
   if (exp.status === 'reserve') return res.status(400).json({ error: "Impossible de supprimer un élément réservé dans un brouillon de facture. Annulez d'abord le brouillon." });
 
-  if (exp.receipt_filename) {
-    const fPath = path.resolve(uploadsDir, path.basename(exp.receipt_filename));
-    if (fs.existsSync(fPath)) fs.unlinkSync(fPath);
-  }
   db.prepare('DELETE FROM expenses WHERE id = ?').run(req.params.id);
   db.prepare('DELETE FROM accounting_entries WHERE id = ?').run(`acc-${req.params.id}`);
-  res.json({ message: "Frais supprimé", receipt_filename: exp.receipt_filename || null });
+
+  let receiptStillUsed = false;
+  if (exp.receipt_filename) {
+    const otherExp = db.prepare('SELECT COUNT(*) as c FROM expenses WHERE receipt_filename = ?').get(exp.receipt_filename) as { c: number };
+    const otherAcc = db.prepare('SELECT COUNT(*) as c FROM accounting_entries WHERE receipt_filename = ?').get(exp.receipt_filename) as { c: number };
+    receiptStillUsed = (otherExp?.c || 0) > 0 || (otherAcc?.c || 0) > 0;
+    if (!receiptStillUsed) {
+      const fPath = path.resolve(uploadsDir, path.basename(exp.receipt_filename));
+      if (fs.existsSync(fPath)) fs.unlinkSync(fPath);
+    }
+  }
+  res.json({ message: "Frais supprimé", receipt_filename: exp.receipt_filename || null, receipt_still_used: receiptStillUsed });
 });
 
 apiRouter.post('/expenses/:id/receipt', upload.single('receipt'), (req, res) => {
@@ -1858,13 +2304,23 @@ function buildProformaInvoiceObject(body: any): Invoice {
   const year = dateStr.slice(0, 4) || String(new Date().getFullYear());
   const missionCode = String(body?.our_ref || body?.mission_code || '').trim();
 
+  const proformaClientName = String(body?.client_name || '').trim() || 'Client';
+  let proformaMissionAddr = '';
+  if (body?.mission_id) {
+    const mRow = db.prepare('SELECT billing_address FROM missions WHERE id = ?').get(String(body.mission_id)) as any;
+    proformaMissionAddr = mRow?.billing_address || '';
+  }
+  const resolvedProformaAddress =
+    resolveClientBillingAddress(proformaClientName, String(body?.client_address || '').trim() || proformaMissionAddr) ||
+    String(body?.client_address || '').trim();
+
   return {
     id: 'proforma',
     invoice_number: `${year}-PROFORMA`,
     mission_id: String(body?.mission_id || ''),
     mission_code: missionCode,
-    client_name: String(body?.client_name || '').trim() || 'Client',
-    client_address: String(body?.client_address || '').trim(),
+    client_name: proformaClientName,
+    client_address: resolvedProformaAddress,
     subject: String(body?.subject || "Mission d'expertise").trim(),
     case_title: String(body?.case_title || '').trim(),
     client_ref: String(body?.client_ref || '').trim(),
@@ -2081,8 +2537,10 @@ apiRouter.post('/invoices/prepare', (req, res) => {
         totalHT += sumHT;
       };
 
-      // 6. Frais de déplacement (train)
+      // 6. Frais de déplacement (train, avion, transports)
       addExpenseGroup(['train'], 'Frais de déplacement (train)');
+      addExpenseGroup(['avion'], 'Frais de déplacement (avion)');
+      addExpenseGroup(['transport'], 'Frais de transport');
 
       // 7. Frais kilométriques
       const kmExps = selectedExps.filter(e => e.category === 'km');
@@ -2187,18 +2645,22 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     const resolvedCaseTitle = (case_title !== undefined && String(case_title).trim())
       ? String(case_title).trim()
       : buildDefaultInvoiceCaseTitle(mission);
-    const resolvedInvAddress = (client_address !== undefined && String(client_address).trim())
-      ? String(client_address).trim()
-      : (mission.billing_address || `${resolvedInvClient}\nService Sinistres`);
+    const explicitAddress = client_address !== undefined && String(client_address).trim() ? String(client_address).trim() : '';
+    const resolvedInvAddress =
+      resolveClientBillingAddress(resolvedInvClient, explicitAddress || mission.billing_address) ||
+      explicitAddress ||
+      (mission.billing_address && String(mission.billing_address).trim() !== '-' ? String(mission.billing_address).trim() : '');
     const initialStatus = emit_immediately ? 'emis' : 'brouillon';
     const itemTargetStatus = emit_immediately ? 'facture' : 'reserve';
 
-    // Si l'adresse de facturation a été renseignée ou corrigée lors de la préparation, on la mémorise aussi sur le dossier
-    if (client_address !== undefined && String(client_address).trim()) {
-      db.prepare("UPDATE missions SET billing_address = ?, updated_at = datetime('now') WHERE id = ?").run(
-        resolvedInvAddress,
-        mission.id
-      );
+    // Si l'adresse de facturation a été renseignée ou retrouvée depuis le carnet client, on la mémorise aussi sur le dossier
+    if (isUsableBillingAddress(resolvedInvAddress)) {
+      if (explicitAddress || !isUsableBillingAddress(mission.billing_address)) {
+        db.prepare("UPDATE missions SET billing_address = ?, updated_at = datetime('now') WHERE id = ?").run(
+          resolvedInvAddress,
+          mission.id
+        );
+      }
       upsertClientDirectory(resolvedInvClient, resolvedInvAddress, mission.client_contact || '', mission.insurer_company || '');
     }
 
@@ -2833,8 +3295,17 @@ apiRouter.get('/invoices/:id/docx', async (req, res) => {
   const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as any;
   if (!inv) return res.status(404).json({ error: "Facture non trouvée" });
 
+  let effectiveAddress = inv.client_address || '';
+  if (!isUsableBillingAddress(effectiveAddress)) {
+    const mRow = inv.mission_id
+      ? (db.prepare('SELECT billing_address FROM missions WHERE id = ?').get(inv.mission_id) as any)
+      : null;
+    const recovered = resolveClientBillingAddress(inv.client_name, mRow?.billing_address);
+    if (recovered) effectiveAddress = recovered;
+  }
+
   const lines = db.prepare('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY order_index ASC').all(inv.id) as any[];
-  const invoiceData: Invoice = { ...inv, lines };
+  const invoiceData: Invoice = { ...inv, client_address: effectiveAddress, lines };
 
   try {
     const docxBuffer = await generateInvoiceDocx(invoiceData);
@@ -2852,8 +3323,17 @@ apiRouter.get('/invoices/:id/pdf', async (req, res) => {
   const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as any;
   if (!inv) return res.status(404).json({ error: "Facture non trouvée" });
 
+  let effectiveAddress = inv.client_address || '';
+  if (!isUsableBillingAddress(effectiveAddress)) {
+    const mRow = inv.mission_id
+      ? (db.prepare('SELECT billing_address FROM missions WHERE id = ?').get(inv.mission_id) as any)
+      : null;
+    const recovered = resolveClientBillingAddress(inv.client_name, mRow?.billing_address);
+    if (recovered) effectiveAddress = recovered;
+  }
+
   const lines = db.prepare('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY order_index ASC').all(inv.id) as any[];
-  const invoiceData: Invoice = { ...inv, lines };
+  const invoiceData: Invoice = { ...inv, client_address: effectiveAddress, lines };
 
   try {
     const pdfBuffer = await generateInvoicePdf(invoiceData);
@@ -4217,8 +4697,12 @@ apiRouter.post('/compta/entries', upload.single('receipt'), (req, res) => {
       const existingExp = db.prepare('SELECT id FROM expenses WHERE mission_id = ? AND date = ? AND ABS(total_ht - ?) < 0.01').get(missionRow.id, date, ht);
       if (!existingExp) {
         const expId = `exp-${id.replace(/^acc-/, '')}`;
-        const inferredCat = /sncf|train|tgv/i.test(`${object} ${party}`)
+        const inferredCat = /sncf|train|tgv|eurostar|thalys/i.test(`${object} ${party}`)
           ? 'train'
+          : /avion|air france|easyjet|transavia|lufthansa|vol\b|a[eé]rien/i.test(`${object} ${party}`)
+          ? 'avion'
+          : /m[eé]tro|tram|ratp|tcl|rer|bus|navette|transport/i.test(`${object} ${party}`)
+          ? 'transport'
           : /h[oô]tel/i.test(`${object} ${party}`)
           ? 'hotel'
           : /repas|restau/i.test(`${object} ${party}`)
@@ -6433,7 +6917,7 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
       "summary": "Résumé court de cette ligne",
       "payload": {
         "date": "YYYY-MM-DD",
-        "category": "etude_documents" | "expertise" | "redaction" | "reunion_assureurs" | "reunion_assure" | "deplacement" | "visio" | "train" | "hotel" | "repas" | "peage" | "parking" | "taxi" | "location_voiture" | "km" | "autre",
+        "category": "etude_documents" | "expertise" | "redaction" | "reunion_assureurs" | "reunion_assure" | "deplacement" | "visio" | "train" | "avion" | "transport" | "hotel" | "repas" | "peage" | "parking" | "taxi" | "location_voiture" | "km" | "autre",
         "label": "Libellé court et clair",
         "hours": 1.5,
         "supplier": "",
@@ -6839,12 +7323,22 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
             },
           }];
         } else {
-          let category: 'train' | 'hotel' | 'repas' | 'peage' | 'parking' | 'taxi' | 'location_voiture' | 'autre' = 'train';
+          let category: 'train' | 'avion' | 'transport' | 'hotel' | 'repas' | 'peage' | 'parking' | 'taxi' | 'location_voiture' | 'autre' = 'train';
           let vat_rate = 0;
           let label = "Frais de déplacement (train)";
           let supplier = "SNCF Connect";
 
-          if (lower.includes('hotel') || lower.includes('hôtel') || lower.includes('ibis') || lower.includes('novotel') || lower.includes('nuit')) {
+          if (lower.includes('avion') || lower.includes('air france') || lower.includes('easyjet') || lower.includes('transavia') || lower.includes('vol ')) {
+            category = 'avion';
+            vat_rate = 0;
+            label = "Frais de déplacement (avion)";
+            supplier = "Compagnie aérienne";
+          } else if (lower.includes('metro') || lower.includes('métro') || lower.includes('tram') || lower.includes('ratp') || lower.includes('rer') || lower.includes('transport')) {
+            category = 'transport';
+            vat_rate = 0;
+            label = "Frais de transport";
+            supplier = "Transport (SNCF / RATP / Aérien)";
+          } else if (lower.includes('hotel') || lower.includes('hôtel') || lower.includes('ibis') || lower.includes('novotel') || lower.includes('nuit')) {
             category = 'hotel';
             vat_rate = 0.10;
             label = "Hôtel";
@@ -7163,53 +7657,51 @@ apiRouter.post('/assistant/commit-action', (req, res) => {
         : (Number(payload.unit_price) > 0
           ? Number(payload.unit_price)
           : Math.round((amount_ht / qty) * 100) / 100);
-      const vat_rate = category === 'km'
-        ? 0
+      const vat_rate = category === 'km' || category === 'train' || category === 'avion' || category === 'transport'
+        ? (typeof payload.vat_rate === 'number' ? payload.vat_rate : 0)
         : (typeof payload.vat_rate === 'number' ? payload.vat_rate : (category === 'repas' || category === 'hotel' ? 0.10 : 0.20));
       const vat_amount = payload.vat_amount !== undefined
         ? Math.round(Number(payload.vat_amount) * 100) / 100
         : Math.round(amount_ht * vat_rate * 100) / 100;
       const total_ttc = Math.round((amount_ht + vat_amount) * 100) / 100;
+      const sncfApplied = Boolean(payload.sncf_discount_applied);
+      const parsedActualCost =
+        payload.actual_cost_ttc !== undefined && payload.actual_cost_ttc !== null && Number(payload.actual_cost_ttc) > 0
+          ? Math.round(Number(payload.actual_cost_ttc) * 100) / 100
+          : null;
       const id = `exp-${uuidv4().slice(0, 8)}`;
 
       db.prepare(`
         INSERT INTO expenses (
           id, mission_id, mission_code, date, category, label,
           quantity, unit_price, total_ht, vat_rate, vat_amount, total_ttc,
+          actual_cost_ttc, sncf_discount_applied,
           receipt_filename, receipt_original_name, status, is_refacturable
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'a_facturer', 1)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'a_facturer', 1)
       `).run(
         id, mission.id, mission.code, date, category, label,
         qty, unit_price, amount_ht, vat_rate, vat_amount, total_ttc,
+        parsedActualCost, sncfApplied ? 1 : 0,
         filename || null, original_name || null
       );
 
-      if (category !== 'km') {
-        const month = String(date).slice(0, 7);
-        const party = payload.supplier || DEFAULT_EXPENSE_SUPPLIER[category] || 'Frais déplacement mission';
-        db.prepare(`
-          INSERT OR REPLACE INTO accounting_entries (
-            id, month, type, piece_number, date, invoice_number, mission_code, object, party,
-            amount_ht, vat_rate, vat_amount, amount_ttc, frequency, recurring_expense_id,
-            receipt_filename, receipt_original_name, comment
-          ) VALUES (?, ?, 'depense', NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'ponctuel', NULL, ?, ?, ?)
-        `).run(
-          `acc-${id}`,
-          month,
-          date,
-          mission.code,
-          label,
-          party,
-          amount_ht,
-          vat_rate,
-          vat_amount,
-          total_ttc,
-          filename || null,
-          original_name || null,
-          `Frais dossier ${mission.code} (Refacturable client)`
-        );
-      }
+      syncExpenseAccountingEntry({
+        expenseId: id,
+        missionCode: mission.code,
+        date,
+        category,
+        label,
+        billedHt: amount_ht,
+        vatRate: vat_rate,
+        vatAmount: vat_amount,
+        billedTtc: total_ttc,
+        actualCostTtc: parsedActualCost,
+        sncfDiscountApplied: sncfApplied,
+        receiptFilename: filename || null,
+        receiptOriginalName: original_name || null,
+        isRefacturable: true,
+      });
 
       return res.json({
         success: true,
@@ -7769,8 +8261,9 @@ apiRouter.post('/sync/import-state', (req, res) => {
     const insertExpense = db.prepare(`
       INSERT INTO expenses (
         id, mission_id, mission_code, date, category, label, quantity, unit_price, total_ht,
-        vat_rate, vat_amount, total_ttc, receipt_filename, receipt_original_name, status, invoice_id, is_refacturable, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
+        vat_rate, vat_amount, total_ttc, actual_cost_ttc, sncf_discount_applied,
+        receipt_filename, receipt_original_name, status, invoice_id, is_refacturable, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
     `);
 
     const insertAccounting = db.prepare(`
@@ -7926,7 +8419,7 @@ apiRouter.post('/sync/import-state', (req, res) => {
         validInvoiceIds.add(inv.id);
         insertInvoice.run(
           inv.id, inv.invoice_number, inv.mission_id, inv.mission_code, inv.client_name || 'Client',
-          inv.client_address || '-', inv.subject || '', inv.case_title || '',
+          inv.client_address || '', inv.subject || '', inv.case_title || '',
           inv.client_ref || '-', inv.our_ref || inv.mission_code, inv.date,
           inv.total_ht ?? 0, inv.vat_rate ?? 0.2, inv.vat_amount ?? 0, inv.total_ttc ?? 0,
           inv.advance_amount ?? 0, inv.net_payable ?? inv.total_ttc ?? 0,
@@ -7958,6 +8451,7 @@ apiRouter.post('/sync/import-state', (req, res) => {
           e.id, e.mission_id, e.mission_code, e.date, e.category || 'autre',
           e.label || '', e.quantity ?? 1, e.unit_price ?? e.total_ht ?? 0,
           e.total_ht ?? 0, e.vat_rate ?? 0, e.vat_amount ?? 0, e.total_ttc ?? e.total_ht ?? 0,
+          e.actual_cost_ttc ?? null, e.sncf_discount_applied ? 1 : 0,
           e.receipt_filename ?? null, e.receipt_original_name ?? null,
           e.status || 'a_facturer',
           e.invoice_id && validInvoiceIds.has(e.invoice_id) ? e.invoice_id : null,

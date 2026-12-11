@@ -61,6 +61,8 @@ interface ActionCardData {
     used_counts?: { notes: number; photos: number; documents: number; knowledge: number };
     used_photo_ids?: string[];
     had_preselected_photos?: boolean;
+    actual_cost_ttc?: number | null;
+    sncf_discount_applied?: boolean;
   };
   committed?: boolean;
   committedMessage?: string;
@@ -2133,67 +2135,109 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                         className="w-full text-xs p-1 border rounded bg-slate-50/50"
                                       />
                                     </div>
-                                    <div>
-                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Catégorie</label>
-                                      <select
-                                        value={card.payload.category || 'train'}
-                                        onChange={(e) => {
-                                          const cat = e.target.value;
-                                          updateCardField(m.id, 'category', cat);
-                                          updateCardField(m.id, 'vat_rate', 0.20);
-                                        }}
-                                        className="w-full text-xs p-1 border rounded bg-slate-50/50"
-                                      >
-                                        <option value="train">Train / SNCF</option>
-                                        <option value="hotel">Hôtel / Nuitée</option>
-                                        <option value="repas">Restauration</option>
-                                        <option value="peage">Péage autoroute</option>
-                                        <option value="parking">Parking</option>
-                                        <option value="taxi">Taxi / VTC</option>
-                                        <option value="location_voiture">Voiture de location</option>
-                                        <option value="km">Kilométrique</option>
-                                        <option value="autre">Autre frais</option>
-                                      </select>
+                                      <div>
+                                        <label className="block text-[10px] text-slate-500 font-semibold uppercase">Catégorie</label>
+                                        <select
+                                          value={card.payload.category || 'train'}
+                                          onChange={(e) => {
+                                            const cat = e.target.value;
+                                            updateCardField(m.id, 'category', cat);
+                                            const defaultVat =
+                                              cat === 'train' || cat === 'avion' || cat === 'transport' || cat === 'km'
+                                                ? 0
+                                                : cat === 'hotel' || cat === 'repas' || cat === 'taxi'
+                                                ? 0.10
+                                                : 0.20;
+                                            updateCardField(m.id, 'vat_rate', defaultVat);
+                                          }}
+                                          className="w-full text-xs p-1 border rounded bg-slate-50/50"
+                                        >
+                                          <option value="train">Train (SNCF)</option>
+                                          <option value="avion">Avion</option>
+                                          <option value="transport">Transport (métro, tram, bus, train, avion)</option>
+                                          <option value="hotel">Hôtel / Nuitée</option>
+                                          <option value="repas">Restauration</option>
+                                          <option value="peage">Péage autoroute</option>
+                                          <option value="parking">Parking</option>
+                                          <option value="taxi">Taxi / VTC</option>
+                                          <option value="location_voiture">Voiture de location</option>
+                                          <option value="km">Kilométrique</option>
+                                          <option value="autre">Autre frais</option>
+                                        </select>
+                                      </div>
                                     </div>
-                                  </div>
 
-                                  <div>
-                                    <label className="block text-[10px] text-slate-500 font-semibold uppercase">Libellé</label>
-                                    <input
-                                      type="text"
-                                      value={card.payload.label || ''}
-                                      onChange={(e) => updateCardField(m.id, 'label', e.target.value)}
-                                      placeholder="ex: Billet TGV Paris-Lyon A/R"
-                                      className="w-full text-xs p-1 border rounded bg-slate-50/50 font-medium"
-                                    />
-                                  </div>
+                                    {(card.payload.category === 'train' || card.payload.category === 'transport' || !card.payload.category) && (
+                                      <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md bg-indigo-50/80 border border-indigo-200/80">
+                                        <label className="flex items-center gap-1.5 text-[11px] font-bold text-indigo-950 cursor-pointer">
+                                          <input
+                                            type="checkbox"
+                                            checked={Boolean(card.payload.sncf_discount_applied)}
+                                            onChange={(e) => {
+                                              const checked = e.target.checked;
+                                              if (checked) {
+                                                const paid = Number(card.payload.actual_cost_ttc ?? card.payload.total_ttc ?? card.payload.amount_ht) || 0;
+                                                const fullTariff = Math.round((paid / 0.7) * 100) / 100;
+                                                updateCardField(m.id, 'sncf_discount_applied', true);
+                                                updateCardField(m.id, 'actual_cost_ttc', paid);
+                                                updateCardField(m.id, 'vat_rate', 0);
+                                                updateCardField(m.id, 'amount_ht', fullTariff);
+                                              } else {
+                                                const originalPaid = Number(card.payload.actual_cost_ttc) || Number(card.payload.amount_ht) || 0;
+                                                updateCardField(m.id, 'sncf_discount_applied', false);
+                                                updateCardField(m.id, 'actual_cost_ttc', null);
+                                                updateCardField(m.id, 'amount_ht', originalPaid);
+                                              }
+                                            }}
+                                            className="rounded border-indigo-300 text-indigo-700"
+                                          />
+                                          <span>Carte SNCF -30% (facturer plein tarif ÷ 0,7)</span>
+                                        </label>
+                                        {Boolean(card.payload.sncf_discount_applied) && card.payload.actual_cost_ttc != null && (
+                                          <span className="text-[10px] font-mono text-indigo-700 shrink-0">
+                                            Payé : {Number(card.payload.actual_cost_ttc).toFixed(2).replace('.', ',')} €
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
 
-                                  <div className="grid grid-cols-3 gap-2 pt-1 border-t border-slate-100">
                                     <div>
-                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Total HT</label>
+                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Libellé</label>
                                       <input
-                                        type="number"
-                                        step="0.01"
-                                        value={card.payload.amount_ht ?? 0}
-                                        onChange={(e) => updateCardField(m.id, 'amount_ht', parseFloat(e.target.value) || 0)}
-                                        className="w-full text-xs p-1 border rounded font-bold font-mono bg-slate-50/50"
+                                        type="text"
+                                        value={card.payload.label || ''}
+                                        onChange={(e) => updateCardField(m.id, 'label', e.target.value)}
+                                        placeholder="ex: Billet TGV Paris-Lyon A/R"
+                                        className="w-full text-xs p-1 border rounded bg-slate-50/50 font-medium"
                                       />
                                     </div>
-                                    <div>
-                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">TVA</label>
-                                      <span className="block text-xs p-1 text-slate-700 font-mono">
-                                        {(card.payload.vat_amount || 0).toFixed(2).replace('.', ',')} €
-                                      </span>
-                                    </div>
-                                    <div>
-                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Total TTC</label>
-                                      <span className="block text-xs p-1 font-bold text-emerald-800 font-mono">
-                                        {(card.payload.total_ttc || 0).toFixed(2).replace('.', ',')} €
-                                      </span>
+
+                                    <div className="grid grid-cols-3 gap-2 pt-1 border-t border-slate-100">
+                                      <div>
+                                        <label className="block text-[10px] text-slate-500 font-semibold uppercase">Total HT</label>
+                                        <input
+                                          type="number"
+                                          step="0.01"
+                                          value={card.payload.amount_ht ?? 0}
+                                          onChange={(e) => updateCardField(m.id, 'amount_ht', parseFloat(e.target.value) || 0)}
+                                          className="w-full text-xs p-1 border rounded font-bold font-mono bg-slate-50/50"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-[10px] text-slate-500 font-semibold uppercase">TVA</label>
+                                        <span className="block text-xs p-1 text-slate-700 font-mono">
+                                          {(card.payload.vat_amount || 0).toFixed(2).replace('.', ',')} €
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <label className="block text-[10px] text-slate-500 font-semibold uppercase">Total TTC</label>
+                                        <span className="block text-xs p-1 font-bold text-emerald-800 font-mono">
+                                          {(card.payload.total_ttc || 0).toFixed(2).replace('.', ',')} €
+                                        </span>
+                                      </div>
                                     </div>
                                   </div>
-                                </div>
-                              )}
+                                )}
 
                               {/* Document Specific Form Fields */}
                               {card.action_type === 'document' && (

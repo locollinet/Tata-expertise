@@ -17,8 +17,10 @@ import {
   Paperclip,
   Car,
   Layers,
+  GitFork,
+  Ticket,
 } from 'lucide-react';
-import { Mission, Activity, ACTIVITY_CATEGORY_LABELS, ActivityCategory } from '@shared/types.js';
+import { Mission, Activity, Expense, ACTIVITY_CATEGORY_LABELS, ActivityCategory } from '@shared/types.js';
 import { QUICK_HOURS_PRESETS } from '@shared/hoursPresets.js';
 import { api } from '../api.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac, mirrorEvidenceToFirestore } from '../utils/localFolderSync.js';
@@ -40,11 +42,14 @@ interface QuickAddModalProps {
   defaultMissionId?: string;
   defaultTab?: 'activity' | 'expense' | 'photo';
   editingActivity?: Activity | null;
+  editingExpense?: Expense | null;
 }
 
 type ExpenseCategoryKey =
   | 'km'
   | 'train'
+  | 'avion'
+  | 'transport'
   | 'peage'
   | 'parking'
   | 'repas'
@@ -68,6 +73,8 @@ interface BatchEntryRow {
   expQty: string;
   expUnitPrice: string;
   expVatRate: number;
+  sncfCardApplied: boolean;
+  sncfPaidAmount: string;
   receiptFile: File | null;
 }
 
@@ -112,6 +119,8 @@ const EXPENSE_DEFAULTS: Record<
 > = {
   km: { label: 'Frais kilométriques', vatRate: 0.2 },
   train: { label: 'Frais de déplacement (train)', vatRate: 0.2 },
+  avion: { label: 'Frais de déplacement (avion)', vatRate: 0.2 },
+  transport: { label: 'Frais de transport', vatRate: 0.2 },
   peage: { label: 'Péage', vatRate: 0.2 },
   parking: { label: 'Parking', vatRate: 0.2 },
   location_voiture: { label: 'Voiture de location', vatRate: 0.2 },
@@ -120,6 +129,11 @@ const EXPENSE_DEFAULTS: Record<
   taxi: { label: 'Taxi', vatRate: 0.2 },
   autre: { label: 'Autre frais de mission', vatRate: 0.2 },
 };
+
+function computeSncfFullFare(paidAmount: number): number {
+  if (!Number.isFinite(paidAmount) || paidAmount <= 0) return 0;
+  return Math.round((paidAmount / 0.7) * 100) / 100;
+}
 
 function createDefaultRow(
   kind: 'activity' | 'expense',
@@ -142,6 +156,8 @@ function createDefaultRow(
     expQty: '',
     expUnitPrice: kmRate,
     expVatRate: 0.2,
+    sncfCardApplied: false,
+    sncfPaidAmount: '',
     receiptFile: null,
     ...overrides,
   };
@@ -308,8 +324,11 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
   defaultMissionId,
   defaultTab,
   editingActivity = null,
+  editingExpense = null,
 }) => {
-  const isEditMode = Boolean(editingActivity);
+  const isEditActivityMode = Boolean(editingActivity);
+  const isEditExpenseMode = Boolean(editingExpense && !editingActivity);
+  const isEditMode = isEditActivityMode || isEditExpenseMode;
   const [modalMode, setModalMode] = useState<'batch' | 'photo'>(defaultTab === 'photo' ? 'photo' : 'batch');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -329,6 +348,26 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
   const [editCategory, setEditCategory] = useState<ActivityCategory>('etude_documents');
   const [editHours, setEditHours] = useState('1');
   const [editNotes, setEditNotes] = useState('');
+
+  // Edit single expense state
+  const [editExpMissionId, setEditExpMissionId] = useState('');
+  const [editExpDate, setEditExpDate] = useState(getTodayLocalIso);
+  const [editExpCategory, setEditExpCategory] = useState<ExpenseCategoryKey>('train');
+  const [editExpLabel, setEditExpLabel] = useState('');
+  const [editExpQty, setEditExpQty] = useState('1');
+  const [editExpUnitPrice, setEditExpUnitPrice] = useState('');
+  const [editExpVatRate, setEditExpVatRate] = useState<number>(0.2);
+  const [editExpRefacturable, setEditExpRefacturable] = useState<boolean>(true);
+  const [editExpSncfApplied, setEditExpSncfApplied] = useState<boolean>(false);
+  const [editExpSncfPaid, setEditExpSncfPaid] = useState<string>('');
+  const [editExpReceiptFile, setEditExpReceiptFile] = useState<File | null>(null);
+  const [editExpExistingReceipt, setEditExpExistingReceipt] = useState<{ filename: string; originalName: string } | null>(null);
+  const [editExpRemoveReceipt, setEditExpRemoveReceipt] = useState<boolean>(false);
+
+  // Split across 2 dossiers (shared between Edit Activity & Edit Expense)
+  const [showSplitPanel, setShowSplitPanel] = useState(false);
+  const [splitTargetMissionId, setSplitTargetMissionId] = useState('');
+  const [splitKeepPercent, setSplitKeepPercent] = useState('50');
 
   // Photo terrain state
   const [photoMissionId, setPhotoMissionId] = useState('');
@@ -380,10 +419,24 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
     return raw as ActivityCategory;
   };
 
-  // Initialize state ONLY when modal opens or switches edited activity
+  const normalizeExpenseCategory = (raw?: string | null): ExpenseCategoryKey => {
+    if (!raw) return 'autre';
+    if (raw === 'peage_parking') return 'peage';
+    const valid: ExpenseCategoryKey[] = [
+      'km', 'train', 'avion', 'transport', 'peage', 'parking', 'repas', 'hotel', 'taxi', 'location_voiture', 'autre',
+    ];
+    return valid.includes(raw as ExpenseCategoryKey) ? (raw as ExpenseCategoryKey) : 'autre';
+  };
+
+  // Initialize state ONLY when modal opens or switches edited item
   useEffect(() => {
+    const currentEditKey = editingActivity
+      ? `act:${editingActivity.id}`
+      : editingExpense
+        ? `exp:${editingExpense.id}`
+        : null;
     const justOpened = isOpen && !wasOpenRef.current;
-    const switchedEditTarget = isOpen && (editingActivity?.id || null) !== lastEditIdRef.current;
+    const switchedEditTarget = isOpen && currentEditKey !== lastEditIdRef.current;
 
     if (justOpened || switchedEditTarget) {
       const todayIso = getTodayLocalIso();
@@ -391,6 +444,9 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
       setInfoBanner(null);
       setRowErrors({});
       setPhotoCountSaved(0);
+      setShowSplitPanel(false);
+      setSplitTargetMissionId('');
+      setSplitKeepPercent('50');
 
       if (editingActivity) {
         setModalMode('batch');
@@ -405,6 +461,47 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
         setEditCategory(normalizeCategory(editingActivity.category));
         setEditHours(String(editingActivity.hours ?? 1));
         setEditNotes(editingActivity.notes || '');
+      } else if (editingExpense) {
+        setModalMode('batch');
+        const targetMission = missions.find(
+          (m) =>
+            m.id === editingExpense.mission_id ||
+            m.code.toLowerCase() === (editingExpense.mission_code || '').toLowerCase()
+        );
+        setEditExpMissionId(targetMission?.id || editingExpense.mission_id);
+        setIncludeClosedMissions(Boolean(targetMission?.status === 'cloture'));
+        setEditExpDate(editingExpense.date || todayIso);
+        setEditExpCategory(normalizeExpenseCategory(editingExpense.category));
+        setEditExpLabel(editingExpense.label || '');
+        setEditExpQty(String(editingExpense.quantity ?? 1));
+        setEditExpUnitPrice(String(editingExpense.unit_price ?? 0));
+        setEditExpVatRate(
+          typeof editingExpense.vat_rate === 'number' && Number.isFinite(editingExpense.vat_rate)
+            ? editingExpense.vat_rate
+            : editingExpense.total_ht > 0 && editingExpense.vat_amount > 0
+              ? Math.round((editingExpense.vat_amount / editingExpense.total_ht) * 1000) / 1000
+              : 0.2
+        );
+        setEditExpRefacturable(editingExpense.is_refacturable !== false && (editingExpense.is_refacturable as any) !== 0);
+        const sncfOn = Boolean(editingExpense.sncf_discount_applied);
+        setEditExpSncfApplied(sncfOn);
+        setEditExpSncfPaid(
+          editingExpense.actual_cost_ttc && Number(editingExpense.actual_cost_ttc) > 0
+            ? String(editingExpense.actual_cost_ttc)
+            : sncfOn
+              ? String(Math.round(Number(editingExpense.unit_price || 0) * 0.7 * 100) / 100)
+              : ''
+        );
+        setEditExpReceiptFile(null);
+        setEditExpRemoveReceipt(false);
+        setEditExpExistingReceipt(
+          editingExpense.receipt_filename
+            ? {
+                filename: editingExpense.receipt_filename,
+                originalName: editingExpense.receipt_original_name || editingExpense.receipt_filename,
+              }
+            : null
+        );
       } else {
         const preferredMission = defaultMissionId
           ? missions.find(
@@ -434,8 +531,8 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
     }
 
     wasOpenRef.current = isOpen;
-    lastEditIdRef.current = isOpen ? editingActivity?.id || null : null;
-  }, [isOpen, defaultTab, defaultMissionId, editingActivity, missions]);
+    lastEditIdRef.current = isOpen ? currentEditKey : null;
+  }, [isOpen, defaultTab, defaultMissionId, editingActivity, editingExpense, missions]);
 
   // --- Computed totals per row & batch (must stay above early return for Rules of Hooks) ---
   const computeRowAmounts = (r: BatchEntryRow) => {
@@ -554,6 +651,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
           ? String(mObj?.custom_km_rate || 0.95)
           : preset.defaultUnitPrice || '';
       const nextQty = nextCat === 'km' ? '' : '1';
+      const allowSncf = nextCat === 'train' || nextCat === 'transport';
       return {
         ...r,
         expCategory: nextCat,
@@ -561,8 +659,111 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
         expVatRate: preset.vatRate,
         expUnitPrice: nextUnitPrice,
         expQty: nextQty,
+        sncfCardApplied: allowSncf ? r.sncfCardApplied : false,
+        sncfPaidAmount: allowSncf ? r.sncfPaidAmount : '',
       };
     });
+  };
+
+  const handleToggleRowSncfCard = (rowId: string) => {
+    updateRow(rowId, (r) => {
+      if (!r.sncfCardApplied) {
+        const currentPaid = parseFrNumber(r.sncfPaidAmount || r.expUnitPrice);
+        const fullFare = currentPaid > 0 ? computeSncfFullFare(currentPaid) : 0;
+        return {
+          ...r,
+          sncfCardApplied: true,
+          sncfPaidAmount: currentPaid > 0 ? String(currentPaid) : '',
+          expUnitPrice: fullFare > 0 ? String(fullFare) : r.expUnitPrice,
+        };
+      }
+      // Disable: restore unit price back to the paid amount if present
+      const paidVal = parseFrNumber(r.sncfPaidAmount);
+      return {
+        ...r,
+        sncfCardApplied: false,
+        expUnitPrice: paidVal > 0 ? String(paidVal) : r.expUnitPrice,
+      };
+    });
+  };
+
+  const splitRowFiftyFifty = (index: number) => {
+    const src = rows[index];
+    if (!src || src.missionId === 'CABINET') return;
+    setError(null);
+    setIsFirstRowPristine(false);
+
+    if (src.kind === 'activity') {
+      const origH = parseFrNumber(src.hours);
+      const h1 = origH > 0 ? Math.round((origH / 2) * 100) / 100 : 0.5;
+      const h2 = origH > 0 ? Math.round((origH - h1) * 100) / 100 : 0.5;
+      const cleanNotes = src.notes.replace(/\s*\(quote-part\s+50\s*%\)\s*$/i, '').trim();
+      const note50 = cleanNotes ? `${cleanNotes} (quote-part 50%)` : 'Quote-part 50% (déplacement commun)';
+
+      const updatedSrc: BatchEntryRow = {
+        ...src,
+        hours: String(h1),
+        notes: note50,
+      };
+      const secondRow: BatchEntryRow = {
+        ...src,
+        id: makeRowId(),
+        missionId: '',
+        hours: String(h2),
+        notes: note50,
+      };
+      setRows((prev) => [...prev.slice(0, index), updatedSrc, secondRow, ...prev.slice(index + 1)]);
+      setInfoBanner('Ligne temps répartie à 50 % / 50 % — sélectionnez le 2e dossier sur la ligne suivante.');
+      return;
+    }
+
+    const origQty = parseFrNumber(src.expQty);
+    const origUnit = parseFrNumber(src.expUnitPrice);
+    const cleanLbl = src.expLabel.replace(/\s*\(quote-part\s+50\s*%\)\s*$/i, '').trim() || 'Frais de déplacement';
+    const label50 = `${cleanLbl} (quote-part 50%)`;
+
+    let q1 = src.expQty;
+    let q2 = src.expQty;
+    let u1 = src.expUnitPrice;
+    let u2 = src.expUnitPrice;
+
+    if (src.expCategory === 'km' || origQty > 1) {
+      if (origQty > 0) {
+        const halfQ = Math.round((origQty / 2) * 100) / 100;
+        q1 = String(halfQ);
+        q2 = String(Math.round((origQty - halfQ) * 100) / 100);
+      }
+    } else if (origUnit > 0) {
+      const halfU = Math.round((origUnit / 2) * 100) / 100;
+      u1 = String(halfU);
+      u2 = String(Math.round((origUnit - halfU) * 100) / 100);
+    }
+
+    const origPaid = parseFrNumber(src.sncfPaidAmount);
+    const p1 = src.sncfCardApplied && origPaid > 0 ? String(Math.round((origPaid / 2) * 100) / 100) : src.sncfPaidAmount;
+    const p2 =
+      src.sncfCardApplied && origPaid > 0
+        ? String(Math.round((origPaid - Math.round((origPaid / 2) * 100) / 100) * 100) / 100)
+        : src.sncfPaidAmount;
+
+    const updatedSrc: BatchEntryRow = {
+      ...src,
+      expLabel: label50,
+      expQty: q1,
+      expUnitPrice: u1,
+      sncfPaidAmount: p1,
+    };
+    const secondRow: BatchEntryRow = {
+      ...src,
+      id: makeRowId(),
+      missionId: '',
+      expLabel: label50,
+      expQty: q2,
+      expUnitPrice: u2,
+      sncfPaidAmount: p2,
+    };
+    setRows((prev) => [...prev.slice(0, index), updatedSrc, secondRow, ...prev.slice(index + 1)]);
+    setInfoBanner('Frais réparti à 50 % / 50 % — sélectionnez le 2e dossier sur la ligne suivante.');
   };
 
   const handleDefaultDateChange = (nextDate: string) => {
@@ -740,6 +941,110 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
     }
   };
 
+  // --- Submit single edit expense ---
+  const handleEditExpenseSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingExpense) return;
+    setError(null);
+    const qty = parseFrNumber(editExpQty);
+    const unit = parseFrNumber(editExpUnitPrice);
+    if (!editExpMissionId) {
+      setError('Veuillez sélectionner un dossier.');
+      return;
+    }
+    if (!editExpDate) {
+      setError('Veuillez renseigner une date.');
+      return;
+    }
+    if (qty <= 0) {
+      setError(editExpCategory === 'km' ? 'Le nombre de km doit être supérieur à zéro.' : 'La quantité doit être supérieure à zéro.');
+      return;
+    }
+    if (unit <= 0) {
+      setError('Le prix unitaire HT doit être supérieur à zéro.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const sncfAllowed = editExpCategory === 'train' || editExpCategory === 'transport';
+      const sncfActive = sncfAllowed && editExpSncfApplied;
+      const paidNum = sncfActive ? parseFrNumber(editExpSncfPaid) : 0;
+
+      await api.updateExpense(editingExpense.id, {
+        mission_id: editExpMissionId,
+        date: editExpDate,
+        category: editExpCategory,
+        label: editExpLabel.trim() || EXPENSE_DEFAULTS[editExpCategory]?.label || 'Frais de déplacement',
+        quantity: qty,
+        unit_price: unit,
+        vat_rate: editExpVatRate,
+        is_refacturable: editExpRefacturable,
+        sncf_discount_applied: sncfActive,
+        actual_cost_ttc: sncfActive && paidNum > 0 ? paidNum : null,
+      });
+
+      if (editExpRemoveReceipt && !editExpReceiptFile && editingExpense.receipt_filename) {
+        await api.removeExpenseReceipt(editingExpense.id);
+      } else if (editExpReceiptFile) {
+        await api.uploadExpenseReceipt(editingExpense.id, editExpReceiptFile);
+        const mObj = missionById.get(editExpMissionId);
+        await syncComptaFileToMac({
+          month: editExpDate.slice(0, 7),
+          subFolder: 'Justificatifs',
+          fileName: `${editExpDate}_${mObj?.code || 'Frais'}_${editExpReceiptFile.name}`,
+          data: editExpReceiptFile,
+          nativeOnly: true,
+        });
+      }
+
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      onSuccess();
+      void flushPendingSyncToFirestore();
+      onClose();
+    } catch (err: any) {
+      setError(err?.message || "Erreur lors de la modification du frais.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // --- Split existing activity or expense across 2 dossiers ---
+  const handleConfirmSplitExisting = async () => {
+    setError(null);
+    if (!splitTargetMissionId) {
+      setError('Veuillez choisir le 2e dossier sur lequel répartir la quote-part.');
+      return;
+    }
+    const pct = parseFrNumber(splitKeepPercent);
+    if (pct <= 0 || pct >= 100) {
+      setError('Le pourcentage de répartition doit être compris entre 1 % et 99 %.');
+      return;
+    }
+    setLoading(true);
+    try {
+      if (editingActivity) {
+        await api.splitActivity(editingActivity.id, {
+          target_mission_id: splitTargetMissionId,
+          keep_percent: pct,
+        });
+      } else if (editingExpense) {
+        await api.splitExpense(editingExpense.id, {
+          target_mission_id: splitTargetMissionId,
+          keep_percent: pct,
+        });
+      }
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      onSuccess();
+      void flushPendingSyncToFirestore();
+      onClose();
+    } catch (err: any) {
+      setError(err?.message || 'Erreur lors de la répartition sur 2 dossiers.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   // --- Save one batch row to backend ---
   const saveSingleBatchRow = async (r: BatchEntryRow) => {
     const mObj = r.missionId !== 'CABINET' ? missionById.get(r.missionId) : null;
@@ -787,6 +1092,9 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
 
     const qty = parseFrNumber(r.expQty);
     const unit = parseFrNumber(r.expUnitPrice);
+    const sncfAllowed = r.expCategory === 'train' || r.expCategory === 'transport';
+    const sncfActive = sncfAllowed && r.sncfCardApplied;
+    const paidNum = sncfActive ? parseFrNumber(r.sncfPaidAmount) : 0;
 
     await api.addExpense({
       mission_id: r.missionId,
@@ -796,6 +1104,8 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
       quantity: qty,
       unit_price: unit,
       vat_rate: r.expVatRate,
+      sncf_discount_applied: sncfActive,
+      actual_cost_ttc: sncfActive && paidNum > 0 ? paidNum : undefined,
       receiptFile: r.receiptFile || undefined,
     });
     if (r.receiptFile) {
@@ -1032,7 +1342,11 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                 <Layers className="w-4 h-4 text-[#0f3854]" />
               )}
               <h2 className="font-bold text-slate-900 text-sm sm:text-base whitespace-nowrap">
-                {isEditMode ? 'Modifier le pointage' : 'Saisie rapide'}
+                {isEditActivityMode
+                  ? 'Modifier le pointage'
+                  : isEditExpenseMode
+                    ? 'Modifier le frais'
+                    : 'Saisie rapide'}
               </h2>
             </div>
 
@@ -1099,8 +1413,8 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
           </div>
         )}
 
-        {/* ==================== MODE 1 : EDITION SINGLE ACTIVITY ==================== */}
-        {isEditMode ? (
+        {/* ==================== MODE 1A : EDITION SINGLE ACTIVITY ==================== */}
+        {isEditActivityMode ? (
           <form onSubmit={handleEditSubmit} className="p-5 space-y-4 overflow-y-auto flex-1">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
@@ -1211,6 +1525,87 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
               <span className="font-bold text-[#0f3854] text-sm">{formatEur(editCalculatedHT)} HT</span>
             </div>
 
+            {/* Répartition sur 2 dossiers (ex. déplacement commun 50% / 50%) */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+              <button
+                type="button"
+                onClick={() => setShowSplitPanel((v) => !v)}
+                className="w-full flex items-center justify-between text-xs font-semibold text-[#0f3854] cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <GitFork className="w-3.5 h-3.5" />
+                  <span>Répartir ce temps sur 2 dossiers (ex. 50 % / 50 %)</span>
+                </span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showSplitPanel ? 'rotate-180' : ''}`} />
+              </button>
+              {showSplitPanel && (
+                <div className="space-y-2.5 pt-2 border-t border-slate-200 text-xs">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">2e dossier *</label>
+                    <MissionRowCombobox
+                      value={splitTargetMissionId}
+                      missions={missions.filter((m) => m.id !== editingActivity?.mission_id)}
+                      quickMissions={quickAccessMissions.filter((m) => m.id !== editingActivity?.mission_id)}
+                      includeClosedMissions={includeClosedMissions}
+                      allowCabinet={false}
+                      onChange={setSplitTargetMissionId}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] text-slate-600">Part gardée sur {editingActivity?.mission_code} :</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={99}
+                        value={splitKeepPercent}
+                        onChange={(e) => setSplitKeepPercent(e.target.value)}
+                        className="w-16 text-right px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-xs"
+                      />
+                      <span className="text-[11px] font-bold text-slate-600">%</span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {['50', '60', '70'].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          onClick={() => setSplitKeepPercent(pct)}
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                            splitKeepPercent === pct
+                              ? 'bg-[#0f3854] text-white border-[#0f3854]'
+                              : 'bg-white text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {pct}/{100 - Number(pct)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {(() => {
+                    const pct = Math.min(99, Math.max(1, parseFrNumber(splitKeepPercent) || 50));
+                    const totalH = Number(editingActivity?.hours || 0);
+                    const h1 = Math.round(totalH * (pct / 100) * 100) / 100;
+                    const h2 = Math.round((totalH - h1) * 100) / 100;
+                    const targetM = missionById.get(splitTargetMissionId);
+                    return (
+                      <div className="p-2 rounded-lg bg-white border border-sky-200 text-[11px] text-slate-700 font-mono">
+                        {formatHoursFr(h1)} h sur <strong>{editingActivity?.mission_code}</strong> ({pct}%) +{' '}
+                        {formatHoursFr(h2)} h sur <strong>{targetM?.code || '2e dossier'}</strong> ({100 - pct}%)
+                      </div>
+                    );
+                  })()}
+                  <button
+                    type="button"
+                    disabled={loading || !splitTargetMissionId}
+                    onClick={handleConfirmSplitExisting}
+                    className="w-full py-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                  >
+                    Appliquer la répartition sur les 2 dossiers
+                  </button>
+                </div>
+              )}
+            </div>
+
             <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
               <button
                 type="button"
@@ -1224,6 +1619,332 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                 type="submit"
                 disabled={loading}
                 className="px-5 py-2 rounded-lg bg-[#0f3854] hover:bg-[#16496d] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Check className="w-4 h-4" />
+                <span>{loading ? 'Enregistrement…' : 'Enregistrer la modification'}</span>
+              </button>
+            </div>
+          </form>
+        ) : isEditExpenseMode ? (
+          /* ==================== MODE 1B : EDITION SINGLE EXPENSE ==================== */
+          <form onSubmit={handleEditExpenseSubmit} className="p-5 space-y-4 overflow-y-auto flex-1">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-semibold text-slate-800">Dossier *</label>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeClosedMissions}
+                    onChange={(e) => setIncludeClosedMissions(e.target.checked)}
+                    className="rounded border-slate-300 text-[#0f3854] w-3.5 h-3.5"
+                  />
+                  <span>Inclure clos</span>
+                </label>
+              </div>
+              <MissionRowCombobox
+                value={editExpMissionId}
+                missions={missions}
+                quickMissions={quickAccessMissions}
+                includeClosedMissions={includeClosedMissions}
+                allowCabinet={false}
+                onChange={setEditExpMissionId}
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Date *</label>
+                <input
+                  type="date"
+                  value={editExpDate}
+                  onChange={(e) => setEditExpDate(e.target.value)}
+                  required
+                  className="w-full text-xs rounded-lg border-slate-300 py-2 px-2.5 bg-white border font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Nature du frais *</label>
+                <select
+                  value={editExpCategory}
+                  onChange={(e) => {
+                    const nextCat = e.target.value as ExpenseCategoryKey;
+                    setEditExpCategory(nextCat);
+                    if (nextCat !== 'train' && nextCat !== 'transport') {
+                      setEditExpSncfApplied(false);
+                    }
+                    const mObj = missionById.get(editExpMissionId);
+                    if (nextCat === 'km') {
+                      setEditExpUnitPrice(String(mObj?.custom_km_rate || 0.95));
+                    }
+                  }}
+                  className="w-full text-xs rounded-lg border-slate-300 py-2 px-2.5 bg-white border font-medium text-slate-800"
+                >
+                  <option value="km">Frais km</option>
+                  <option value="train">Train (SNCF)</option>
+                  <option value="avion">Avion</option>
+                  <option value="transport">Transport (métro, tram, bus, train, avion)</option>
+                  <option value="peage">Péage</option>
+                  <option value="parking">Parking</option>
+                  <option value="repas">Repas</option>
+                  <option value="hotel">Hôtel</option>
+                  <option value="taxi">Taxi</option>
+                  <option value="location_voiture">Location voiture</option>
+                  <option value="autre">Autre frais</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Option Carte SNCF -30% -> ÷ 0,7 */}
+            {(editExpCategory === 'train' || editExpCategory === 'transport') && (
+              <div className={`p-3 rounded-xl border space-y-2 ${editExpSncfApplied ? 'bg-violet-50 border-violet-300' : 'bg-slate-50 border-slate-200'}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 text-xs font-bold text-violet-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editExpSncfApplied}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setEditExpSncfApplied(checked);
+                        if (checked) {
+                          const paid = parseFrNumber(editExpSncfPaid || editExpUnitPrice);
+                          if (paid > 0) {
+                            setEditExpSncfPaid(String(paid));
+                            setEditExpUnitPrice(String(computeSncfFullFare(paid)));
+                          }
+                        } else {
+                          const paid = parseFrNumber(editExpSncfPaid);
+                          if (paid > 0) setEditExpUnitPrice(String(paid));
+                        }
+                      }}
+                      className="rounded border-violet-400 text-violet-700 w-3.5 h-3.5"
+                    />
+                    <Ticket className="w-3.5 h-3.5 text-violet-700" />
+                    <span>Carte SNCF (-30 % → facturer plein tarif ÷ 0,7)</span>
+                  </label>
+                </div>
+                {editExpSncfApplied && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-violet-800 font-medium">Prix payé SNCF :</span>
+                    <input
+                      type="text"
+                      value={editExpSncfPaid}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setEditExpSncfPaid(raw);
+                        const paid = parseFrNumber(raw);
+                        if (paid > 0) setEditExpUnitPrice(String(computeSncfFullFare(paid)));
+                      }}
+                      placeholder="100,00"
+                      className="w-24 text-right px-2 py-1 rounded-lg border border-violet-300 bg-white font-mono font-bold text-violet-950"
+                    />
+                    <span className="text-violet-700 font-mono">
+                      € → Facturé client : <strong>{formatEur(parseFrNumber(editExpUnitPrice))}</strong> HT
+                    </span>
+                    <p className="w-full text-[10px] text-violet-700">
+                      La comptabilité enregistre bien votre dépense réelle ({editExpSncfPaid || '0'} €) pour le rapprochement bancaire, tandis que le client est facturé plein tarif (÷ 0,7).
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {editExpCategory === 'km' ? 'Distance (km) *' : 'Quantité *'}
+                </label>
+                <input
+                  type="text"
+                  value={editExpQty}
+                  onChange={(e) => setEditExpQty(e.target.value)}
+                  required
+                  className="w-full text-right text-xs rounded-lg border-slate-300 py-2 px-2.5 bg-white border font-mono font-semibold"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Prix unitaire HT *</label>
+                <input
+                  type="text"
+                  value={editExpUnitPrice}
+                  onChange={(e) => setEditExpUnitPrice(e.target.value)}
+                  required
+                  className="w-full text-right text-xs rounded-lg border-slate-300 py-2 px-2.5 bg-white border font-mono font-bold"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">TVA</label>
+                <select
+                  value={String(editExpVatRate)}
+                  onChange={(e) => setEditExpVatRate(parseFloat(e.target.value) || 0)}
+                  className="w-full text-xs rounded-lg border-slate-300 py-2 px-2 bg-white border font-mono font-semibold"
+                >
+                  <option value="0.2">20%</option>
+                  <option value="0.1">10%</option>
+                  <option value="0.055">5,5%</option>
+                  <option value="0">0%</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Libellé facture</label>
+              <input
+                type="text"
+                value={editExpLabel}
+                onChange={(e) => setEditExpLabel(e.target.value)}
+                placeholder="ex: Billet TGV Paris-Lyon A/R"
+                className="w-full text-xs rounded-lg border-slate-300 py-2 px-2.5 bg-white border"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 font-medium">
+                <input
+                  type="checkbox"
+                  checked={editExpRefacturable}
+                  onChange={(e) => setEditExpRefacturable(e.target.checked)}
+                  className="rounded border-slate-300 text-emerald-600 w-3.5 h-3.5"
+                />
+                <span>Refacturable au client</span>
+              </label>
+
+              <div className="flex items-center gap-2">
+                {editExpExistingReceipt && !editExpRemoveReceipt && !editExpReceiptFile && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 font-medium bg-emerald-50 px-2 py-1 rounded-lg border border-emerald-200">
+                    <Paperclip className="w-3 h-3" />
+                    <span className="max-w-[140px] truncate">{editExpExistingReceipt.originalName}</span>
+                    <button
+                      type="button"
+                      onClick={() => setEditExpRemoveReceipt(true)}
+                      className="text-slate-400 hover:text-rose-600 ml-1 cursor-pointer"
+                      title="Retirer le justificatif"
+                    >
+                      ×
+                    </button>
+                  </span>
+                )}
+                <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-dashed border-slate-300 hover:border-[#0f3854] text-[11px] font-semibold text-slate-700 cursor-pointer bg-white">
+                  <Paperclip className="w-3.5 h-3.5" />
+                  <span>{editExpReceiptFile ? editExpReceiptFile.name : editExpExistingReceipt && !editExpRemoveReceipt ? 'Remplacer justif' : 'Joindre justif'}</span>
+                  <input
+                    type="file"
+                    accept="image/*,application/pdf"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      setEditExpReceiptFile(f);
+                      if (f) setEditExpRemoveReceipt(false);
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+
+            {(() => {
+              const ht = Math.round(parseFrNumber(editExpQty) * parseFrNumber(editExpUnitPrice) * 100) / 100;
+              const ttc = Math.round(ht * (1 + editExpVatRate) * 100) / 100;
+              return (
+                <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 flex items-center justify-between text-xs font-mono tabular-nums">
+                  <span className="text-slate-500">TVA {Math.round(editExpVatRate * 1000) / 10}% ({formatEur(ttc)} TTC)</span>
+                  <span className="font-bold text-emerald-700 text-sm">{formatEur(ht)} HT</span>
+                </div>
+              );
+            })()}
+
+            {/* Répartition sur 2 dossiers (ex. déplacement commun 50% / 50%) */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+              <button
+                type="button"
+                onClick={() => setShowSplitPanel((v) => !v)}
+                className="w-full flex items-center justify-between text-xs font-semibold text-[#0f3854] cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <GitFork className="w-3.5 h-3.5" />
+                  <span>Répartir ce frais sur 2 dossiers (ex. 50 % / 50 %)</span>
+                </span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showSplitPanel ? 'rotate-180' : ''}`} />
+              </button>
+              {showSplitPanel && (
+                <div className="space-y-2.5 pt-2 border-t border-slate-200 text-xs">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">2e dossier *</label>
+                    <MissionRowCombobox
+                      value={splitTargetMissionId}
+                      missions={missions.filter((m) => m.id !== editingExpense?.mission_id)}
+                      quickMissions={quickAccessMissions.filter((m) => m.id !== editingExpense?.mission_id)}
+                      includeClosedMissions={includeClosedMissions}
+                      allowCabinet={false}
+                      onChange={setSplitTargetMissionId}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] text-slate-600">Part gardée sur {editingExpense?.mission_code} :</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={99}
+                        value={splitKeepPercent}
+                        onChange={(e) => setSplitKeepPercent(e.target.value)}
+                        className="w-16 text-right px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-xs"
+                      />
+                      <span className="text-[11px] font-bold text-slate-600">%</span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {['50', '60', '70'].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          onClick={() => setSplitKeepPercent(pct)}
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                            splitKeepPercent === pct
+                              ? 'bg-[#0f3854] text-white border-[#0f3854]'
+                              : 'bg-white text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {pct}/{100 - Number(pct)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {(() => {
+                    const pct = Math.min(99, Math.max(1, parseFrNumber(splitKeepPercent) || 50));
+                    const totalHt = Number(editingExpense?.total_ht || 0);
+                    const p1 = Math.round(totalHt * (pct / 100) * 100) / 100;
+                    const p2 = Math.round((totalHt - p1) * 100) / 100;
+                    const targetM = missionById.get(splitTargetMissionId);
+                    return (
+                      <div className="p-2 rounded-lg bg-white border border-emerald-200 text-[11px] text-slate-700 font-mono">
+                        {formatEur(p1)} HT sur <strong>{editingExpense?.mission_code}</strong> ({pct}%) +{' '}
+                        {formatEur(p2)} HT sur <strong>{targetM?.code || '2e dossier'}</strong> ({100 - pct}%)
+                      </div>
+                    );
+                  })()}
+                  <button
+                    type="button"
+                    disabled={loading || !splitTargetMissionId}
+                    onClick={handleConfirmSplitExisting}
+                    className="w-full py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                  >
+                    Appliquer la répartition sur les 2 dossiers
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={handleCloseModal}
+                disabled={loading}
+                className="px-4 py-2 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Fermer
+              </button>
+              <button
+                type="submit"
+                disabled={loading}
+                className="px-5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Check className="w-4 h-4" />
                 <span>{loading ? 'Enregistrement…' : 'Enregistrer la modification'}</span>
@@ -1435,6 +2156,17 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                         </div>
 
                         <div className="inline-flex items-center gap-1 shrink-0">
+                          {row.missionId !== 'CABINET' && (
+                            <button
+                              type="button"
+                              onClick={() => splitRowFiftyFifty(idx)}
+                              title="Répartir cette ligne à 50 % / 50 % sur 2 dossiers"
+                              className="px-1.5 py-1 rounded-lg text-[10px] font-bold text-slate-500 hover:text-[#0f3854] hover:bg-sky-50 border border-transparent hover:border-sky-200 inline-flex items-center gap-0.5 transition-colors cursor-pointer"
+                            >
+                              <GitFork className="w-3 h-3" />
+                              <span>50/50</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => duplicateRowForSameMission(idx)}
@@ -1567,7 +2299,9 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                             {row.missionId !== 'CABINET' && (
                               <option value="km">Frais km ({mObj?.custom_km_rate || 0.95} €/km)</option>
                             )}
-                            <option value="train">Train</option>
+                            <option value="train">Train (SNCF)</option>
+                            <option value="avion">Avion</option>
+                            <option value="transport">Transport (métro, tram, bus, train, avion)</option>
                             <option value="peage">Péage</option>
                             <option value="parking">Parking</option>
                             <option value="repas">Repas</option>
@@ -1686,6 +2420,48 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                             />
                           </label>
                         </div>
+
+                        {/* Barre Carte SNCF (-30 % -> ÷ 0,7) pour Train & Transport */}
+                        {row.missionId !== 'CABINET' && (row.expCategory === 'train' || row.expCategory === 'transport') && (
+                          <div className="col-span-2 sm:col-span-12 flex flex-wrap items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleRowSncfCard(row.id)}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                row.sncfCardApplied
+                                  ? 'bg-violet-600 text-white border-violet-600'
+                                  : 'bg-violet-50 text-violet-800 border-violet-200 hover:bg-violet-100'
+                              }`}
+                            >
+                              <Ticket className="w-3.5 h-3.5" />
+                              <span>Carte SNCF -30 % (÷ 0,7)</span>
+                            </button>
+                            {row.sncfCardApplied && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-violet-900 bg-violet-50/80 px-2.5 py-1 rounded-lg border border-violet-200">
+                                <span>Payé SNCF :</span>
+                                <input
+                                  type="text"
+                                  value={row.sncfPaidAmount}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    const paid = parseFrNumber(raw);
+                                    const fullFare = paid > 0 ? computeSncfFullFare(paid) : 0;
+                                    updateRow(row.id, (r) => ({
+                                      ...r,
+                                      sncfPaidAmount: raw,
+                                      expUnitPrice: fullFare > 0 ? String(fullFare) : '',
+                                    }));
+                                  }}
+                                  placeholder="100"
+                                  className="w-16 text-right px-1.5 py-0.5 rounded border border-violet-300 bg-white font-mono font-bold text-violet-950"
+                                />
+                                <span className="font-mono">
+                                  € → Facturé client : <strong>{formatEur(parseFrNumber(row.expUnitPrice))}</strong> HT (compta à {row.sncfPaidAmount || '0'} €)
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
 

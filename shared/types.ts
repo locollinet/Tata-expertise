@@ -345,6 +345,8 @@ export interface Activity {
 
 export type ExpenseCategory = 
   | 'train'
+  | 'avion'
+  | 'transport'
   | 'km'
   | 'peage'
   | 'location_voiture'
@@ -358,6 +360,8 @@ export type ExpenseCategory =
 
 export const EXPENSE_CATEGORY_LABELS: Record<ExpenseCategory, string> = {
   train: 'Frais de déplacement (train)',
+  avion: 'Frais de déplacement (avion)',
+  transport: 'Transport (métro, tram, train, avion)',
   km: 'Frais kilométriques',
   peage: 'Péage',
   location_voiture: 'Voiture de location',
@@ -388,6 +392,8 @@ export interface Expense {
   vat_rate?: number;
   vat_amount: number;
   total_ttc: number;
+  actual_cost_ttc?: number | null;
+  sncf_discount_applied?: boolean;
   receipt_filename?: string | null;
   receipt_original_name?: string | null;
   status: ExpenseStatus;

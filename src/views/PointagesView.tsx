@@ -18,13 +18,21 @@ import {
   CalendarRange,
   CalendarDays,
 } from 'lucide-react';
-import { Activity, ActivityCategory, ACTIVITY_CATEGORY_LABELS, Mission } from '@shared/types.js';
+import {
+  Activity,
+  ActivityCategory,
+  ACTIVITY_CATEGORY_LABELS,
+  Expense,
+  EXPENSE_CATEGORY_LABELS,
+  Mission,
+} from '@shared/types.js';
 import { compareMissionCodesChrono } from '@shared/missionOrder.js';
 import { QUICK_HOURS_PRESETS } from '@shared/hoursPresets.js';
 import { api } from '../api.js';
 import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 import { WeeklyTimesheetGrid } from '../components/WeeklyTimesheetGrid.js';
 import { MonthlyAnnualTimesheetGrid } from '../components/MonthlyAnnualTimesheetGrid.js';
+import { CloudFileAnchor } from '../components/CloudFileLink.js';
 
 interface EnrichedActivity extends Activity {
   mission_title?: string;
@@ -38,16 +46,27 @@ interface EnrichedActivity extends Activity {
   invoice_status?: string | null;
 }
 
+interface EnrichedExpense extends Expense {
+  mission_title?: string;
+  insurance_client?: string;
+  insured_party?: string;
+  mission_status?: string;
+  invoice_number?: string | null;
+  invoice_status?: string | null;
+  receipt_path?: string | null;
+}
+
 interface PointagesViewProps {
   missions: Mission[];
   refreshTrigger?: number;
-  initialViewMode?: 'by_mission' | 'chronological' | 'weekly' | 'monthly_annual';
+  initialViewMode?: 'by_mission' | 'chronological' | 'weekly' | 'monthly_annual' | 'expenses';
   weeklyTrigger?: number;
   recentMissionIds?: string[];
   onNavigateToMission: (codeOrId: string) => void;
   onNavigateToBilling: (missionCode: string) => void;
   onOpenQuickAdd: (missionId?: string, defaultTab?: 'activity' | 'expense') => void;
   onEditActivity: (act: Activity) => void;
+  onEditExpense?: (exp: Expense) => void;
   onOpenAssistant: () => void;
   onDataChanged: () => void;
 }
@@ -102,7 +121,7 @@ function getTodayLocalIso(): string {
 
 const POINTAGES_VIEW_MODE_KEY = 'vp_pointages_view_mode';
 
-type PointagesViewMode = 'by_mission' | 'chronological' | 'weekly' | 'monthly_annual';
+type PointagesViewMode = 'by_mission' | 'chronological' | 'weekly' | 'monthly_annual' | 'expenses';
 
 function loadSavedPointagesViewMode(): PointagesViewMode {
   try {
@@ -111,7 +130,8 @@ function loadSavedPointagesViewMode(): PointagesViewMode {
       raw === 'by_mission' ||
       raw === 'chronological' ||
       raw === 'weekly' ||
-      raw === 'monthly_annual'
+      raw === 'monthly_annual' ||
+      raw === 'expenses'
     ) {
       return raw;
     }
@@ -129,13 +149,16 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
   onNavigateToBilling,
   onOpenQuickAdd,
   onEditActivity,
+  onEditExpense,
   onOpenAssistant,
   onDataChanged,
 }) => {
   const [activities, setActivities] = useState<EnrichedActivity[]>([]);
+  const [expenses, setExpenses] = useState<EnrichedExpense[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [confirmDeleteActivityId, setConfirmDeleteActivityId] = useState<string | null>(null);
+  const [confirmDeleteExpenseId, setConfirmDeleteExpenseId] = useState<string | null>(null);
 
   const [viewMode, setViewMode] = useState<PointagesViewMode>(
     () => initialViewMode || loadSavedPointagesViewMode()
@@ -263,8 +286,12 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
   const loadActivities = async () => {
     try {
       setError(null);
-      const data = await api.getActivities();
-      setActivities(Array.isArray(data) ? data : []);
+      const [actData, expData] = await Promise.all([
+        api.getActivities(),
+        api.getExpenses('all').catch(() => []),
+      ]);
+      setActivities(Array.isArray(actData) ? actData : []);
+      setExpenses(Array.isArray(expData) ? expData : []);
     } catch (err: any) {
       setError(err?.message || 'Impossible de charger le tableau de pointage.');
     } finally {
@@ -330,6 +357,61 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
       return true;
     });
   }, [activities, statusFilter, periodFilter, customDateFrom, customDateTo, searchQuery]);
+
+  const filteredExpenses = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const now = new Date();
+    now.setHours(0, 0, 0, 0);
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+    const cutoff30 = new Date(now);
+    cutoff30.setDate(now.getDate() - 30);
+    const cutoff30Iso = fmt(cutoff30);
+
+    const day = now.getDay();
+    const mon = new Date(now);
+    mon.setDate(now.getDate() + (day === 0 ? -6 : 1 - day));
+    const sun = new Date(mon);
+    sun.setDate(mon.getDate() + 6);
+    const weekStartIso = fmt(mon);
+    const weekEndIso = fmt(sun);
+
+    const monthStartIso = fmt(new Date(now.getFullYear(), now.getMonth(), 1));
+    const monthEndIso = fmt(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+    const lastMonthStartIso = fmt(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+    const lastMonthEndIso = fmt(new Date(now.getFullYear(), now.getMonth(), 0));
+
+    return expenses.filter((e) => {
+      const dt = (e.date || '').slice(0, 10);
+      if (statusFilter === 'a_facturer' && e.status !== 'a_facturer') return false;
+      if (periodFilter === 'this_week' && (dt < weekStartIso || dt > weekEndIso)) return false;
+      if (periodFilter === 'this_month' && (dt < monthStartIso || dt > monthEndIso)) return false;
+      if (periodFilter === 'last_month' && (dt < lastMonthStartIso || dt > lastMonthEndIso)) return false;
+      if (periodFilter === '30d' && dt < cutoff30Iso) return false;
+      if (periodFilter === '2026' && !dt.startsWith('2026-')) return false;
+      if (periodFilter === 'reste2025' && dt !== '2025-12-31') return false;
+      if (periodFilter === 'custom') {
+        if (customDateFrom && dt < customDateFrom) return false;
+        if (customDateTo && dt > customDateTo) return false;
+      }
+      if (q) {
+        const catLabel = EXPENSE_CATEGORY_LABELS[e.category as keyof typeof EXPENSE_CATEGORY_LABELS] || e.category || '';
+        const hay = `${e.mission_code || ''} ${e.mission_title || ''} ${e.insurance_client || ''} ${e.insured_party || ''} ${e.label || ''} ${catLabel} ${e.date || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [expenses, statusFilter, periodFilter, customDateFrom, customDateTo, searchQuery]);
+
+  const filteredExpensesTotalHT = useMemo(
+    () => Math.round(filteredExpenses.reduce((s, e) => s + (Number(e.total_ht) || 0), 0) * 100) / 100,
+    [filteredExpenses]
+  );
+  const filteredExpensesTotalTTC = useMemo(
+    () => Math.round(filteredExpenses.reduce((s, e) => s + (Number(e.total_ttc) || 0), 0) * 100) / 100,
+    [filteredExpenses]
+  );
 
   const groupedByMission = useMemo(() => {
     const map = new Map<
@@ -466,6 +548,23 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
     }
   };
 
+  const handleDeleteExpense = async (exp: EnrichedExpense) => {
+    if (exp.status !== 'a_facturer') return;
+    setDeletingId(exp.id);
+    try {
+      await api.deleteExpense(exp.id);
+      setExpenses((prev) => prev.filter((x) => x.id !== exp.id));
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      void flushPendingSyncToFirestore();
+      onDataChanged();
+    } catch (err: any) {
+      setError(err?.message || 'Erreur lors de la suppression du frais.');
+    } finally {
+      setDeletingId(null);
+      setConfirmDeleteExpenseId(null);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -562,8 +661,8 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
         </div>
       </div>
 
-      {/* Barre de Pointage Express (masquée en mode Feuille hebdo et Mois / Année pour éviter le doublon visuel) */}
-      {viewMode !== 'weekly' && viewMode !== 'monthly_annual' && (
+      {/* Barre de Pointage Express (masquée en mode Feuille hebdo, Mois / Année et Frais) */}
+      {viewMode !== 'weekly' && viewMode !== 'monthly_annual' && viewMode !== 'expenses' && (
       <form
         onSubmit={handleExpressSubmit}
         className="bg-white rounded-2xl border border-[#0f3854]/20 p-3.5 shadow-2xs space-y-2.5"
@@ -776,6 +875,18 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
               <List className="w-3.5 h-3.5" />
               <span>Chronologique ({filteredActivities.length})</span>
             </button>
+            <button
+              type="button"
+              onClick={() => selectViewMode('expenses')}
+              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                viewMode === 'expenses'
+                  ? 'bg-emerald-700 text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Receipt className="w-3.5 h-3.5" />
+              <span>Frais ({filteredExpenses.length})</span>
+            </button>
           </div>
 
           {viewMode !== 'weekly' && viewMode !== 'monthly_annual' && (
@@ -901,6 +1012,178 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
             onDataChanged();
           }}
         />
+      ) : viewMode === 'expenses' ? (
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
+          {loading ? (
+            <div className="p-10 text-center text-sm text-slate-400">Chargement des frais…</div>
+          ) : filteredExpenses.length === 0 ? (
+            <div className="p-10 text-center space-y-2">
+              <Receipt className="w-8 h-8 text-slate-300 mx-auto" />
+              <p className="text-sm font-semibold text-slate-600">Aucun frais correspondant à ces filtres.</p>
+              <button
+                type="button"
+                onClick={() => onOpenQuickAdd(undefined, 'expense')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Déclarer un frais</span>
+              </button>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase text-[11px]">
+                    <th className="py-3 px-4 font-bold whitespace-nowrap">Date</th>
+                    <th className="py-3 px-3 font-bold whitespace-nowrap">Dossier</th>
+                    <th className="py-3 px-3 font-bold whitespace-nowrap">Catégorie</th>
+                    <th className="py-3 px-3 font-bold">Libellé & justificatif</th>
+                    <th className="py-3 px-3 font-bold text-right whitespace-nowrap">Montant HT</th>
+                    <th className="py-3 px-3 font-bold text-right whitespace-nowrap">Total TTC</th>
+                    <th className="py-3 px-4 font-bold text-right whitespace-nowrap">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredExpenses.map((exp) => (
+                    <tr key={exp.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-4 font-mono font-semibold text-slate-700 whitespace-nowrap">
+                        {formatDateFr(exp.date)}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => onNavigateToMission(exp.mission_code)}
+                          className="font-mono font-bold text-[#0f3854] hover:underline cursor-pointer"
+                        >
+                          {exp.mission_code}
+                        </button>
+                        {exp.insurance_client && (
+                          <span className="block text-[10px] text-slate-400 truncate max-w-[140px]">
+                            {exp.insurance_client}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span className="px-2 py-0.5 rounded-md font-semibold text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200/70">
+                          {EXPENSE_CATEGORY_LABELS[exp.category as keyof typeof EXPENSE_CATEGORY_LABELS] || exp.category}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-800">
+                        <div className="flex items-center flex-wrap gap-1.5">
+                          <span className="font-medium">{exp.label}</span>
+                          {Boolean(exp.sncf_discount_applied) && (
+                            <span
+                              className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-bold"
+                              title={
+                                exp.actual_cost_ttc
+                                  ? `Carte SNCF -30% (÷ 0,7) — Réellement payé en compta : ${formatEurFr(Number(exp.actual_cost_ttc))} €`
+                                  : 'Carte SNCF -30% (÷ 0,7)'
+                              }
+                            >
+                              SNCF ÷0,7
+                            </span>
+                          )}
+                          {(exp.receipt_filename || exp.receipt_path) && (
+                            <CloudFileAnchor
+                              filename={exp.receipt_filename || exp.receipt_path || ''}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-[#0f3854] hover:underline text-[10px] font-bold"
+                              title="Ouvrir le justificatif"
+                            >
+                              [Justif]
+                            </CloudFileAnchor>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          {exp.quantity} × {formatEurFr(Number(exp.unit_price))} € HT
+                          {exp.vat_amount > 0 ? ` · TVA ${formatEurFr(Number(exp.vat_amount))} €` : ''}
+                          {Boolean(exp.sncf_discount_applied) && exp.actual_cost_ttc
+                            ? ` · Payé SNCF ${formatEurFr(Number(exp.actual_cost_ttc))} €`
+                            : ''}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                        {formatEurFr(Number(exp.total_ht))} €
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-emerald-800 whitespace-nowrap">
+                        {formatEurFr(Number(exp.total_ttc))} €
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        {exp.status === 'facture' ? (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            Facturé
+                          </span>
+                        ) : (exp.status === 'reserve' || (exp.status as string) === 'brouillon_facture') ? (
+                          <button
+                            type="button"
+                            onClick={() => onNavigateToBilling(exp.mission_code)}
+                            title={`Inclus dans le brouillon de facture ${exp.invoice_number || ''}. Cliquez pour accéder au brouillon dans Honoraires.`}
+                            className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 cursor-pointer"
+                          >
+                            {exp.invoice_number ? `Brouillon ${exp.invoice_number} →` : 'Voir brouillon →'}
+                          </button>
+                        ) : (
+                          <div className="inline-flex items-center gap-1">
+                            {onEditExpense && (
+                              <button
+                                type="button"
+                                onClick={() => onEditExpense(exp)}
+                                title="Modifier ce frais (date, dossier, catégorie, montant, SNCF, répartition 50/50)"
+                                className="p-1 text-slate-400 hover:text-[#0f3854] hover:bg-slate-100 rounded cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            {confirmDeleteExpenseId === exp.id ? (
+                              <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5">
+                                <button
+                                  type="button"
+                                  disabled={deletingId === exp.id}
+                                  onClick={() => handleDeleteExpense(exp)}
+                                  className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer disabled:opacity-40"
+                                >
+                                  Supprimer
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteExpenseId(null)}
+                                  className="px-1.5 py-0.5 bg-white hover:bg-slate-100 text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
+                                >
+                                  Non
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={deletingId === exp.id}
+                                onClick={() => setConfirmDeleteExpenseId(exp.id)}
+                                title="Supprimer ce frais"
+                                className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer disabled:opacity-40"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="bg-slate-100 border-t-2 border-slate-200 font-extrabold text-slate-900">
+                    <td colSpan={4} className="py-3 px-4">
+                      Total ({filteredExpenses.length} frais)
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono">{formatEurFr(filteredExpensesTotalHT)} € HT</td>
+                    <td className="py-3 px-3 text-right font-mono text-emerald-800">{formatEurFr(filteredExpensesTotalTTC)} € TTC</td>
+                    <td className="py-3 px-4" />
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          )}
+        </div>
       ) : (
       <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
         {loading ? (

@@ -15,7 +15,7 @@ import { CreateMissionModal } from './components/CreateMissionModal.js';
 import { AIAssistantDrawer } from './components/AIAssistantDrawer.js';
 import { CaptureExpressModal } from './components/CaptureExpressModal.js';
 import { CabinetAuthGate } from './components/CabinetAuthGate.js';
-import { Mission, Activity, ActivityCategory, ACTIVITY_CATEGORY_LABELS, DashboardSummary, DossierVoletKey } from '@shared/types.js';
+import { Mission, Activity, Expense, ActivityCategory, ACTIVITY_CATEGORY_LABELS, DashboardSummary, DossierVoletKey } from '@shared/types.js';
 import { api } from './api.js';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { auth } from './firebase.js';
@@ -138,6 +138,7 @@ export function App() {
   const [quickAddDefaultMissionId, setQuickAddDefaultMissionId] = useState<string | undefined>(undefined);
   const [quickAddDefaultTab, setQuickAddDefaultTab] = useState<'activity' | 'expense' | 'photo' | undefined>(undefined);
   const [editingActivity, setEditingActivity] = useState<Activity | null>(null);
+  const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
   const [isCreateMissionOpen, setIsCreateMissionOpen] = useState(false);
   const [createMissionInitialData, setCreateMissionInitialData] = useState<any>(null);
   const [isAssistantOpen, setIsAssistantOpen] = useState(false);
@@ -147,7 +148,7 @@ export function App() {
   const [recentMissionIds, setRecentMissionIds] = useState<string[]>(() => loadStoredIdList(RECENT_MISSIONS_KEY));
   const [pinnedMissionIds, setPinnedMissionIds] = useState<string[]>(() => loadStoredIdList(PINNED_MISSIONS_KEY));
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
-  const [pointagesInitialMode, setPointagesInitialMode] = useState<'by_mission' | 'chronological' | 'weekly' | undefined>(undefined);
+  const [pointagesInitialMode, setPointagesInitialMode] = useState<'by_mission' | 'chronological' | 'weekly' | 'monthly_annual' | 'expenses' | undefined>(undefined);
   const [pointagesWeeklyTrigger, setPointagesWeeklyTrigger] = useState(0);
   const [flashingKey, setFlashingKey] = useState<string | null>(null);
   const [flashToast, setFlashToast] = useState<{
@@ -348,15 +349,25 @@ export function App() {
 
   const handleOpenQuickAdd = (missionId?: string, defaultTab?: 'activity' | 'expense' | 'photo') => {
     setEditingActivity(null);
+    setEditingExpense(null);
     setQuickAddDefaultMissionId(missionId);
     setQuickAddDefaultTab(defaultTab);
     setIsQuickAddOpen(true);
   };
 
   const handleOpenEditActivity = (act: Activity) => {
+    setEditingExpense(null);
     setEditingActivity(act);
     setQuickAddDefaultMissionId(act.mission_id);
     setQuickAddDefaultTab('activity');
+    setIsQuickAddOpen(true);
+  };
+
+  const handleOpenEditExpense = (exp: Expense) => {
+    setEditingActivity(null);
+    setEditingExpense(exp);
+    setQuickAddDefaultMissionId(exp.mission_id);
+    setQuickAddDefaultTab('expense');
     setIsQuickAddOpen(true);
   };
 
@@ -687,6 +698,7 @@ export function App() {
               onBack={handleBackFromMission}
               onOpenQuickAdd={(mId, tab) => handleOpenQuickAdd(mId, tab)}
               onEditActivity={handleOpenEditActivity}
+              onEditExpense={handleOpenEditExpense}
               onPrepareBilling={(mId) => {
                 const m = missions.find(x => x.id === mId) || missionsCache[mId];
                 handleNavigateToBilling(m?.code);
@@ -723,6 +735,7 @@ export function App() {
             onNavigateToBilling={handleNavigateToBilling}
             onOpenQuickAdd={(mId, tab) => handleOpenQuickAdd(mId, tab || 'activity')}
             onEditActivity={handleOpenEditActivity}
+            onEditExpense={handleOpenEditExpense}
             onOpenAssistant={() => setIsAssistantOpen(true)}
             onDataChanged={() => refreshData(false, true)}
           />
@@ -732,6 +745,8 @@ export function App() {
           <BillingView
             missions={missions}
             initialMissionCode={billingPreselectedCode}
+            refreshKey={dataRevision}
+            onEditExpense={handleOpenEditExpense}
             onRefreshMissions={() => refreshData(true)}
             onNavigateToMission={(code) => handleNavigateToMission(code, 'billing')}
           />
@@ -873,12 +888,14 @@ export function App() {
         onClose={() => {
           setIsQuickAddOpen(false);
           setEditingActivity(null);
+          setEditingExpense(null);
         }}
         missions={missions}
         recentMissionIds={[...pinnedMissionIds, ...recentMissionIds]}
         defaultMissionId={quickAddDefaultMissionId}
         defaultTab={quickAddDefaultTab}
         editingActivity={editingActivity}
+        editingExpense={editingExpense}
         onSuccess={() => refreshData(false, true)}
       />
 

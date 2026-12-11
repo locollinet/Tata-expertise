@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Receipt, Check, Download, AlertCircle, AlertTriangle, X, CornerDownRight, ShieldCheck, Search, Edit3, Layers, ArrowRight, ChevronDown, ChevronUp, Trash2, Plus, ArrowUp, ArrowDown, FileText, RotateCcw, Mail, Copy } from 'lucide-react';
-import { Invoice, Mission } from '@shared/types.js';
+import { Invoice, Mission, ClientDirectoryEntry, Expense } from '@shared/types.js';
 import { buildDefaultInvoiceCaseTitle, hasMissingPostalCode } from '@shared/addressFormat.js';
 import { isInvoiceOverdue4Months } from '@shared/invoiceUtils.js';
 import { api } from '../api.js';
@@ -13,6 +13,8 @@ interface BillingViewProps {
   initialMissionCode?: string;
   onRefreshMissions: () => void;
   onNavigateToMission?: (codeOrId: string) => void;
+  onEditExpense?: (exp: Expense) => void;
+  refreshKey?: number;
 }
 
 export const BillingView: React.FC<BillingViewProps> = ({
@@ -20,8 +22,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
   initialMissionCode,
   onRefreshMissions,
   onNavigateToMission,
+  onEditExpense,
+  refreshKey,
 }) => {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [savedClients, setSavedClients] = useState<ClientDirectoryEntry[]>([]);
+  const [addressAutoFilled, setAddressAutoFilled] = useState(false);
   const [loading, setLoading] = useState(true);
   const [missionSearch, setMissionSearch] = useState('');
   const [showSearchResults, setShowSearchResults] = useState(false);
@@ -197,7 +203,17 @@ export const BillingView: React.FC<BillingViewProps> = ({
       setSelectedExpenses(unbilledExpIds);
       setPrepLinesCustomized(false);
       setPrepClientName(detail.insurance_client || '');
-      setPrepClientAddress(detail.billing_address || '');
+      const rawMissionAddr = String(detail.billing_address || '').trim();
+      const hasRawMissionAddr = Boolean(rawMissionAddr && rawMissionAddr !== '-' && rawMissionAddr.toLowerCase() !== 'n/a');
+      const serverResolvedAddr = String(detail.resolved_billing_address || '').trim();
+      const matchedDirectoryClient = savedClients.find(
+        (c) => c.name.trim().toLowerCase() === String(detail.insurance_client || '').trim().toLowerCase() && c.billing_address?.trim()
+      );
+      const finalAddr = hasRawMissionAddr
+        ? rawMissionAddr
+        : (serverResolvedAddr || matchedDirectoryClient?.billing_address?.trim() || '');
+      setPrepClientAddress(finalAddr);
+      setAddressAutoFilled(!hasRawMissionAddr && Boolean(finalAddr));
       setPrepClientRef(detail.case_reference || '');
       setPrepOurRef(detail.code || '');
       setPrepDate(new Date().toISOString().slice(0, 10));
@@ -215,6 +231,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   useEffect(() => {
     loadInvoices();
+    api.getClients().then((list) => setSavedClients(list || [])).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -227,7 +244,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   useEffect(() => {
     loadSelectedMission();
-  }, [selectedMissionId]);
+  }, [selectedMissionId, refreshKey]);
 
   const currentMissionCode = missions.find(m => m.id === selectedMissionId)?.code || missionDetail?.code;
   const currentMissionDrafts = useMemo(
@@ -384,11 +401,21 @@ export const BillingView: React.FC<BillingViewProps> = ({
     // 5. Déplacement expert
     pushActGroup(depActs, 'Déplacement expert');
 
-    // 6. Frais de déplacement (train)
+    // 6. Frais de déplacement (train, avion, transports)
     const trainExps = selectedExpItems.filter((e: any) => e.category === 'train');
     if (trainExps.length > 0) {
       const sumTrain = Math.round(trainExps.reduce((s: number, e: any) => s + Number(e.total_ht), 0) * 100) / 100;
       preview.push({ desc: 'Frais de déplacement (train)', qty: 1, tps: 1, unit: sumTrain, total: sumTrain });
+    }
+    const avionExps = selectedExpItems.filter((e: any) => e.category === 'avion');
+    if (avionExps.length > 0) {
+      const sumAvion = Math.round(avionExps.reduce((s: number, e: any) => s + Number(e.total_ht), 0) * 100) / 100;
+      preview.push({ desc: 'Frais de déplacement (avion)', qty: 1, tps: 1, unit: sumAvion, total: sumAvion });
+    }
+    const transportExps = selectedExpItems.filter((e: any) => e.category === 'transport');
+    if (transportExps.length > 0) {
+      const sumTransport = Math.round(transportExps.reduce((s: number, e: any) => s + Number(e.total_ht), 0) * 100) / 100;
+      preview.push({ desc: 'Frais de transport', qty: 1, tps: 1, unit: sumTransport, total: sumTransport });
     }
 
     // 7. Frais kilométriques
@@ -1657,31 +1684,50 @@ export const BillingView: React.FC<BillingViewProps> = ({
               ) : (
                 <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden text-xs">
                   {unbilledExpenses.map((exp: any) => (
-                    <label
+                    <div
                       key={exp.id}
-                      className={`p-3 flex items-center justify-between cursor-pointer transition-colors ${
+                      className={`p-3 flex items-center justify-between gap-2 transition-colors ${
                         selectedExpenses.includes(exp.id) ? 'bg-emerald-50/40' : 'hover:bg-slate-50'
                       }`}
                     >
-                      <div className="flex items-center space-x-3">
+                      <label className="flex items-center space-x-3 cursor-pointer flex-1 min-w-0">
                         <input
                           type="checkbox"
                           checked={selectedExpenses.includes(exp.id)}
                           onChange={() => handleToggleExpense(exp.id)}
                           className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
                         />
-                        <div>
-                          <p className="font-semibold text-slate-900">{exp.label}</p>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="font-semibold text-slate-900 truncate">{exp.label}</p>
+                            {Boolean(exp.sncf_discount_applied) && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200">
+                                SNCF ÷0,7{exp.actual_cost_ttc ? ` (payé ${Number(exp.actual_cost_ttc).toFixed(2).replace('.', ',')} €)` : ''}
+                              </span>
+                            )}
+                          </div>
                           <p className="text-slate-500 text-[11px]">
                             {exp.date.split('-').reverse().join('/')} — {exp.quantity} x {exp.unit_price.toFixed(2).replace('.', ',')} €
                           </p>
                         </div>
+                      </label>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <div className="text-right">
+                          <span className="font-bold text-slate-900 block">{exp.total_ht.toFixed(2).replace('.', ',')} € HT</span>
+                          <span className="text-[11px] text-emerald-700 font-semibold">{exp.total_ttc.toFixed(2).replace('.', ',')} € TTC</span>
+                        </div>
+                        {onEditExpense && (
+                          <button
+                            type="button"
+                            onClick={() => onEditExpense(exp)}
+                            title="Modifier ce frais (date, montant, catégorie, répartition…)"
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-[#0f3854] hover:bg-slate-100 transition-colors cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
-                      <div className="text-right">
-                        <span className="font-bold text-slate-900 block">{exp.total_ht.toFixed(2).replace('.', ',')} € HT</span>
-                        <span className="text-[11px] text-emerald-700 font-semibold">{exp.total_ttc.toFixed(2).replace('.', ',')} € TTC</span>
-                      </div>
-                    </label>
+                    </div>
                   ))}
                 </div>
               )}
@@ -1888,27 +1934,79 @@ export const BillingView: React.FC<BillingViewProps> = ({
               )}
 
               {/* Destinataire & Adresse imprimée sur la facture */}
-              <div className="p-3 bg-white rounded-lg border border-slate-200 space-y-2">
-                <div className="flex items-center justify-between">
+              <div className={`p-3 bg-white rounded-lg border space-y-2 ${!prepClientAddress.trim() ? 'border-amber-300 ring-1 ring-amber-200' : 'border-slate-200'}`}>
+                <div className="flex items-center justify-between gap-2">
                   <label className="text-[11px] font-bold text-slate-700">
-                    DESTINATAIRE &amp; ADRESSE (imprimés sur le Word)
+                    DESTINATAIRE &amp; ADRESSE (imprimés sur Word &amp; PDF)
                   </label>
                   <span className="text-[10px] text-slate-400">1 ligne par élément</span>
                 </div>
                 <input
                   type="text"
+                  list="billing-saved-clients-list"
                   value={prepClientName}
-                  onChange={(e) => setPrepClientName(e.target.value)}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    setPrepClientName(nextName);
+                    const match = savedClients.find(
+                      (c) => c.name.trim().toLowerCase() === nextName.trim().toLowerCase() && c.billing_address?.trim()
+                    );
+                    if (match && (!prepClientAddress.trim() || addressAutoFilled)) {
+                      setPrepClientAddress(match.billing_address.trim());
+                      setAddressAutoFilled(true);
+                    }
+                  }}
                   placeholder="Nom du client (ex: HELVETIA)"
                   className="w-full text-xs rounded-lg border-slate-300 bg-slate-50 focus:bg-white p-1.5 border font-bold text-slate-900"
                 />
+                <datalist id="billing-saved-clients-list">
+                  {savedClients.map((c) => (
+                    <option key={c.id} value={c.name} />
+                  ))}
+                </datalist>
                 <textarea
                   rows={2}
                   value={prepClientAddress}
-                  onChange={(e) => setPrepClientAddress(e.target.value)}
+                  onChange={(e) => {
+                    setPrepClientAddress(e.target.value);
+                    setAddressAutoFilled(false);
+                  }}
                   placeholder={"25 Quai Lamandé\n76600 LE HAVRE"}
                   className="w-full text-xs rounded-lg border-slate-300 bg-slate-50 focus:bg-white p-1.5 border text-slate-800 leading-snug"
                 />
+                {addressAutoFilled && prepClientAddress.trim() && (
+                  <p className="text-[10px] text-emerald-700 font-medium">
+                    ✓ Adresse retrouvée automatiquement dans votre carnet client (modifiable si besoin)
+                  </p>
+                )}
+                {!prepClientAddress.trim() && (() => {
+                  const dirMatch = savedClients.find(
+                    (c) =>
+                      c.billing_address?.trim() &&
+                      (c.name.trim().toLowerCase() === prepClientName.trim().toLowerCase() ||
+                        (prepClientName.trim().length >= 3 && c.name.toLowerCase().includes(prepClientName.trim().toLowerCase())))
+                  );
+                  return (
+                    <div className="flex flex-col gap-1.5 px-2.5 py-2 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-[11px]">
+                      <div className="flex items-start gap-1.5 font-semibold">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                        <span>Adresse client vide : saisissez l&apos;adresse ci-dessus avant d&apos;éditer la facture (elle sera mémorisée pour ce client).</span>
+                      </div>
+                      {dirMatch && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPrepClientAddress(dirMatch.billing_address.trim());
+                            setAddressAutoFilled(true);
+                          }}
+                          className="self-start px-2 py-1 rounded bg-white border border-amber-300 hover:bg-amber-100 text-[11px] font-bold text-[#0f3854] cursor-pointer"
+                        >
+                          Remplir l&apos;adresse mémorisée de {dirMatch.name}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
                 {hasMissingPostalCode(prepClientAddress) && (
                   <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-medium">
                     <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />

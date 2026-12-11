@@ -16,6 +16,7 @@ import {
   MissionDocument,
   Mission,
   Activity,
+  Expense,
   Invoice,
   ClientDirectoryEntry,
   GuaranteeType,
@@ -64,6 +65,7 @@ interface MissionDetailViewProps {
   onCacheMission?: (mission: any) => void;
   onOpenQuickAdd: (missionId: string, defaultTab?: 'activity' | 'expense' | 'photo') => void;
   onEditActivity?: (act: Activity) => void;
+  onEditExpense?: (exp: Expense) => void;
   onPrepareBilling: (missionId: string) => void;
   onDataChanged?: () => void;
   onFlashLogHours?: (mission: Mission, hours: number) => void;
@@ -95,6 +97,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
   onCacheMission,
   onOpenQuickAdd,
   onEditActivity,
+  onEditExpense,
   onPrepareBilling,
   onDataChanged,
   onFlashLogHours,
@@ -3689,8 +3692,20 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                           ) : (
                             <>
                               <div className="min-w-0">
-                                <div className="flex items-center space-x-1.5">
+                                <div className="flex items-center space-x-1.5 flex-wrap gap-y-0.5">
                                   <span className="font-semibold text-slate-900 truncate">{exp.label}</span>
+                                  {Boolean(exp.sncf_discount_applied) && (
+                                    <span
+                                      className="px-1.5 py-0.2 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[9px] font-bold shrink-0"
+                                      title={
+                                        exp.actual_cost_ttc
+                                          ? `Carte SNCF -30% appliquée (÷ 0,7) — Montant réellement payé en compta : ${Number(exp.actual_cost_ttc).toFixed(2).replace('.', ',')} €`
+                                          : 'Carte SNCF -30% appliquée (facturé plein tarif ÷ 0,7)'
+                                      }
+                                    >
+                                      SNCF ÷0,7
+                                    </span>
+                                  )}
                                   {exp.category !== 'km' && (
                                     <span
                                       className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 text-[9px] font-bold shrink-0"
@@ -3712,25 +3727,33 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                   )}
                                 </div>
                                 <span className="text-[11px] text-slate-400 block">
-                                  {(exp.date || '').split('-').reverse().join('/')} • {exp.quantity} ×{' '}
-                                  {Number(exp.unit_price).toFixed(2).replace('.', ',')} € HT
+                                  {(exp.date || '').split('-').reverse().join('/')} •{' '}
+                                  {EXPENSE_CATEGORY_LABELS[exp.category as keyof typeof EXPENSE_CATEGORY_LABELS] || exp.category} •{' '}
+                                  {exp.quantity} × {Number(exp.unit_price).toFixed(2).replace('.', ',')} € HT
                                   {exp.vat_amount > 0 ? ` (TVA ${Number(exp.vat_amount).toFixed(2).replace('.', ',')} €)` : ''}
+                                  {Boolean(exp.sncf_discount_applied) && exp.actual_cost_ttc
+                                    ? ` · Payé ${Number(exp.actual_cost_ttc).toFixed(2).replace('.', ',')} €`
+                                    : ''}
                                 </span>
                               </div>
 
-                              <div className="text-right flex items-center space-x-2 shrink-0">
+                              <div className="text-right flex items-center space-x-1.5 shrink-0">
                                 <button
                                   type="button"
                                   disabled={exp.status !== 'a_facturer'}
                                   onClick={() => {
                                     if (exp.status !== 'a_facturer') return;
-                                    setEditingExpId(exp.id);
-                                    setEditExpLabel(exp.label);
-                                    setEditExpQty(String(exp.quantity));
-                                    setEditExpUnit(String(exp.unit_price));
+                                    if (onEditExpense) {
+                                      onEditExpense(exp);
+                                    } else {
+                                      setEditingExpId(exp.id);
+                                      setEditExpLabel(exp.label);
+                                      setEditExpQty(String(exp.quantity));
+                                      setEditExpUnit(String(exp.unit_price));
+                                    }
                                   }}
                                   className={`text-right ${exp.status === 'a_facturer' ? 'hover:underline cursor-pointer' : 'cursor-default'}`}
-                                  title={exp.status === 'a_facturer' ? 'Cliquer pour modifier ce frais' : undefined}
+                                  title={exp.status === 'a_facturer' ? 'Cliquer pour modifier ce frais (date, montant, catégorie, SNCF, 50/50)' : undefined}
                                 >
                                   <span className="font-bold text-slate-900 block">
                                     {Number(exp.total_ht).toFixed(2).replace('.', ',')} € HT
@@ -3754,33 +3777,52 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                   </span>
                                 </button>
                                 {exp.status === 'a_facturer' && (
-                                  confirmDeleteExpenseId === exp.id ? (
-                                    <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDeleteExpense(exp.id)}
-                                        className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer"
-                                      >
-                                        Supprimer
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setConfirmDeleteExpenseId(null)}
-                                        className="px-1.5 py-0.5 bg-white hover:bg-slate-100 text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
-                                      >
-                                        Non
-                                      </button>
-                                    </span>
-                                  ) : (
+                                  <>
                                     <button
                                       type="button"
-                                      onClick={() => setConfirmDeleteExpenseId(exp.id)}
-                                      className="text-slate-300 hover:text-rose-600 p-1 cursor-pointer"
-                                      title="Supprimer ce frais"
+                                      onClick={() => {
+                                        if (onEditExpense) {
+                                          onEditExpense(exp);
+                                        } else {
+                                          setEditingExpId(exp.id);
+                                          setEditExpLabel(exp.label);
+                                          setEditExpQty(String(exp.quantity));
+                                          setEditExpUnit(String(exp.unit_price));
+                                        }
+                                      }}
+                                      className="text-slate-400 hover:text-[#0f3854] hover:bg-slate-100 rounded p-1 cursor-pointer"
+                                      title="Modifier ce frais (date, dossier, catégorie, montant, SNCF, répartition 50/50)"
                                     >
-                                      <Trash2 className="w-3.5 h-3.5" />
+                                      <Pencil className="w-3.5 h-3.5" />
                                     </button>
-                                  )
+                                    {confirmDeleteExpenseId === exp.id ? (
+                                      <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteExpense(exp.id)}
+                                          className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer"
+                                        >
+                                          Supprimer
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteExpenseId(null)}
+                                          className="px-1.5 py-0.5 bg-white hover:bg-slate-100 text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
+                                        >
+                                          Non
+                                        </button>
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteExpenseId(exp.id)}
+                                        className="text-slate-300 hover:text-rose-600 p-1 cursor-pointer"
+                                        title="Supprimer ce frais"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </>
                                 )}
                               </div>
                             </>

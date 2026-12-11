@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Lock, Plus, X, ArrowUp, ArrowDown, AlertTriangle } from 'lucide-react';
-import { Invoice } from '@shared/types.js';
+import { Invoice, ClientDirectoryEntry } from '@shared/types.js';
 import { formatClientAddressLines, hasMissingPostalCode } from '@shared/addressFormat.js';
+import { api } from '../api.js';
 
 export interface EditInvoiceSavePayload {
   id: string;
@@ -45,11 +46,14 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
   const [advance, setAdvance] = useState('0');
   const [lines, setLines] = useState<any[]>([]);
   const [saving, setSaving] = useState(false);
+  const [savedClients, setSavedClients] = useState<ClientDirectoryEntry[]>([]);
 
   useEffect(() => {
     if (!invoice) return;
+    api.getClients().then((list) => setSavedClients(list || [])).catch(() => {});
     setClientName(invoice.client_name || '');
-    setClientAddress(invoice.client_address || '');
+    const rawAddr = String(invoice.client_address || '').trim();
+    setClientAddress(rawAddr === '-' ? '' : rawAddr);
     setCaseTitle(invoice.case_title || '');
     setSubject(invoice.subject || '');
     setClientRef(invoice.client_ref || '');
@@ -71,6 +75,12 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
   const isSettled = invoice.status === 'regle' || invoice.status === 'regle_partiel';
   const previewLines = formatClientAddressLines(clientName, clientAddress);
   const missingPostalCode = hasMissingPostalCode(clientAddress);
+  const matchingClientEntry = savedClients.find(
+    (c) =>
+      c.billing_address?.trim() &&
+      (c.name.trim().toLowerCase() === clientName.trim().toLowerCase() ||
+        (clientName.trim().length >= 3 && c.name.toLowerCase().includes(clientName.trim().toLowerCase())))
+  );
 
   const moveLine = (idx: number, delta: -1 | 1) => {
     const targetIdx = idx + delta;
@@ -190,11 +200,26 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
               <label className="block font-bold text-slate-700 mb-1">Destinataire (Client facturé)</label>
               <input
                 type="text"
+                list="edit-invoice-clients-list"
                 value={clientName}
-                onChange={(e) => setClientName(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setClientName(val);
+                  const exact = savedClients.find(
+                    (c) => c.name.trim().toLowerCase() === val.trim().toLowerCase() && c.billing_address?.trim()
+                  );
+                  if (exact && !clientAddress.trim()) {
+                    setClientAddress(exact.billing_address.trim());
+                  }
+                }}
                 placeholder="ex: HELVETIA"
                 className="w-full rounded-lg border-slate-300 p-2 border bg-white font-semibold"
               />
+              <datalist id="edit-invoice-clients-list">
+                {savedClients.map((c) => (
+                  <option key={c.id} value={c.name} />
+                ))}
+              </datalist>
             </div>
             <div>
               <label className="block font-bold text-slate-700 mb-1">
@@ -205,12 +230,29 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
                 value={clientAddress}
                 onChange={(e) => setClientAddress(e.target.value)}
                 placeholder={"25 Quai Lamandé\n76600 LE HAVRE"}
-                className="w-full rounded-lg border-slate-300 p-2 border bg-white leading-snug"
+                className={`w-full rounded-lg p-2 border bg-white leading-snug ${!clientAddress.trim() ? 'border-amber-400 ring-1 ring-amber-200' : 'border-slate-300'}`}
               />
+              {!clientAddress.trim() && (
+                <div className="mt-1.5 flex flex-col gap-1.5 px-2.5 py-2 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-[11px]">
+                  <div className="flex items-start gap-1.5 font-semibold">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                    <span>Aucune adresse renseignée : la facture n&apos;affichera que le nom du client.</span>
+                  </div>
+                  {matchingClientEntry && (
+                    <button
+                      type="button"
+                      onClick={() => setClientAddress(matchingClientEntry.billing_address.trim())}
+                      className="self-start px-2 py-1 rounded bg-white border border-amber-300 hover:bg-amber-100 text-[11px] font-bold text-[#0f3854] cursor-pointer"
+                    >
+                      Remplir l&apos;adresse mémorisée ({matchingClientEntry.name})
+                    </button>
+                  )}
+                </div>
+              )}
               {previewLines.length > 0 && (
                 <div className="mt-1.5 p-2 rounded-lg bg-white border border-slate-200/80 text-[11px] text-slate-600 leading-tight">
                   <div className="text-[9px] uppercase font-bold text-slate-400 mb-0.5">
-                    Aperçu exact bloc destinataire Word
+                    Aperçu exact bloc destinataire Word &amp; PDF
                   </div>
                   {previewLines.map((line, i) => (
                     <div key={i} className={i === 0 && clientName.trim() ? 'font-semibold text-slate-800' : ''}>

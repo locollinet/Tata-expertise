@@ -119,8 +119,22 @@ export const api = {
   deleteActivity: (id: string) => fetchJSON<{ message: string }>(`/activities/${id}`, {
     method: 'DELETE',
   }),
+  splitActivity: (id: string, data: { target_mission_id: string; keep_percent?: number }) =>
+    fetchJSON<{ original_id: string; created_id: string; message: string }>(`/activities/${id}/split`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
 
   // Expenses
+  getExpenses: (status?: string) =>
+    fetchJSON<Array<Expense & {
+      mission_title?: string;
+      insurance_client?: string;
+      insured_party?: string;
+      mission_status?: string;
+      invoice_number?: string | null;
+      invoice_status?: string | null;
+    }>>(status ? `/expenses?status=${encodeURIComponent(status)}` : '/expenses'),
   addExpense: async (data: Partial<Expense> & { receiptFile?: File | null }) => {
     if (data.receiptFile) {
       const fd = new FormData();
@@ -132,6 +146,12 @@ export const api = {
       if (data.unit_price !== undefined) fd.append('unit_price', String(data.unit_price));
       if (data.vat_rate !== undefined) fd.append('vat_rate', String(data.vat_rate));
       if (data.is_refacturable !== undefined) fd.append('is_refacturable', String(data.is_refacturable));
+      if (data.actual_cost_ttc !== undefined && data.actual_cost_ttc !== null) {
+        fd.append('actual_cost_ttc', String(data.actual_cost_ttc));
+      }
+      if (data.sncf_discount_applied !== undefined) {
+        fd.append('sncf_discount_applied', String(data.sncf_discount_applied));
+      }
       fd.append('receipt', data.receiptFile);
       await ensureServerHydratedBeforeWrite();
       const res = await fetch(`${BASE_URL}/expenses`, { method: 'POST', body: fd });
@@ -158,11 +178,16 @@ export const api = {
     method: 'PUT',
     body: JSON.stringify(data),
   }),
+  splitExpense: (id: string, data: { target_mission_id: string; keep_percent?: number }) =>
+    fetchJSON<{ original_id: string; created_id: string; message: string }>(`/expenses/${id}/split`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
   deleteExpense: async (id: string) => {
-    const res = await fetchJSON<{ message: string; receipt_filename?: string | null }>(`/expenses/${id}`, {
+    const res = await fetchJSON<{ message: string; receipt_filename?: string | null; receipt_still_used?: boolean }>(`/expenses/${id}`, {
       method: 'DELETE',
     });
-    if (res.receipt_filename) await deleteFileFromCloudStorage(res.receipt_filename);
+    if (res.receipt_filename && !res.receipt_still_used) await deleteFileFromCloudStorage(res.receipt_filename);
     return res;
   },
   uploadExpenseReceipt: async (id: string, file: File) => {
