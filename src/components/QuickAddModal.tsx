@@ -19,6 +19,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { Mission, Activity, ACTIVITY_CATEGORY_LABELS, ActivityCategory } from '@shared/types.js';
+import { QUICK_HOURS_PRESETS } from '@shared/hoursPresets.js';
 import { api } from '../api.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac, mirrorEvidenceToFirestore } from '../utils/localFolderSync.js';
 import { uploadFileToCloudStorage } from '../utils/storageSync.js';
@@ -119,15 +120,6 @@ const EXPENSE_DEFAULTS: Record<
   taxi: { label: 'Taxi', vatRate: 0.2 },
   autre: { label: 'Autre frais de mission', vatRate: 0.2 },
 };
-
-const QUICK_HOURS_PRESETS = [
-  { label: '30m', val: '0.5' },
-  { label: '1h', val: '1' },
-  { label: '1,5h', val: '1.5' },
-  { label: '2h', val: '2' },
-  { label: '3,5h', val: '3.5' },
-  { label: '7h', val: '7' },
-];
 
 function createDefaultRow(
   kind: 'activity' | 'expense',
@@ -524,9 +516,24 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
 
   const handleRowMissionChange = (rowId: string, nextMissionId: string) => {
     updateRow(rowId, (r) => {
-      const mObj = nextMissionId !== 'CABINET' ? missionById.get(nextMissionId) : null;
+      if (nextMissionId === 'CABINET') {
+        const wasKmOrDefault = r.expCategory === 'km';
+        return {
+          ...r,
+          kind: 'expense',
+          missionId: 'CABINET',
+          expCategory: wasKmOrDefault ? 'autre' : r.expCategory,
+          expLabel:
+            wasKmOrDefault || !r.expLabel || r.expLabel === 'Frais kilométriques'
+              ? 'Frais généraux cabinet'
+              : r.expLabel,
+          expQty: wasKmOrDefault ? '1' : r.expQty || '1',
+          expUnitPrice: wasKmOrDefault ? '' : r.expUnitPrice,
+        };
+      }
+      const mObj = missionById.get(nextMissionId) || null;
       const nextUnitPrice =
-        r.kind === 'expense' && r.expCategory === 'km' && nextMissionId !== 'CABINET'
+        r.kind === 'expense' && r.expCategory === 'km'
           ? String(mObj?.custom_km_rate || 0.95)
           : r.expUnitPrice;
       return {
@@ -771,6 +778,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
           subFolder: 'Justificatifs',
           fileName: `${r.date}_Cabinet_${r.receiptFile.name}`,
           data: r.receiptFile,
+          nativeOnly: true,
         });
       }
       return;
@@ -795,6 +803,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
         subFolder: 'Justificatifs',
         fileName: `${r.date}_${mObj?.code || 'Frais'}_${r.receiptFile.name}`,
         data: r.receiptFile,
+        nativeOnly: true,
       });
     }
   };
@@ -948,6 +957,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
           subFolder: 'Justificatifs',
           fileName: `${photoDate}_${mObj?.code || 'Frais'}_${photoFile.name}`,
           data: photoFile,
+          nativeOnly: true,
         });
       } else {
         await syncFileToLocalMacFolder({
@@ -955,6 +965,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
           subFolder: photoType === 'emargement' ? "Opérations d'expertise" : 'RCI-Photos',
           fileName: photoFile.name,
           data: photoFile,
+          nativeOnly: true,
         });
       }
 
@@ -1169,8 +1180,8 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                     key={p.val}
                     type="button"
                     onClick={() => setEditHours(p.val)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer ${
-                      editHours === p.val
+                    className={`px-1.5 py-1 rounded-lg text-[11px] font-mono font-semibold border cursor-pointer ${
+                      editHours.replace(',', '.') === p.val
                         ? 'bg-[#0f3854] text-white border-[#0f3854]'
                         : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                     }`}
@@ -1463,8 +1474,8 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                                 key={p.val}
                                 type="button"
                                 onClick={() => updateRow(row.id, (r) => ({ ...r, hours: p.val }))}
-                                className={`px-2 py-1 rounded-md text-[11px] font-mono font-semibold border transition-colors cursor-pointer ${
-                                  row.hours === p.val
+                                className={`px-1.5 py-1 rounded-md text-[11px] font-mono font-semibold border transition-colors cursor-pointer ${
+                                  row.hours.replace(',', '.') === p.val
                                     ? 'bg-[#0f3854] text-white border-[#0f3854]'
                                     : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
                                 }`}
@@ -1498,7 +1509,9 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                             aria-label="Nature de frais"
                             className="w-full text-xs rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-medium text-slate-800 focus:outline-none focus:border-[#0f3854]"
                           >
-                            <option value="km">Frais km ({mObj?.custom_km_rate || 0.95} €/km)</option>
+                            {row.missionId !== 'CABINET' && (
+                              <option value="km">Frais km ({mObj?.custom_km_rate || 0.95} €/km)</option>
+                            )}
                             <option value="train">Train</option>
                             <option value="peage">Péage</option>
                             <option value="parking">Parking</option>
@@ -1506,7 +1519,9 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                             <option value="hotel">Hôtel</option>
                             <option value="taxi">Taxi</option>
                             <option value="location_voiture">Location voiture</option>
-                            <option value="autre">Autre frais</option>
+                            <option value="autre">
+                              {row.missionId === 'CABINET' ? 'Frais généraux / Autre' : 'Autre frais'}
+                            </option>
                           </select>
                         </div>
 
@@ -1554,8 +1569,27 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                           </div>
                         </div>
 
-                        {/* Libellé + Justificatif (TVA 20% appliquée automatiquement) */}
+                        {/* Libellé + TVA (pour Cabinet) + Justificatif */}
                         <div className="col-span-2 sm:col-span-5 flex items-center gap-1.5">
+                          {row.missionId === 'CABINET' && (
+                            <select
+                              value={String(row.expVatRate)}
+                              onChange={(e) =>
+                                updateRow(row.id, (r) => ({
+                                  ...r,
+                                  expVatRate: parseFloat(e.target.value) || 0,
+                                }))
+                              }
+                              aria-label="Taux de TVA"
+                              title="Taux de TVA"
+                              className="shrink-0 text-[11px] font-mono font-semibold rounded-lg border border-slate-300 bg-white px-1.5 py-1.5 text-slate-800 focus:outline-none focus:border-[#0f3854]"
+                            >
+                              <option value="0.2">TVA 20%</option>
+                              <option value="0.1">TVA 10%</option>
+                              <option value="0.055">TVA 5,5%</option>
+                              <option value="0">TVA 0%</option>
+                            </select>
+                          )}
                           <input
                             type="text"
                             value={row.expLabel}

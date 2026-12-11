@@ -37,13 +37,42 @@ export function formatClientAddressLines(clientName: string, rawAddress: string)
       .filter(Boolean);
 
     for (const part of commaParts) {
-      // Préfixe gourmand (.+) pour toujours cibler le DERNIER bloc "5 chiffres + nom de ville"
+      // 1. Cas d'une boîte postale collée à un code postal (ex: "CS 9139775634 PARIS cedex 13", "BP8002462101 CALAIS", "CS 30 00459 777 – Lille")
+      const gluedBoxMatch = part.match(
+        /^(.*?(?:\b|(?<=[a-zà-ÿ]))(?:CS|C\.S\.|BP|B\.P\.|TSA)\s*\d{2}\s?\d{3})\s*(\d{2}\s?\d{3}(?:\s*[-–—]\s*|\s+)[A-Za-zÀ-ÿ].*)$/i
+      );
+      if (gluedBoxMatch) {
+        const boxPart = gluedBoxMatch[1].replace(/[\s,;—–\-/]+$/, '').trim();
+        const cityPart = gluedBoxMatch[2].replace(/^\s*[-–—/]\s*/, '').trim();
+        if (boxPart && cityPart) {
+          expanded.push(boxPart);
+          expanded.push(cityPart);
+          continue;
+        }
+      }
+
+      // 2. Cas d'un code postal collé directement à la rue (ex: "120-122 rue Réaumur75002 PARIS", "313 Terrasses de l’arche92727 NANTERRE")
+      const gluedStreetMatch = part.match(
+        /^(.+[A-Za-zÀ-ÿ’.)])(\d{2}\s?\d{3}\s+[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9'’.\-()\s]*)$/
+      );
+      if (gluedStreetMatch) {
+        const streetPart = gluedStreetMatch[1].replace(/[\s,;—–\-/]+$/, '').trim();
+        const cityPart = gluedStreetMatch[2].trim();
+        const isPostalBoxPrefix = /\b(?:CS|C\.S\.|BP|B\.P\.|TSA)\s*$/i.test(streetPart);
+        if (streetPart.length >= 4 && !isPostalBoxPrefix) {
+          expanded.push(streetPart);
+          expanded.push(cityPart);
+          continue;
+        }
+      }
+
+      // 3. Préfixe gourmand (.+) pour toujours cibler le DERNIER bloc "5 chiffres (avec ou sans espace) + nom de ville"
       // (et ne jamais couper entre CS / BP / TSA et son numéro à 5 chiffres).
       const cpMatch = part.match(
-        /^(.+)(?:\s*[-–—/]\s*|\s+)(\d{5}\s+[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9'’.\-()\s]*)$/
+        /^(.+)(?:\s*[-–—/]\s*|\s+)(\d{2}\s?\d{3}\s+[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9'’.\-()\s]*)$/
       );
       if (cpMatch) {
-        const streetPart = cpMatch[1].replace(/[\s,;—–\-\/]+$/, '').trim();
+        const streetPart = cpMatch[1].replace(/[\s,;—–\-/]+$/, '').trim();
         const cityPart = cpMatch[2].trim();
         const isPostalBoxPrefix = /\b(?:CS|C\.S\.|BP|B\.P\.|TSA)\s*$/i.test(streetPart);
         if (streetPart.length >= 4 && !/^\d+$/.test(streetPart) && !isPostalBoxPrefix) {
@@ -64,6 +93,19 @@ export function formatClientAddressLines(clientName: string, rawAddress: string)
     }
   }
   return result;
+}
+
+/**
+ * Détecte si une adresse non vide semble dépourvue de code postal (français à 5 chiffres
+ * avec ou sans espace, ou étranger à 4-5 chiffres type L-2453 / 1000 Bruxelles).
+ */
+export function hasMissingPostalCode(rawAddress: string): boolean {
+  const trimmed = String(rawAddress || '').trim();
+  if (!trimmed) return false;
+  const formatted = formatClientAddressLines('', trimmed).join('\n');
+  const hasFrPostal = /\b\d{2}[\s\u00a0]?\d{3}\b/.test(formatted);
+  const hasIntlPostal = /\b(?:[A-Z]{1,2}-?)?\d{4,5}\b/.test(formatted);
+  return !hasFrPostal && !hasIntlPostal;
 }
 
 /**

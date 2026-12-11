@@ -915,6 +915,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                 subFolder: 'Justificatifs',
                 fileName: `${actionCard.payload?.date || month}_${missionCode}_${safeName}`,
                 data: blob,
+                nativeOnly: true,
               });
             } else {
               const targetSub = getMacSubFolderForEvidence({
@@ -926,6 +927,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                 subFolder: targetSub,
                 fileName: safeName,
                 data: blob,
+                nativeOnly: true,
               });
             }
           }

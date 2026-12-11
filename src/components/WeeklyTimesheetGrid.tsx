@@ -22,6 +22,7 @@ import {
   Mission,
 } from '@shared/types.js';
 import { compareMissionCodesChrono } from '@shared/missionOrder.js';
+import { QUICK_HOURS_PRESETS } from '@shared/hoursPresets.js';
 import { api } from '../api.js';
 import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 
@@ -67,8 +68,6 @@ const SHORT_CATEGORY_MAP: Record<string, string> = {
   reunion: 'Réunion',
   echanges_tel: 'Échanges',
 };
-
-const QUICK_HOURS = ['0.5', '1', '1.5', '2', '3.5', '7'];
 
 const DAY_NAMES_SHORT = ['Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam', 'Dim'];
 const MONTH_NAMES_SHORT = [
@@ -1144,19 +1143,19 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
                 </div>
 
                 {/* Quick duration buttons */}
-                <div className="grid grid-cols-6 gap-1.5">
-                  {QUICK_HOURS.map((h) => (
+                <div className="grid grid-cols-4 gap-1.5">
+                  {QUICK_HOURS_PRESETS.map((p) => (
                     <button
-                      key={h}
+                      key={p.val}
                       type="button"
-                      onClick={() => setNewHours(h)}
-                      className={`py-2 rounded-xl text-xs font-bold font-mono tabular-nums border transition-colors cursor-pointer ${
-                        newHours.replace(',', '.') === h
+                      onClick={() => setNewHours(p.val)}
+                      className={`py-1.5 rounded-xl text-[11px] font-bold font-mono tabular-nums border transition-colors cursor-pointer ${
+                        newHours.replace(',', '.') === p.val
                           ? 'bg-[#0f3854] text-white border-[#0f3854]'
                           : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      {h.replace('.', ',')}h
+                      {p.label}
                     </button>
                   ))}
                 </div>

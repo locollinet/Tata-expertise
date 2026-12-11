@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { Receipt, Check, Download, AlertCircle, X, CornerDownRight, ShieldCheck, Search, Edit3, Layers, ArrowRight, ChevronDown, ChevronUp, Trash2 } from 'lucide-react';
 import { Invoice, Mission } from '@shared/types.js';
 import { buildDefaultInvoiceCaseTitle } from '@shared/addressFormat.js';
+import { isInvoiceOverdue4Months } from '@shared/invoiceUtils.js';
 import { api } from '../api.js';
 import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 import { syncFileToLocalMacFolder, syncComptaFileToMac } from '../utils/localFolderSync.js';
@@ -98,6 +99,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [prepBusyMode, setPrepBusyMode] = useState<'draft' | 'emit' | null>(null);
   const [registerFilter, setRegisterFilter] = useState<string | 'all'>('all');
   const [yearFilter, setYearFilter] = useState<string>('2026');
+  const [overdueOnly, setOverdueOnly] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState<number>(100);
   const [invoiceSearchQuery, setInvoiceSearchQuery] = useState('');
 
@@ -228,14 +230,22 @@ export const BillingView: React.FC<BillingViewProps> = ({
     return Array.from(yrs).sort((a, b) => b.localeCompare(a));
   }, [invoices]);
 
+  const overdue4MonthsCount = useMemo(
+    () => invoices.filter((inv) => isInvoiceOverdue4Months(inv)).length,
+    [invoices]
+  );
+
   const displayedInvoices = useMemo(() => {
     let list = invoices;
+    if (overdueOnly) {
+      list = list.filter((inv) => isInvoiceOverdue4Months(inv));
+    }
     if (registerFilter !== 'all') {
       list = list.filter(inv => (inv.mission_code || '').toLowerCase() === registerFilter.toLowerCase());
     }
     const q = invoiceSearchQuery.trim().toLowerCase();
-    // When searching across all invoices or filtering a specific dossier, search all years unless explicitly narrowed
-    if (yearFilter !== 'all' && !q && registerFilter === 'all') {
+    // When searching across all invoices, filtering a specific dossier, or viewing overdue >4m, search all years
+    if (yearFilter !== 'all' && !q && registerFilter === 'all' && !overdueOnly) {
       list = list.filter(inv => String(inv.invoice_number || inv.date || '').startsWith(yearFilter));
     }
     if (!q) return list;
@@ -245,7 +255,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
       (inv.client_name || '').toLowerCase().includes(q) ||
       (inv.subject || '').toLowerCase().includes(q)
     );
-  }, [invoices, registerFilter, yearFilter, invoiceSearchQuery]);
+  }, [invoices, registerFilter, yearFilter, invoiceSearchQuery, overdueOnly]);
 
   const paginatedInvoices = useMemo(() => displayedInvoices.slice(0, visibleLimit), [displayedInvoices, visibleLimit]);
 
@@ -1655,8 +1665,25 @@ export const BillingView: React.FC<BillingViewProps> = ({
               )}
             </div>
 
-            {/* Boutons rapides : Toutes les factures vs Dossier actif + Menu déroulant */}
+            {/* Boutons rapides : Impayées > 4 mois + Toutes les factures vs Dossier actif + Menu déroulant */}
             <div className="flex flex-wrap items-center gap-1.5">
+              {(overdue4MonthsCount > 0 || overdueOnly) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOverdueOnly((v) => !v);
+                    setVisibleLimit(100);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                    overdueOnly
+                      ? 'bg-rose-600 text-white border-rose-600 shadow-2xs'
+                      : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                  }`}
+                  title="Afficher uniquement les factures impayées ou partielles émises depuis plus de 4 mois (toutes années)"
+                >
+                  Impayées &gt; 4 mois ({overdue4MonthsCount})
+                </button>
+              )}
               {currentMissionCode && (
                 <button
                   type="button"
@@ -1760,6 +1787,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   const isPaid = inv.status === 'regle';
                   const isPartial = inv.status === 'regle_partiel';
                   const isCancelled = inv.status === 'annule';
+                  const isOverdue4m = isInvoiceOverdue4Months(inv);
                   const timePart =
                     inv.created_at && inv.created_at.includes('T')
                       ? inv.created_at.split('T')[1]?.slice(0, 5)
@@ -1832,6 +1860,11 @@ export const BillingView: React.FC<BillingViewProps> = ({
                             <span className="bg-amber-100 text-amber-900 px-2 py-0.5 rounded-full text-[10px] font-bold">
                               Partiel ({Number(inv.paid_amount || 0).toFixed(0)}/{Number(inv.net_payable || 0).toFixed(0)} €)
                             </span>
+                            {isOverdue4m && (
+                              <span className="mt-0.5 bg-rose-100 text-rose-800 border border-rose-200 px-1.5 py-0.2 rounded-full text-[9px] font-bold">
+                                &gt; 4 mois
+                              </span>
+                            )}
                             {inv.payment_date && (
                               <span className="text-[10px] text-amber-700 mt-0.5 font-mono">
                                 {inv.payment_date.split('-').reverse().join('/')}
@@ -1841,7 +1874,14 @@ export const BillingView: React.FC<BillingViewProps> = ({
                         ) : isCancelled ? (
                           <span className="bg-rose-100 text-rose-800 px-2 py-0.5 rounded-full text-[10px] font-bold">Annulé / Avoir</span>
                         ) : (
-                          <span className="bg-sky-100 text-sky-800 px-2 py-0.5 rounded-full text-[10px] font-bold">Émis (En attente)</span>
+                          <div className="inline-flex flex-col items-center">
+                            <span className="bg-sky-100 text-sky-800 px-2 py-0.5 rounded-full text-[10px] font-bold">Émis (En attente)</span>
+                            {isOverdue4m && (
+                              <span className="mt-0.5 bg-rose-100 text-rose-800 border border-rose-200 px-1.5 py-0.2 rounded-full text-[9px] font-bold">
+                                &gt; 4 mois
+                              </span>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">

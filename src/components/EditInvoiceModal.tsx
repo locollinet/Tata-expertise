@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { Lock, Plus, X } from 'lucide-react';
+import { Lock, Plus, X, ArrowUp, ArrowDown, AlertTriangle } from 'lucide-react';
 import { Invoice } from '@shared/types.js';
-import { formatClientAddressLines } from '@shared/addressFormat.js';
+import { formatClientAddressLines, hasMissingPostalCode } from '@shared/addressFormat.js';
 
 export interface EditInvoiceSavePayload {
   id: string;
@@ -64,6 +64,18 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
 
   const isSettled = invoice.status === 'regle' || invoice.status === 'regle_partiel';
   const previewLines = formatClientAddressLines(clientName, clientAddress);
+  const missingPostalCode = hasMissingPostalCode(clientAddress);
+
+  const moveLine = (idx: number, delta: -1 | 1) => {
+    const targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= lines.length) return;
+    setLines((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(targetIdx, 0, item);
+      return copy;
+    });
+  };
 
   const computedHT = isSettled
     ? Number(invoice.total_ht || 0)
@@ -197,6 +209,12 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
                   ))}
                 </div>
               )}
+              {missingPostalCode && (
+                <div className="mt-1.5 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>Code postal ou ville manquant(e) dans l&apos;adresse destinataire</span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -278,7 +296,7 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
                     <th className="py-2 px-2 text-center w-20">Tps (h)</th>
                     <th className="py-2 px-2 text-right w-28">Prix Unit. HT</th>
                     <th className="py-2 px-2.5 text-right w-28">Mt HT calculé</th>
-                    {!isSettled && <th className="py-2 px-2 w-8"></th>}
+                    {!isSettled && <th className="py-2 px-2 w-20 text-center">Ordre</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -348,13 +366,34 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
                         </td>
                         {!isSettled && (
                           <td className="p-1.5 text-center">
-                            <button
-                              type="button"
-                              onClick={() => setLines(lines.filter((_, i) => i !== idx))}
-                              className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                            >
-                              ×
-                            </button>
+                            <div className="inline-flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                onClick={() => moveLine(idx, -1)}
+                                disabled={idx === 0}
+                                title="Monter la ligne"
+                                className="p-1 rounded text-slate-400 hover:text-[#0f3854] hover:bg-slate-100 disabled:opacity-25 disabled:cursor-not-allowed cursor-pointer"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => moveLine(idx, 1)}
+                                disabled={idx === lines.length - 1}
+                                title="Descendre la ligne"
+                                className="p-1 rounded text-slate-400 hover:text-[#0f3854] hover:bg-slate-100 disabled:opacity-25 disabled:cursor-not-allowed cursor-pointer"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setLines(lines.filter((_, i) => i !== idx))}
+                                title="Supprimer la ligne"
+                                className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </td>
                         )}
                       </tr>

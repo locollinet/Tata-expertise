@@ -9,6 +9,7 @@ import { apiRouter } from './api.ts';
 import { seedData } from './seed.ts';
 import { ensureDecember2026ExactSnapshot } from './decemberReconcile.ts';
 import { ensureExternalInvoices2026109And110, ensureExternalInvoice2026111 } from './externalInvoicesMigration.ts';
+import { ensureCleanBillingAddresses } from './addressCleanupMigration.ts';
 
 dotenv.config();
 
@@ -26,6 +27,7 @@ seedData();
 ensureDecember2026ExactSnapshot();
 ensureExternalInvoices2026109And110();
 ensureExternalInvoice2026111();
+ensureCleanBillingAddresses();
 
 app.use(cors());
 app.use(express.json());

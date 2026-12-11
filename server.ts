@@ -8,6 +8,7 @@ import { apiRouter } from './server/api.ts';
 import { seedData } from './server/seed.ts';
 import { ensureDecember2026ExactSnapshot } from './server/decemberReconcile.ts';
 import { ensureExternalInvoices2026109And110, ensureExternalInvoice2026111 } from './server/externalInvoicesMigration.ts';
+import { ensureCleanBillingAddresses } from './server/addressCleanupMigration.ts';
 
 dotenv.config();
 
@@ -39,6 +40,7 @@ try {
   ensureDecember2026ExactSnapshot();
   ensureExternalInvoices2026109And110();
   ensureExternalInvoice2026111();
+  ensureCleanBillingAddresses();
 } catch (e) {
   console.error('[VP Expertise] Error checking/seeding DB:', e);
 }

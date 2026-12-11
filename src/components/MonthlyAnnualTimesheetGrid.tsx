@@ -21,6 +21,7 @@ import {
   Mission,
 } from '@shared/types.js';
 import { compareMissionCodesChrono } from '@shared/missionOrder.js';
+import { QUICK_HOURS_PRESETS } from '@shared/hoursPresets.js';
 import { api } from '../api.js';
 import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 import type { WeeklyEnrichedActivity } from './WeeklyTimesheetGrid.js';
@@ -56,8 +57,6 @@ const EXCEL_CELL_PREFIX: Record<string, string> = {
   reunion: 'Réu',
   echanges_tel: 'Éch',
 };
-
-const QUICK_HOURS = ['0.5', '1', '1.5', '2', '3.5', '4', '7'];
 
 const MONTH_NAMES_FULL = [
   'Janvier',
@@ -1635,18 +1634,18 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
                       className="w-24 px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-sm font-mono font-bold text-slate-900 focus:outline-none focus:border-[#0f3854]"
                     />
                     <div className="flex flex-wrap gap-1">
-                      {QUICK_HOURS.map((qh) => (
+                      {QUICK_HOURS_PRESETS.map((p) => (
                         <button
-                          key={qh}
+                          key={p.val}
                           type="button"
-                          onClick={() => setCellHours(qh)}
+                          onClick={() => setCellHours(p.val)}
                           className={`px-2 py-1 rounded-lg text-[11px] font-mono font-semibold border transition-colors cursor-pointer ${
-                            cellHours.replace(',', '.') === qh
+                            cellHours.replace(',', '.') === p.val
                               ? 'bg-[#0f3854] text-white border-[#0f3854]'
                               : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                           }`}
                         >
-                          {qh.replace('.', ',')}h
+                          {p.label}
                         </button>
                       ))}
                     </div>

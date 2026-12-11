@@ -22,6 +22,10 @@ import {
   ensureExternalInvoice2026111,
   EXTERNAL_INVOICE_111_MIGRATION_KEY,
 } from './externalInvoicesMigration.ts';
+import {
+  ensureCleanBillingAddresses,
+  CLEAN_BILLING_ADDRESSES_MIGRATION_KEY,
+} from './addressCleanupMigration.ts';
 import { buildDefaultInvoiceCaseTitle } from '../shared/addressFormat.ts';
 
 export const apiRouter = Router();
@@ -6912,6 +6916,9 @@ apiRouter.post('/sync/import-state', (req, res) => {
       const incomingHasInv111Migration = Array.isArray(payload.sync_migrations) && payload.sync_migrations.some(
         (m: any) => m && m.key === EXTERNAL_INVOICE_111_MIGRATION_KEY && String(m.value) === '1'
       );
+      const incomingHasCleanAddrMigration = Array.isArray(payload.sync_migrations) && payload.sync_migrations.some(
+        (m: any) => m && m.key === CLEAN_BILLING_ADDRESSES_MIGRATION_KEY && String(m.value) === '1'
+      );
       if (hasUnsyncedLocalMutations) {
         return res.json({
           success: true,
@@ -6925,18 +6932,21 @@ apiRouter.post('/sync/import-state', (req, res) => {
         const decFix = ensureDecember2026ExactSnapshot({ markMutation: true });
         const extInvFix = ensureExternalInvoices2026109And110({ markMutation: true });
         const inv111Fix = ensureExternalInvoice2026111({ markMutation: true });
+        const addrFix = ensureCleanBillingAddresses({ markMutation: true });
         const needsPushForMigrations =
           decFix.applied ||
           extInvFix.applied ||
           inv111Fix.applied ||
+          addrFix.applied ||
           (!incomingHasDecMigration && getSyncMeta(DEC_2026_EXCEL_MIGRATION_KEY) === '1') ||
           (!incomingHasExtInvMigration && getSyncMeta(EXTERNAL_INVOICES_109_110_MIGRATION_KEY) === '1') ||
-          (!incomingHasInv111Migration && getSyncMeta(EXTERNAL_INVOICE_111_MIGRATION_KEY) === '1');
+          (!incomingHasInv111Migration && getSyncMeta(EXTERNAL_INVOICE_111_MIGRATION_KEY) === '1') ||
+          (!incomingHasCleanAddrMigration && getSyncMeta(CLEAN_BILLING_ADDRESSES_MIGRATION_KEY) === '1');
         return res.json({
           success: true,
           skipped: true,
           reason: 'already_up_to_date',
-          migrated: decFix.applied || extInvFix.applied || inv111Fix.applied,
+          migrated: decFix.applied || extInvFix.applied || inv111Fix.applied || addrFix.applied,
           needsCloudPush: needsPushForMigrations,
           missions: currentMissionsCount,
         });
@@ -7419,7 +7429,8 @@ apiRouter.post('/sync/import-state', (req, res) => {
     const decFix = ensureDecember2026ExactSnapshot({ markMutation: true });
     const extInvFix = ensureExternalInvoices2026109And110({ markMutation: true });
     const inv111Fix = ensureExternalInvoice2026111({ markMutation: true });
-    const anyMigrated = decFix.applied || extInvFix.applied || inv111Fix.applied;
+    const addrFix = ensureCleanBillingAddresses({ markMutation: true });
+    const anyMigrated = decFix.applied || extInvFix.applied || inv111Fix.applied || addrFix.applied;
 
     res.json({
       success: true,

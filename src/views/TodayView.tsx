@@ -374,6 +374,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
         subFolder: 'Justificatifs',
         fileName: `${expense.mission_code || 'Frais'}_${file.name}`,
         data: file,
+        nativeOnly: true,
       });
       setJustUploadedIds((prev) => ({ ...prev, [expense.id]: true }));
       onRefreshData?.();

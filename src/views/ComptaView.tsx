@@ -29,7 +29,7 @@ import { syncComptaFileToMac, isLocalSyncConnected, getLocalSyncFolderName } fro
 import { CloudFileAnchor } from '../components/CloudFileLink.js';
 
 export const ComptaView: React.FC = () => {
-  const [selectedMonth, setSelectedMonth] = useState('2026-10');
+  const [selectedMonth, setSelectedMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [activeSubTab, setActiveSubTab] = useState<'livre' | 'recurrents' | 'tva' | 'rapprochement'>('livre');
   const [receiptFilter, setReceiptFilter] = useState<'all' | 'missing'>('all');
   const [scopeFilter, setScopeFilter] = useState<'all' | 'entreprise' | 'dossiers' | 'recettes'>('all');
@@ -75,7 +75,7 @@ export const ComptaView: React.FC = () => {
   const [showAddModal, setShowAddModal] = useState(false);
   const [entryType, setEntryType] = useState<'depense' | 'recette'>('depense');
   const [entryFrequency, setEntryFrequency] = useState<RecurringFrequency>('ponctuel');
-  const [entryDate, setEntryDate] = useState('2026-10-15');
+  const [entryDate, setEntryDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [entryPiece, setEntryPiece] = useState('');
   const [entryInvoice, setEntryInvoice] = useState('');
   const [entryCode, setEntryCode] = useState('');
@@ -124,7 +124,8 @@ export const ComptaView: React.FC = () => {
   };
 
   useEffect(() => {
-    setEntryDate(`${selectedMonth}-15`);
+    const todayIso = new Date().toISOString().slice(0, 10);
+    setEntryDate(selectedMonth === todayIso.slice(0, 7) ? todayIso : `${selectedMonth}-15`);
     loadMonthData();
   }, [selectedMonth]);
 
@@ -287,6 +288,7 @@ export const ComptaView: React.FC = () => {
           subFolder: 'Justificatifs',
           fileName: `${entryDate}_${entryParty.replace(/[^a-zA-Z0-9_-]/g, '_')}_${entryReceiptFile.name}`,
           data: entryReceiptFile,
+          nativeOnly: true,
         });
       } else {
         res = await api.addAccountingEntry({
@@ -360,6 +362,7 @@ export const ComptaView: React.FC = () => {
         subFolder: 'Justificatifs',
         fileName: `${editDate}_${editParty.replace(/[^a-zA-Z0-9_-]/g, '_')}_${editReceiptFile.name}`,
         data: editReceiptFile,
+        nativeOnly: true,
       });
     } else {
       await api.updateAccountingEntry(editingEntry.id, {
@@ -392,6 +395,7 @@ export const ComptaView: React.FC = () => {
         subFolder: 'Justificatifs',
         fileName: `${entry.date}_${entry.party.replace(/[^a-zA-Z0-9_-]/g, '_')}_${file.name}`,
         data: file,
+        nativeOnly: true,
       });
       setFeedback(`Justificatif « ${file.name} » rattaché à « ${entry.object} » et classé dans Compta/${selectedMonth}/Justificatifs !`);
       setTimeout(() => setFeedback(null), 4000);
@@ -478,6 +482,7 @@ export const ComptaView: React.FC = () => {
   };
   const availableMonths: string[] = Array.from(
     new Set([
+      new Date().toISOString().slice(0, 7),
       '2026-12', '2026-11', '2026-10', '2026-09', '2026-08',
       ...(((data as any)?.available_months as string[] | undefined) || []),
     ])

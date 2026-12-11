@@ -739,6 +739,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
           subFolder: targetSub,
           fileName: macFileName,
           data: f,
+          nativeOnly: true,
         });
         await mirrorEvidenceToFirestore({
           missionId: mission.id,
@@ -1107,6 +1108,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
           subFolder: VALENTINE_FOLDERS.livrables,
           fileName: `${repDate}_${repFile.name}`,
           data: repFile,
+          nativeOnly: true,
         });
       }
 

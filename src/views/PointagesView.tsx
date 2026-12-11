@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { Activity, ActivityCategory, ACTIVITY_CATEGORY_LABELS, Mission } from '@shared/types.js';
 import { compareMissionCodesChrono } from '@shared/missionOrder.js';
+import { QUICK_HOURS_PRESETS } from '@shared/hoursPresets.js';
 import { api } from '../api.js';
 import { flushPendingSyncToFirestore } from '../utils/firestoreSync.js';
 import { WeeklyTimesheetGrid } from '../components/WeeklyTimesheetGrid.js';
@@ -657,33 +658,8 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
             </select>
           </div>
 
-          {/* Heures rapides + champ */}
-          <div className="md:col-span-2 flex items-center gap-1">
-            {['0.5', '1', '1.5', '2'].map((h) => (
-              <button
-                key={h}
-                type="button"
-                onClick={() => setExpressHours(h)}
-                className={`px-1.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
-                  expressHours === h
-                    ? 'bg-[#0f3854] text-white border-[#0f3854]'
-                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                }`}
-              >
-                {h.replace('.', ',')}h
-              </button>
-            ))}
-            <input
-              type="text"
-              value={expressHours}
-              onChange={(e) => setExpressHours(e.target.value)}
-              title="Durée en heures"
-              className="w-12 text-center py-1.5 px-1 text-xs font-bold bg-white border border-slate-200 rounded-lg text-slate-900"
-            />
-          </div>
-
           {/* Date + Mémo + Submit */}
-          <div className="md:col-span-4 flex items-center gap-1.5">
+          <div className="md:col-span-6 flex items-center gap-1.5">
             <input
               type="date"
               value={expressDate}
@@ -704,6 +680,37 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
             >
               {expressSaving ? '...' : '+ Pointer'}
             </button>
+          </div>
+
+          {/* Heures rapides + champ (ligne complète pour accueillir les 8 boutons confortablement) */}
+          <div className="md:col-span-12 flex flex-wrap items-center gap-1.5 pt-0.5">
+            <span className="text-[11px] font-semibold text-slate-500 mr-0.5">Durée :</span>
+            {QUICK_HOURS_PRESETS.map((p) => (
+              <button
+                key={p.val}
+                type="button"
+                onClick={() => setExpressHours(p.val)}
+                className={`px-2 py-1 rounded-lg text-[11px] font-mono font-bold border transition-colors cursor-pointer ${
+                  expressHours.replace(',', '.') === p.val
+                    ? 'bg-[#0f3854] text-white border-[#0f3854]'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+            <div className="relative w-16 shrink-0">
+              <input
+                type="text"
+                value={expressHours}
+                onChange={(e) => setExpressHours(e.target.value)}
+                title="Durée en heures"
+                className="w-full text-center py-1 pl-1.5 pr-4 text-xs font-mono font-bold bg-white border border-slate-200 rounded-lg text-slate-900"
+              />
+              <span className="text-[10px] font-mono text-slate-400 absolute right-1.5 top-1/2 -translate-y-1/2 pointer-events-none">
+                h
+              </span>
+            </div>
           </div>
         </div>
       </form>
