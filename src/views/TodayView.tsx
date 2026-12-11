@@ -986,7 +986,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <div className="flex items-center space-x-2 min-w-0">
                 <Wallet className="w-4 h-4 text-[#0f3854] shrink-0" />
                 <h2 className="text-xs font-bold text-slate-900 uppercase tracking-wide truncate">
-                  Factures en attente de règlement
+                  Factures en attente d&apos;encaissement
                 </h2>
               </div>
               <button
@@ -1001,7 +1001,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
             {(summary.unpaid_invoices || []).length === 0 ? (
               <div className="py-4 text-center text-slate-500">
                 <CheckCircle2 className="w-5 h-5 text-emerald-500 mx-auto mb-1" />
-                <p className="text-xs font-medium">Toutes vos notes d'honoraires émises sont réglées.</p>
+                <p className="text-xs font-medium">Toutes vos notes d&apos;honoraires émises sont encaissées.</p>
               </div>
             ) : (
               <>

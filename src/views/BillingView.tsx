@@ -1027,7 +1027,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
             <span>Notes d'honoraires & Facturation</span>
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Format officiel Century Gothic (.docx), gestion des acomptes et suivi des règlements.
+            Format officiel Century Gothic (PDF &amp; Word .docx), gestion des acomptes et suivi des encaissements.
           </p>
         </div>
       </div>
@@ -1047,7 +1047,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 </span>
               </h2>
               <p className="text-xs text-amber-900/90 mt-0.5">
-                Un brouillon n&apos;est pas encore officiel en comptabilité : vérifiez le Word (.docx) ou ajustez l&apos;adresse/les lignes, puis cliquez sur <strong>Valider &amp; Émettre</strong> (ou <strong>Annuler</strong> pour libérer les pointages).
+                Un brouillon n&apos;est pas encore officiel en comptabilité : vérifiez le PDF ou le Word (.docx), ajustez l&apos;adresse/les lignes, puis cliquez sur <strong>Valider &amp; Émettre</strong> (ou <strong>Annuler</strong> pour libérer les pointages).
               </p>
             </div>
           </div>
@@ -2133,7 +2133,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 <span>
                   {prepBusyMode === 'emit'
                     ? 'Émission en cours…'
-                    : 'Émettre la facture & télécharger Word'}
+                    : 'Émettre la facture (PDF / Word)'}
                 </span>
               </button>
               <button
@@ -2199,7 +2199,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
               </h2>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Téléchargement Word (.docx), ajustement avant émission et suivi des règlements.
+              Export PDF et Word (.docx), ajustement avant émission et suivi des encaissements.
             </p>
           </div>
 
@@ -2773,7 +2773,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                           <span>{spName} : {spAmt.toFixed(2).replace('.', ',')} €</span>
                           {sp.paid && sp.paid_date && (
                             <span className="ml-1 text-[10px]">
-                              (réglé {String(sp.paid_date).split('-').reverse().join('/')})
+                              (encaissé {String(sp.paid_date).split('-').reverse().join('/')})
                             </span>
                           )}
                         </button>
@@ -2802,7 +2802,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-slate-600 mb-1 font-medium">Mode de règlement</label>
+                    <label className="block text-slate-600 mb-1 font-medium">Mode d&apos;encaissement</label>
                     <select
                       value={paymentMethod}
                       onChange={(e) => setPaymentMethod(e.target.value)}
@@ -2817,7 +2817,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-slate-600 mb-1 font-medium">Montant reçu sur ce règlement (€) *</label>
+                    <label className="block text-slate-600 mb-1 font-medium">Montant reçu sur cet encaissement (€) *</label>
                     <input
                       type="text"
                       value={paymentAmount}

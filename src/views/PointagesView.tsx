@@ -135,6 +135,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
   const [activities, setActivities] = useState<EnrichedActivity[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDeleteActivityId, setConfirmDeleteActivityId] = useState<string | null>(null);
 
   const [viewMode, setViewMode] = useState<PointagesViewMode>(
     () => initialViewMode || loadSavedPointagesViewMode()
@@ -451,9 +452,6 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
 
   const handleDeleteActivity = async (act: EnrichedActivity) => {
     if (act.status !== 'a_facturer') return;
-    if (!window.confirm(`Supprimer le pointage du ${formatDateFr(act.date)} (${formatHoursFr(act.hours)} h sur ${act.mission_code}) ?`)) {
-      return;
-    }
     setDeletingId(act.id);
     try {
       await api.deleteActivity(act.id);
@@ -464,6 +462,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
       setError(err?.message || 'Erreur lors de la suppression du pointage.');
     } finally {
       setDeletingId(null);
+      setConfirmDeleteActivityId(null);
     }
   };
 
@@ -1110,15 +1109,35 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                                             >
                                               <Pencil className="w-3.5 h-3.5" />
                                             </button>
-                                            <button
-                                              type="button"
-                                              disabled={deletingId === act.id}
-                                              onClick={() => handleDeleteActivity(act)}
-                                              title="Supprimer ce pointage"
-                                              className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer disabled:opacity-40"
-                                            >
-                                              <Trash2 className="w-3.5 h-3.5" />
-                                            </button>
+                                            {confirmDeleteActivityId === act.id ? (
+                                              <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5">
+                                                <button
+                                                  type="button"
+                                                  disabled={deletingId === act.id}
+                                                  onClick={() => handleDeleteActivity(act)}
+                                                  className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer disabled:opacity-40"
+                                                >
+                                                  Supprimer
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setConfirmDeleteActivityId(null)}
+                                                  className="px-1.5 py-0.5 bg-white hover:bg-slate-100 text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
+                                                >
+                                                  Non
+                                                </button>
+                                              </span>
+                                            ) : (
+                                              <button
+                                                type="button"
+                                                disabled={deletingId === act.id}
+                                                onClick={() => setConfirmDeleteActivityId(act.id)}
+                                                title="Supprimer ce pointage"
+                                                className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer disabled:opacity-40"
+                                              >
+                                                <Trash2 className="w-3.5 h-3.5" />
+                                              </button>
+                                            )}
                                           </div>
                                         )}
                                       </td>
@@ -1224,15 +1243,35 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
-                          <button
-                            type="button"
-                            disabled={deletingId === act.id}
-                            onClick={() => handleDeleteActivity(act)}
-                            title="Supprimer ce pointage"
-                            className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer disabled:opacity-40"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {confirmDeleteActivityId === act.id ? (
+                            <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5">
+                              <button
+                                type="button"
+                                disabled={deletingId === act.id}
+                                onClick={() => handleDeleteActivity(act)}
+                                className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer disabled:opacity-40"
+                              >
+                                Supprimer
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteActivityId(null)}
+                                className="px-1.5 py-0.5 bg-white hover:bg-slate-100 text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
+                              >
+                                Non
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={deletingId === act.id}
+                              onClick={() => setConfirmDeleteActivityId(act.id)}
+                              title="Supprimer ce pointage"
+                              className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer disabled:opacity-40"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       )}
                     </td>

@@ -160,8 +160,8 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
             </h3>
             <p className="text-[11px] text-slate-500">
               {isSettled
-                ? "Facture déjà réglée : vous pouvez corriger le destinataire, l'adresse ou l'objet et retélécharger le Word."
-                : "Corrigez librement l'adresse client, la date, l'objet, les heures (Tps) ou les montants : le Word (.docx) et les totaux se mettent à jour automatiquement."}
+                ? "Facture déjà encaissée : vous pouvez corriger le destinataire, l'adresse ou l'objet et retélécharger le PDF ou le Word."
+                : "Corrigez librement l'adresse client, la date, l'objet, les heures (Tps) ou les montants : le PDF, le Word (.docx) et les totaux se mettent à jour automatiquement."}
             </p>
           </div>
           <button
@@ -177,8 +177,8 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
           <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px]">
             <Lock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
-              <span className="font-bold">Montants verrouillés (facture {invoice.status === 'regle' ? 'réglée' : 'partiellement réglée'}) :</span>{' '}
-              les lignes, la date et l&apos;acompte ne sont plus modifiables afin de préserver la cohérence avec le règlement enregistré en comptabilité. Pour modifier un montant, émettez un avoir.
+              <span className="font-bold">Montants verrouillés (facture {invoice.status === 'regle' ? 'encaissée' : 'partiellement encaissée'}) :</span>{' '}
+              les lignes, la date et l&apos;acompte ne sont plus modifiables afin de préserver la cohérence avec l&apos;encaissement enregistré en comptabilité. Pour modifier un montant, émettez un avoir.
             </div>
           </div>
         )}

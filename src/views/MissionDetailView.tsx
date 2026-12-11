@@ -219,6 +219,9 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
 
   const [expandedMissionInvoiceId, setExpandedMissionInvoiceId] = useState<string | null>(null);
   const [confirmCancelInvoiceId, setConfirmCancelInvoiceId] = useState<string | null>(null);
+  const [confirmDeleteActivityId, setConfirmDeleteActivityId] = useState<string | null>(null);
+  const [confirmDeleteExpenseId, setConfirmDeleteExpenseId] = useState<string | null>(null);
+  const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
   const [invoiceActionBusyId, setInvoiceActionBusyId] = useState<string | null>(null);
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
   const rawSubtab = new URLSearchParams(window.location.search).get('subtab');
@@ -866,10 +869,10 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
     }
   };
 
-  const handleDeleteExpense = async (expId: string, label: string) => {
-    if (!window.confirm(`Supprimer le frais « ${label} » ?`)) return;
+  const handleDeleteExpense = async (expId: string) => {
     try {
       await api.deleteExpense(expId);
+      setConfirmDeleteExpenseId(null);
       showToast('Frais supprimé.');
       loadData();
       onDataChanged?.();
@@ -878,10 +881,10 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
     }
   };
 
-  const handleDeleteActivity = async (actId: string, label: string) => {
-    if (!window.confirm(`Supprimer le pointage « ${label} » ?`)) return;
+  const handleDeleteActivity = async (actId: string) => {
     try {
       await api.deleteActivity(actId);
+      setConfirmDeleteActivityId(null);
       showToast('Pointage supprimé.');
       loadData();
       onDataChanged?.();
@@ -1591,20 +1594,42 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                     >
                       <ExternalLink className="w-3 h-3" />
                     </CloudFileAnchor>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        if (window.confirm(`Voulez-vous retirer la pièce « ${doc.original_name} » ?`)) {
-                          await api.deleteMissionDocument(doc.id);
-                          showToast('Pièce retirée.');
-                          loadData();
-                        }
-                      }}
-                      className="text-slate-400 hover:text-rose-600 p-0.5 rounded transition-colors"
-                      title="Supprimer la pièce"
-                    >
-                      <Trash2 className="w-3.5 h-3.5 inline" />
-                    </button>
+                    {confirmDeleteDocId === doc.id ? (
+                      <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await api.deleteMissionDocument(doc.id);
+                              setConfirmDeleteDocId(null);
+                              showToast('Pièce retirée.');
+                              loadData();
+                            } catch (err: any) {
+                              showToast(err?.message || 'Erreur lors de la suppression.', 'error');
+                            }
+                          }}
+                          className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer"
+                        >
+                          Retirer
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteDocId(null)}
+                          className="px-1.5 py-0.5 bg-white hover:bg-slate-100 text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
+                        >
+                          Non
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteDocId(doc.id)}
+                        className="text-slate-400 hover:text-rose-600 p-0.5 rounded transition-colors cursor-pointer"
+                        title="Supprimer la pièce"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 inline" />
+                      </button>
+                    )}
                   </td>
                 </tr>
                 </React.Fragment>
@@ -3533,14 +3558,33 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                         <Pencil className="w-3.5 h-3.5" />
                                       </button>
                                     )}
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteActivity(act.id, act.description || act.category || 'vacation')}
-                                      className="text-slate-300 hover:text-rose-600 p-1 cursor-pointer"
-                                      title="Supprimer ce pointage"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
+                                    {confirmDeleteActivityId === act.id ? (
+                                      <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteActivity(act.id)}
+                                          className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer"
+                                        >
+                                          Supprimer
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteActivityId(null)}
+                                          className="px-1.5 py-0.5 bg-white hover:bg-slate-100 text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
+                                        >
+                                          Non
+                                        </button>
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteActivityId(act.id)}
+                                        className="text-slate-300 hover:text-rose-600 p-1 cursor-pointer"
+                                        title="Supprimer ce pointage"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
                                   </div>
                                 )}
                               </>
@@ -3710,14 +3754,33 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                   </span>
                                 </button>
                                 {exp.status === 'a_facturer' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteExpense(exp.id, exp.label)}
-                                    className="text-slate-300 hover:text-rose-600 p-1"
-                                    title="Supprimer ce frais"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
+                                  confirmDeleteExpenseId === exp.id ? (
+                                    <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteExpense(exp.id)}
+                                        className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[10px] font-bold cursor-pointer"
+                                      >
+                                        Supprimer
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteExpenseId(null)}
+                                        className="px-1.5 py-0.5 bg-white hover:bg-slate-100 text-slate-600 rounded text-[10px] font-semibold cursor-pointer"
+                                      >
+                                        Non
+                                      </button>
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteExpenseId(exp.id)}
+                                      className="text-slate-300 hover:text-rose-600 p-1 cursor-pointer"
+                                      title="Supprimer ce frais"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )
                                 )}
                               </div>
                             </>
