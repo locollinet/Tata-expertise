@@ -402,7 +402,7 @@ export function App() {
           : mission.custom_hourly_rate || 190;
       const label =
         ACTIVITY_CATEGORY_LABELS[category] ||
-        'Étude de documents, analyse, gestion du dossier';
+        'Étude de documents, gestion du dossier';
 
       const res = await api.addActivity({
         mission_id: mission.id,
@@ -549,7 +549,7 @@ export function App() {
       <Header
         activeTab={activeTab}
         setActiveTab={handleTabChange}
-        onOpenQuickAdd={() => handleOpenQuickAdd(activeTab === 'missions' && selectedMissionId ? selectedMissionId : undefined)}
+        onOpenQuickAdd={(tab) => handleOpenQuickAdd(activeTab === 'missions' && selectedMissionId ? selectedMissionId : undefined, tab)}
         onOpenCaptureExpress={() => setIsCaptureExpressOpen(true)}
         inboxFieldNotesCount={summary?.inbox_field_notes_count || 0}
         onOpenAssistant={() => setIsAssistantOpen(true)}
@@ -633,7 +633,7 @@ export function App() {
             loading={loading}
             onNavigateToMission={(code, volet) => handleNavigateToMission(code, 'today', volet)}
             onNavigateToBilling={handleNavigateToBilling}
-            onOpenQuickAdd={() => handleOpenQuickAdd()}
+            onOpenQuickAdd={(tab) => handleOpenQuickAdd(undefined, tab)}
             onNavigateToMissions={() => handleTabChange('missions')}
             onNavigateToPointages={() => handleTabChange('pointages')}
             onNavigateToCompta={() => handleTabChange('compta')}
@@ -721,7 +721,7 @@ export function App() {
             recentMissionIds={[...pinnedMissionIds, ...recentMissionIds]}
             onNavigateToMission={(code) => handleNavigateToMission(code, 'pointages')}
             onNavigateToBilling={handleNavigateToBilling}
-            onOpenQuickAdd={(mId) => handleOpenQuickAdd(mId, 'activity')}
+            onOpenQuickAdd={(mId, tab) => handleOpenQuickAdd(mId, tab || 'activity')}
             onEditActivity={handleOpenEditActivity}
             onOpenAssistant={() => setIsAssistantOpen(true)}
             onDataChanged={() => refreshData(false, true)}

@@ -8,6 +8,7 @@ import fs from 'fs';
 import { GoogleGenAI, ThinkingLevel, createPartFromUri } from '@google/genai';
 import { buildRoccoCompactSnapshot } from './roccoSnapshot.ts';
 import { generateInvoiceDocx, generateReportDocx, generateDeliverableDocx, buildDeliverableDefaults, getDeliverableTypeLabel } from './docx.ts';
+import { generateInvoicePdf } from './invoicePdf.ts';
 import { generateMonthlyComptaWorkbook } from './excel.ts';
 import { extractReadableDocumentText, extractTextFromDocxBuffer } from './docxExtract.ts';
 import { registerAiFieldRoutes } from './aiFieldRoutes.ts';
@@ -26,6 +27,10 @@ import {
   ensureCleanBillingAddresses,
   CLEAN_BILLING_ADDRESSES_MIGRATION_KEY,
 } from './addressCleanupMigration.ts';
+import {
+  ensureBillingCleanup,
+  BILLING_CLEANUP_MIGRATION_KEY,
+} from './billingCleanupMigration.ts';
 import { buildDefaultInvoiceCaseTitle } from '../shared/addressFormat.ts';
 
 export const apiRouter = Router();
@@ -1393,9 +1398,9 @@ apiRouter.put('/missions/:id', (req, res) => {
 
 // ---------------- ACTIVITIES / POINTAGE ----------------
 const DEFAULT_ACTIVITY_LABELS: Record<string, string> = {
-  etude_documents: 'Étude de documents, analyse, gestion du dossier',
-  analyse: 'Étude de documents, analyse, gestion du dossier',
-  echanges_tel: 'Étude de documents, analyse, gestion du dossier',
+  etude_documents: 'Étude de documents, gestion du dossier',
+  analyse: 'Étude de documents, gestion du dossier',
+  echanges_tel: 'Étude de documents, gestion du dossier',
   expertise: 'Expertise contradictoire',
   reunion: 'Expertise contradictoire',
   reunion_assureurs: 'Réunion avec les assureurs',
@@ -1724,10 +1729,24 @@ apiRouter.get('/invoices', (_req, res) => {
     if (arr) arr.push(ln);
     else linesByInv.set(ln.invoice_id, [ln]);
   }
+  const allRecettes = db.prepare(`
+    SELECT id, date, invoice_number, party, amount_ht, vat_amount, amount_ttc, comment
+    FROM accounting_entries
+    WHERE type = 'recette' AND invoice_number IS NOT NULL AND invoice_number != ''
+    ORDER BY date ASC, id ASC
+  `).all() as any[];
+  const paymentsByInvNum = new Map<string, any[]>();
+  for (const rec of allRecettes) {
+    const key = String(rec.invoice_number).trim();
+    const arr = paymentsByInvNum.get(key);
+    if (arr) arr.push(rec);
+    else paymentsByInvNum.set(key, [rec]);
+  }
   const enriched = invoices.map(inv => ({
     ...inv,
-    split_details: inv.split_details ? JSON.parse(inv.split_details) : null,
+    split_details: inv.split_details ? parseJsonSafe(inv.split_details, null) : null,
     lines: linesByInv.get(inv.id) || [],
+    payments: paymentsByInvNum.get(String(inv.invoice_number || '').trim()) || [],
   }));
   res.json(enriched);
 });
@@ -1737,11 +1756,118 @@ apiRouter.get('/invoices/:id', (req, res) => {
   if (!inv) return res.status(404).json({ error: "Facture non trouvée" });
 
   const lines = db.prepare('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY order_index ASC').all(inv.id);
+  const payments = db.prepare(`
+    SELECT id, date, invoice_number, party, amount_ht, vat_amount, amount_ttc, comment
+    FROM accounting_entries
+    WHERE type = 'recette' AND invoice_number = ?
+    ORDER BY date ASC, id ASC
+  `).all(inv.invoice_number);
   res.json({
     ...inv,
-    split_details: inv.split_details ? JSON.parse(inv.split_details) : null,
+    split_details: inv.split_details ? parseJsonSafe(inv.split_details, null) : null,
     lines,
+    payments,
   });
+});
+
+// Helper to assemble an ephemeral Invoice object for stateless Proforma export (zero DB mutation, zero numbering)
+function buildProformaInvoiceObject(body: any): Invoice {
+  const rawLines = Array.isArray(body?.lines) ? body.lines : [];
+  const normalizedLines: InvoiceLine[] = rawLines.map((l: any, idx: number) => {
+    const qty = Number(l.quantity) || 1;
+    const tps = l.time_spent !== null && l.time_spent !== undefined && l.time_spent !== ''
+      ? Number(l.time_spent)
+      : null;
+    const unit = Number(l.unit_price_ht) || 0;
+    const mult = tps !== null && Number.isFinite(tps) ? qty * tps : qty;
+    const lineHT = l.total_ht !== undefined && Number.isFinite(Number(l.total_ht))
+      ? Math.round(Number(l.total_ht) * 100) / 100
+      : Math.round(mult * unit * 100) / 100;
+    return {
+      id: `proforma-line-${idx + 1}`,
+      invoice_id: 'proforma',
+      description: String(l.description || "Prestation d'expertise"),
+      quantity: qty,
+      time_spent: tps,
+      unit_price_ht: unit,
+      total_ht: lineHT,
+      order_index: idx + 1,
+    };
+  });
+  const totalHT = Math.round(normalizedLines.reduce((s, l) => s + l.total_ht, 0) * 100) / 100;
+  const rawVat = body?.vat_rate;
+  const vatRate = rawVat !== undefined && rawVat !== null && Number.isFinite(Number(rawVat))
+    ? (Number(rawVat) > 1 ? Number(rawVat) / 100 : Number(rawVat))
+    : 0.20;
+  const vatAmount = Math.round(totalHT * vatRate * 100) / 100;
+  const totalTTC = Math.round((totalHT + vatAmount) * 100) / 100;
+  const advance = Number(body?.advance_amount) || 0;
+  const netPayable = Math.round((totalTTC - advance) * 100) / 100;
+  const dateStr = String(body?.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const year = dateStr.slice(0, 4) || String(new Date().getFullYear());
+  const missionCode = String(body?.our_ref || body?.mission_code || '').trim();
+
+  return {
+    id: 'proforma',
+    invoice_number: `${year}-PROFORMA`,
+    mission_id: String(body?.mission_id || ''),
+    mission_code: missionCode,
+    client_name: String(body?.client_name || '').trim() || 'Client',
+    client_address: String(body?.client_address || '').trim(),
+    subject: String(body?.subject || "Mission d'expertise").trim(),
+    case_title: String(body?.case_title || '').trim(),
+    client_ref: String(body?.client_ref || '').trim(),
+    our_ref: missionCode,
+    date: dateStr,
+    total_ht: totalHT,
+    vat_rate: vatRate,
+    vat_amount: vatAmount,
+    total_ttc: totalTTC,
+    advance_amount: advance,
+    net_payable: netPayable,
+    status: 'brouillon',
+    paid_amount: 0,
+    split_details: Array.isArray(body?.split_details) && body.split_details.length > 0 ? body.split_details : null,
+    lines: normalizedLines,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+}
+
+// Stateless Proforma Word (.docx) — does NOT touch DB, invoice numbers, activities or accounting
+apiRouter.post('/invoices/proforma/docx', async (req, res) => {
+  try {
+    const proformaInv = buildProformaInvoiceObject(req.body);
+    if (!proformaInv.lines || proformaInv.lines.length === 0) {
+      return res.status(400).json({ error: "Veuillez inclure au moins une ligne pour générer la proforma." });
+    }
+    const docxBuffer = await generateInvoiceDocx(proformaInv, { isProforma: true });
+    const safeCode = (proformaInv.our_ref || 'Dossier').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const year = proformaInv.date.slice(0, 4) || '2026';
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename="Proforma_${year}_${safeCode}.docx"`);
+    res.send(docxBuffer);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Erreur lors de la génération de la proforma Word" });
+  }
+});
+
+// Stateless Proforma PDF (.pdf) — does NOT touch DB, invoice numbers, activities or accounting
+apiRouter.post('/invoices/proforma/pdf', async (req, res) => {
+  try {
+    const proformaInv = buildProformaInvoiceObject(req.body);
+    if (!proformaInv.lines || proformaInv.lines.length === 0) {
+      return res.status(400).json({ error: "Veuillez inclure au moins une ligne pour générer la proforma." });
+    }
+    const pdfBuffer = await generateInvoicePdf(proformaInv, { isProforma: true });
+    const safeCode = (proformaInv.our_ref || 'Dossier').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const year = proformaInv.date.slice(0, 4) || '2026';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="Proforma_${year}_${safeCode}.pdf"`);
+    res.send(pdfBuffer);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || "Erreur lors de la génération de la proforma PDF" });
+  }
 });
 
 // Prepare a draft invoice (or emit immediately) from selected items with macro-category grouping (matching Valentine's Excel/Word format)
@@ -1752,17 +1878,21 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     expense_ids = [],
     subject,
     case_title,
+    client_ref,
+    our_ref,
     advance_amount = 0,
     group_by_category = true,
     date = new Date().toISOString().slice(0, 10),
     split_details = null,
     client_name,
     client_address,
+    custom_lines = null,
     emit_immediately = false,
   } = req.body;
 
-  if (!mission_id || (activity_ids.length === 0 && expense_ids.length === 0)) {
-    return res.status(400).json({ error: "Veuillez sélectionner au moins une activité ou un frais non facturé" });
+  const hasCustomLines = Array.isArray(custom_lines) && custom_lines.length > 0;
+  if (!mission_id || (activity_ids.length === 0 && expense_ids.length === 0 && !hasCustomLines)) {
+    return res.status(400).json({ error: "Veuillez sélectionner au moins une activité, un frais ou saisir une ligne de facturation" });
   }
 
   const mission = db.prepare('SELECT * FROM missions WHERE id = ?').get(mission_id) as any;
@@ -1795,7 +1925,30 @@ apiRouter.post('/invoices/prepare', (req, res) => {
       selectedExps.push(exp);
     }
 
-    if (group_by_category) {
+    if (hasCustomLines) {
+      for (const l of custom_lines) {
+        const qty = Number(l.quantity) || 1;
+        const tps = l.time_spent !== null && l.time_spent !== undefined && l.time_spent !== ''
+          ? Number(l.time_spent)
+          : null;
+        const unit = Number(l.unit_price_ht) || 0;
+        const mult = tps !== null && Number.isFinite(tps) ? qty * tps : qty;
+        const lineHT = Math.round(mult * unit * 100) / 100;
+        lines.push({
+          id: `line-${uuidv4().slice(0, 8)}`,
+          invoice_id: invoiceId,
+          activity_id: l.activity_id || null,
+          expense_id: l.expense_id || null,
+          description: String(l.description || "Prestation d'expertise").trim(),
+          quantity: qty,
+          time_spent: tps,
+          unit_price_ht: unit,
+          total_ht: lineHT,
+          order_index: orderIndex++,
+        });
+        totalHT += lineHT;
+      }
+    } else if (group_by_category) {
       // Groupement selon les 14 items génériques officiels de Valentine :
       // 1. Étude de documents, gestion du dossier
       // 2. Expertise
@@ -1846,7 +1999,7 @@ apiRouter.post('/invoices/prepare', (req, res) => {
         totalHT += lineHT;
       };
 
-      addGroupedActLine(etudeActs, 'Étude de documents, analyse, gestion du dossier');
+      addGroupedActLine(etudeActs, 'Étude de documents, gestion du dossier');
       if (expertiseActs.length > 0) {
         const lastDate = expertiseActs[expertiseActs.length - 1].date ? expertiseActs[expertiseActs.length - 1].date.split('-').reverse().join('/') : '';
         const expLabel = lastDate ? `Expertise du ${lastDate}` : 'Expertise';
@@ -1998,6 +2151,13 @@ apiRouter.post('/invoices/prepare', (req, res) => {
       upsertClientDirectory(resolvedInvClient, resolvedInvAddress, mission.client_contact || '', mission.insurer_company || '');
     }
 
+    const resolvedClientRef = client_ref !== undefined && client_ref !== null
+      ? String(client_ref).trim()
+      : (mission.case_reference || '');
+    const resolvedOurRef = our_ref !== undefined && our_ref !== null && String(our_ref).trim()
+      ? String(our_ref).trim()
+      : mission.code;
+
     db.prepare(`
       INSERT INTO invoices (
         id, invoice_number, mission_id, mission_code, client_name, client_address,
@@ -2011,7 +2171,7 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     `).run(
       invoiceId, nextNum, mission.id, mission.code, resolvedInvClient,
       resolvedInvAddress,
-      invoiceSubject, resolvedCaseTitle, mission.case_reference, mission.code,
+      invoiceSubject, resolvedCaseTitle, resolvedClientRef, resolvedOurRef,
       date, totalHT, vatRate, vatAmount, totalTTC, advance, netPayable,
       initialStatus,
       split_details ? JSON.stringify(split_details) : null
@@ -2033,16 +2193,8 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     }
 
     if (emit_immediately) {
-      const month = date.slice(0, 7);
-      db.prepare(`
-        INSERT OR REPLACE INTO accounting_entries (id, month, type, piece_number, date, invoice_number, mission_code, object, party, amount_ht, vat_amount, amount_ttc, comment)
-        VALUES (?, ?, 'recette', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        `acc-${nextNum}`, month, `R-${nextNum.split('-')[1] || nextNum}`, date,
-        nextNum, mission.code, `Note d'honoraires n° ${nextNum}`,
-        resolvedInvClient, totalHT, vatAmount, totalTTC, invoiceSubject
-      );
-
+      // Comptabilité de trésorerie (à l'encaissement uniquement) :
+      // On n'insère PAS d'écriture comptable à l'émission ; elle sera ajoutée automatiquement lors du règlement.
       let ops = parseJsonSafe<any[]>(mission.expertise_operations, []);
       const existingOpIdx = ops.findIndex((o: any) => o.invoice_number === nextNum);
       if (existingOpIdx >= 0) {
@@ -2086,7 +2238,7 @@ apiRouter.post('/invoices/prepare', (req, res) => {
     const result = prepareTransaction();
     res.json({
       message: emit_immediately
-        ? `Facture ${result.nextNum} émise et enregistrée en comptabilité`
+        ? `Facture ${result.nextNum} émise avec succès (sera comptabilisée automatiquement dès son encaissement)`
         : "Brouillon de note d'honoraires préparé avec succès",
       ...result,
     });
@@ -2103,7 +2255,7 @@ apiRouter.put('/invoices/:id', (req, res) => {
     return res.status(400).json({ error: "Une facture annulée ne peut plus être modifiée." });
   }
 
-  const { subject, case_title, advance_amount, date, lines, client_name, client_address } = req.body || {};
+  const { subject, case_title, client_ref, our_ref, advance_amount, date, lines, client_name, client_address } = req.body || {};
   const isSettled = inv.status === 'regle' || inv.status === 'regle_partiel';
 
   // Validation stricte de la date si fournie
@@ -2214,6 +2366,14 @@ apiRouter.put('/invoices/:id', (req, res) => {
       case_title !== undefined && case_title !== null && String(case_title).trim() !== ''
         ? String(case_title).trim()
         : inv.case_title;
+    const finalClientRef =
+      client_ref !== undefined && client_ref !== null
+        ? String(client_ref).trim()
+        : inv.client_ref;
+    const finalOurRef =
+      our_ref !== undefined && our_ref !== null && String(our_ref).trim() !== ''
+        ? String(our_ref).trim()
+        : inv.our_ref;
     const finalClientName = resolvedClientName || inv.client_name;
 
     db.prepare(`
@@ -2222,6 +2382,8 @@ apiRouter.put('/invoices/:id', (req, res) => {
         client_address = COALESCE(?, client_address),
         subject = ?,
         case_title = ?,
+        client_ref = ?,
+        our_ref = ?,
         date = ?,
         advance_amount = ?,
         total_ht = ?,
@@ -2235,6 +2397,8 @@ apiRouter.put('/invoices/:id', (req, res) => {
       resolvedClientAddress,
       finalSubject,
       finalCaseTitle,
+      finalClientRef,
+      finalOurRef,
       finalDate,
       advance,
       totalHT,
@@ -2262,22 +2426,9 @@ apiRouter.put('/invoices/:id', (req, res) => {
       }
     }
 
-    // Si la facture est déjà émise ou réglée, synchroniser l'écriture comptable liée (montants, date/mois, tiers, objet)
+    // Si la facture est déjà émise, synchroniser la ligne du tableau de synthèse du dossier (expertise_operations)
+    // Note : en comptabilité d'encaissement, on ne modifie pas les montants/dates des recettes déjà encaissées.
     if (inv.status === 'emis' || inv.status === 'regle' || inv.status === 'regle_partiel') {
-      const finalMonth = String(finalDate || '').slice(0, 7);
-      db.prepare(`
-        UPDATE accounting_entries SET
-          month = COALESCE(NULLIF(?, ''), month),
-          date = COALESCE(NULLIF(?, ''), date),
-          party = ?,
-          amount_ht = ?,
-          vat_amount = ?,
-          amount_ttc = ?,
-          comment = ?
-        WHERE invoice_number = ? AND type = 'recette'
-      `).run(finalMonth, finalDate, finalClientName, totalHT, vatAmount, totalTTC, finalSubject, inv.invoice_number);
-
-      // Synchroniser également la ligne correspondante dans le tableau de synthèse du dossier (expertise_operations)
       if (!isSettled && inv.mission_id) {
         const missionRow = db.prepare('SELECT id, expertise_operations FROM missions WHERE id = ?').get(inv.mission_id) as any;
         if (missionRow) {
@@ -2324,17 +2475,7 @@ apiRouter.post('/invoices/:id/emit', (req, res) => {
     // 2. Set invoice status to 'emis'
     db.prepare("UPDATE invoices SET status = 'emis', updated_at = datetime('now') WHERE id = ?").run(inv.id);
 
-    // 3. Insert or update corresponding accounting entry for the month
-    const month = inv.date.slice(0, 7);
-    db.prepare(`
-      INSERT OR REPLACE INTO accounting_entries (id, month, type, piece_number, date, invoice_number, mission_code, object, party, amount_ht, vat_amount, amount_ttc, comment)
-      VALUES (?, ?, 'recette', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      `acc-${inv.invoice_number}`, month, `R-${inv.invoice_number.split('-')[1]}`, inv.date,
-      inv.invoice_number, inv.mission_code, `Note d'honoraires n° ${inv.invoice_number}`,
-      inv.client_name, inv.total_ht, inv.vat_amount, inv.total_ttc, inv.subject
-    );
-
+    // 3. Comptabilité de trésorerie : la recette sera créée uniquement lors de l'encaissement (/payment).
     // 4. Sync with mission's Synthesis Table (expertise_operations)
     const missionRow = db.prepare('SELECT id, stake_amount, expertise_operations FROM missions WHERE id = ?').get(inv.mission_id) as any;
     if (missionRow) {
@@ -2377,7 +2518,68 @@ apiRouter.post('/invoices/:id/emit', (req, res) => {
 
   try {
     emitTx();
-    res.json({ message: `Facture ${inv.invoice_number} émise avec succès et enregistrée en comptabilité` });
+    res.json({ message: `Facture ${inv.invoice_number} émise avec succès (sera comptabilisée automatiquement dès son encaissement)` });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Delete ANY invoice (draft, emitted, partial, paid, or cancelled) cleanly
+apiRouter.delete('/invoices/:id', (req, res) => {
+  const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as any;
+  if (!inv) return res.status(404).json({ error: "Facture non trouvée" });
+
+  const releaseItems = req.query.release_items !== 'false' && req.body?.release_items !== false;
+
+  const delTx = db.transaction(() => {
+    let releasedActivities = 0;
+    let releasedExpenses = 0;
+    if (releaseItems) {
+      releasedActivities = db
+        .prepare("UPDATE activities SET status = 'a_facturer', invoice_id = NULL WHERE invoice_id = ?")
+        .run(inv.id).changes;
+      releasedExpenses = db
+        .prepare("UPDATE expenses SET status = 'a_facturer', invoice_id = NULL WHERE invoice_id = ?")
+        .run(inv.id).changes;
+    } else {
+      db.prepare('UPDATE activities SET invoice_id = NULL WHERE invoice_id = ?').run(inv.id);
+      db.prepare('UPDATE expenses SET invoice_id = NULL WHERE invoice_id = ?').run(inv.id);
+    }
+
+    db.prepare('DELETE FROM invoice_lines WHERE invoice_id = ?').run(inv.id);
+    db.prepare('DELETE FROM credit_notes WHERE original_invoice_id = ?').run(inv.id);
+    db.prepare('DELETE FROM accounting_entries WHERE invoice_number = ?').run(inv.invoice_number);
+
+    // Clean mission synthesis table (expertise_operations)
+    if (inv.mission_id) {
+      const mRow = db.prepare('SELECT id, expertise_operations FROM missions WHERE id = ?').get(inv.mission_id) as any;
+      if (mRow?.expertise_operations) {
+        const ops = parseJsonSafe<any[]>(mRow.expertise_operations, []);
+        const cleanedOps = ops.map((o: any) =>
+          o && o.invoice_number === inv.invoice_number
+            ? { ...o, invoice_number: '', invoice_amount_ht: null, invoice_date: '' }
+            : o
+        );
+        db.prepare('UPDATE missions SET expertise_operations = ? WHERE id = ?').run(
+          JSON.stringify(cleanedOps),
+          mRow.id
+        );
+      }
+    }
+
+    db.prepare('DELETE FROM invoices WHERE id = ?').run(inv.id);
+    return { releasedActivities, releasedExpenses };
+  });
+
+  try {
+    const info = delTx();
+    res.json({
+      message: releaseItems
+        ? `Facture ${inv.invoice_number} supprimée (pointages & frais libérés vers « À facturer »).`
+        : `Facture ${inv.invoice_number} supprimée définitivement.`,
+      released_activities: info.releasedActivities,
+      released_expenses: info.releasedExpenses,
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -2407,22 +2609,172 @@ apiRouter.post('/invoices/:id/cancel', (req, res) => {
   }
 });
 
-// Record invoice payment
+// Record invoice payment (cumulative by default, with split tracking & cash-basis accounting entry)
 apiRouter.post('/invoices/:id/payment', (req, res) => {
-  const { payment_date = new Date().toISOString().slice(0, 10), payment_method = 'Virement', paid_amount, split_details } = req.body;
+  const {
+    payment_date = new Date().toISOString().slice(0, 10),
+    payment_method = 'Virement',
+    paid_amount,
+    split_details,
+    payer_name,
+    split_index,
+    mode = 'add', // 'add' = cumulative new payment received (default); 'set_total' = explicit absolute total
+  } = req.body || {};
   const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as any;
   if (!inv) return res.status(404).json({ error: "Facture non trouvée" });
 
-  const amount = Number(paid_amount) || inv.net_payable;
-  const newStatus = amount >= inv.net_payable ? 'regle' : 'regle_partiel';
+  const prevPaid = Math.round(Number(inv.paid_amount || 0) * 100) / 100;
+  const netPayable = Math.round(Number(inv.net_payable || inv.total_ttc || 0) * 100) / 100;
+  const remainingBefore = Math.round(Math.max(0, netPayable - prevPaid) * 100) / 100;
 
-  db.prepare(`
-    UPDATE invoices SET
-      status = ?, payment_date = ?, payment_method = ?, paid_amount = ?, split_details = ?, updated_at = datetime('now')
-    WHERE id = ?
-  `).run(newStatus, payment_date, payment_method, amount, split_details ? JSON.stringify(split_details) : null, req.params.id);
+  const parsedInput = paid_amount !== undefined && paid_amount !== null && paid_amount !== ''
+    ? Number(String(paid_amount).replace(/\s+/g, '').replace(',', '.'))
+    : remainingBefore;
+  const inputAmount = Number.isFinite(parsedInput) && parsedInput > 0
+    ? Math.round(parsedInput * 100) / 100
+    : remainingBefore;
 
-  res.json({ message: "Règlement enregistré avec succès", status: newStatus });
+  const amountReceived = mode === 'set_total'
+    ? Math.round(Math.max(0, inputAmount - prevPaid) * 100) / 100
+    : inputAmount;
+  const newPaidTotal = mode === 'set_total'
+    ? inputAmount
+    : Math.round((prevPaid + amountReceived) * 100) / 100;
+
+  // Tolerance of 2 cents so rounding differences on split payments never block transition to 'regle'
+  const newStatus = newPaidTotal >= netPayable - 0.02 ? 'regle' : 'regle_partiel';
+  const clampedPaidTotal = newStatus === 'regle' && Math.abs(newPaidTotal - netPayable) <= 0.05
+    ? netPayable
+    : newPaidTotal;
+
+  // Preserve & update split_details (co-insurers or HT/TVA split like TT club + BAI RAIL)
+  let existingSplits: any[] | null = split_details
+    ? (Array.isArray(split_details) ? split_details : parseJsonSafe<any[]>(split_details, []))
+    : parseJsonSafe<any[] | null>(inv.split_details, null);
+
+  let matchedSplit: any = null;
+  if (Array.isArray(existingSplits) && existingSplits.length > 0 && !split_details) {
+    existingSplits = existingSplits.map((s) => ({ ...s }));
+    if (typeof split_index === 'number' && existingSplits[split_index]) {
+      existingSplits[split_index].paid = true;
+      existingSplits[split_index].paid_date = payment_date;
+      matchedSplit = existingSplits[split_index];
+    } else if (payer_name) {
+      const targetName = String(payer_name).trim().toLowerCase();
+      const idx = existingSplits.findIndex(
+        (s) => !s.paid && String(s.payer_name || s.name || '').trim().toLowerCase() === targetName
+      );
+      if (idx >= 0) {
+        existingSplits[idx].paid = true;
+        existingSplits[idx].paid_date = payment_date;
+        matchedSplit = existingSplits[idx];
+      }
+    } else {
+      // Auto-match an unpaid split whose TTC matches amountReceived within 0.05 €
+      const idx = existingSplits.findIndex(
+        (s) => !s.paid && Math.abs(Number(s.amount_ttc ?? s.net_payable ?? 0) - amountReceived) <= 0.05
+      );
+      if (idx >= 0) {
+        existingSplits[idx].paid = true;
+        existingSplits[idx].paid_date = payment_date;
+        matchedSplit = existingSplits[idx];
+      }
+    }
+    // If invoice is now fully settled, mark any remaining unpaid splits as paid
+    if (newStatus === 'regle') {
+      for (const s of existingSplits) {
+        if (!s.paid) {
+          s.paid = true;
+          s.paid_date = s.paid_date || payment_date;
+        }
+      }
+    }
+  }
+
+  const effectiveParty =
+    (payer_name && String(payer_name).trim()) ||
+    (matchedSplit && (matchedSplit.payer_name || matchedSplit.name)) ||
+    inv.client_name;
+
+  const payTx = db.transaction(() => {
+    db.prepare(`
+      UPDATE invoices SET
+        status = ?, payment_date = ?, payment_method = ?, paid_amount = ?, split_details = ?, updated_at = datetime('now')
+      WHERE id = ?
+    `).run(
+      newStatus,
+      payment_date,
+      payment_method,
+      clampedPaidTotal,
+      existingSplits ? JSON.stringify(existingSplits) : null,
+      req.params.id
+    );
+
+    // Comptabilité de trésorerie : enregistrer l'encaissement dans le mois de la date de crédit !
+    if (amountReceived > 0.005) {
+      const payMonth = String(payment_date).slice(0, 7);
+      let recHT: number;
+      let recVat: number;
+      if (
+        matchedSplit &&
+        matchedSplit.amount_ht !== undefined &&
+        matchedSplit.amount_ht !== null &&
+        Math.abs(Number(matchedSplit.amount_ttc ?? matchedSplit.net_payable ?? 0) - amountReceived) <= 0.05
+      ) {
+        // Respects special VAT-only or HT-only splits (e.g. TT club HT + BAI RAIL TVA)
+        recHT = Math.round(Number(matchedSplit.amount_ht) * 100) / 100;
+        recVat = Math.round((amountReceived - recHT) * 100) / 100;
+      } else {
+        const vatRate = Number.isFinite(Number(inv.vat_rate)) ? Number(inv.vat_rate) : 0.20;
+        recHT = Math.round((amountReceived / (1 + vatRate)) * 100) / 100;
+        recVat = Math.round((amountReceived - recHT) * 100) / 100;
+      }
+
+      const accId = `acc-pay-${inv.invoice_number}-${uuidv4().slice(0, 6)}`;
+      const pieceNum = `R-${String(inv.invoice_number).split('-')[1] || inv.invoice_number}`;
+      const payNote = newStatus === 'regle'
+        ? (prevPaid > 0 ? `Solde encaissé (${payment_method})` : `Encaissé (${payment_method})`)
+        : `Encaissement partiel (${payment_method})`;
+
+      db.prepare(`
+        INSERT INTO accounting_entries (
+          id, month, type, piece_number, date, invoice_number, mission_code, object, party,
+          amount_ht, vat_rate, vat_amount, amount_ttc, comment
+        ) VALUES (?, ?, 'recette', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        accId,
+        payMonth,
+        pieceNum,
+        payment_date,
+        inv.invoice_number,
+        inv.mission_code,
+        `Note d'honoraires n° ${inv.invoice_number}`,
+        effectiveParty,
+        recHT,
+        Number.isFinite(Number(inv.vat_rate)) ? Number(inv.vat_rate) : 0.20,
+        recVat,
+        amountReceived,
+        payNote
+      );
+    }
+  });
+
+  try {
+    payTx();
+    const remainingAfter = Math.round(Math.max(0, netPayable - clampedPaidTotal) * 100) / 100;
+    res.json({
+      message: newStatus === 'regle'
+        ? `Facture ${inv.invoice_number} soldée (Réglé) et ajoutée au package comptable de ${String(payment_date).slice(0, 7)}.`
+        : `Encaissement partiel de ${amountReceived.toFixed(2).replace('.', ',')} € enregistré (reste ${remainingAfter.toFixed(2).replace('.', ',')} € à encaisser) et ajouté en compta (${String(payment_date).slice(0, 7)}).`,
+      status: newStatus,
+      paid_amount: clampedPaidTotal,
+      remaining_amount: remainingAfter,
+      amount_received: amountReceived,
+      split_details: existingSplits,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Download invoice DOCX
@@ -2439,6 +2791,25 @@ apiRouter.get('/invoices/:id/docx', async (req, res) => {
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     res.setHeader('Content-Disposition', `attachment; filename="Facture_${safeInvNum}.docx"`);
     res.send(docxBuffer);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Download invoice PDF (official VP Expertise vector PDF layout)
+apiRouter.get('/invoices/:id/pdf', async (req, res) => {
+  const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as any;
+  if (!inv) return res.status(404).json({ error: "Facture non trouvée" });
+
+  const lines = db.prepare('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY order_index ASC').all(inv.id) as any[];
+  const invoiceData: Invoice = { ...inv, lines };
+
+  try {
+    const pdfBuffer = await generateInvoicePdf(invoiceData);
+    const safeInvNum = String(inv.invoice_number || inv.id).replace(/[^a-zA-Z0-9_-]/g, '_');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="Facture_${safeInvNum}.pdf"`);
+    res.send(pdfBuffer);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -3484,6 +3855,10 @@ function ensureRecurringEntriesForMonth(month: string) {
 
   const tx = db.transaction(() => {
     for (const rec of activeRecurrings) {
+      // Ne jamais appliquer un abonnement ou une modification sur un mois antérieur à sa date d'effet
+      if (rec.effective_from && /^\d{4}-\d{2}$/.test(String(rec.effective_from)) && month < String(rec.effective_from)) {
+        continue;
+      }
       // Check if frequency applies to this month
       if (rec.frequency === 'trimestriel' && ![1, 4, 7, 10].includes(monthNum)) continue;
       if (rec.frequency === 'annuel' && monthNum !== 1) continue;
@@ -3665,12 +4040,40 @@ apiRouter.get('/compta/entries', (req, res) => {
     total_ttc: Math.round(b.total_ttc * 100) / 100,
   }));
 
+  // Infos live du package comptable mensuel (.zip) : factures encaissées (PDF), justificatifs, relevé bancaire
+  const collectedInvNums = new Set<string>();
+  for (const e of entries) {
+    if (e.type === 'recette' && e.invoice_number && String(e.invoice_number).trim()) {
+      collectedInvNums.add(String(e.invoice_number).trim());
+    }
+  }
+  const paidInMonthRows = db.prepare(`
+    SELECT invoice_number FROM invoices
+    WHERE status IN ('regle', 'regle_partiel')
+      AND payment_date IS NOT NULL
+      AND strftime('%Y-%m', payment_date) = ?
+  `).all(month) as Array<{ invoice_number: string }>;
+  for (const r of paidInMonthRows) {
+    if (r.invoice_number) collectedInvNums.add(String(r.invoice_number).trim());
+  }
+  const receiptsCount = entries.filter(e => e.type === 'depense' && Boolean(e.receipt_filename)).length;
+  const savedBankMeta = parseJsonSafe<{ filename: string; original_name: string; uploaded_at: string } | null>(
+    getSyncMeta(`bank_statement_${month}`),
+    null
+  );
+
   res.json({
     month,
     available_months: availableMonths,
     entries,
     recurring_expenses: recurringTemplates.map(r => ({ ...r, active: Boolean(r.active) })),
     vat_breakdown: vatBreakdown,
+    package_info: {
+      collected_invoices_count: collectedInvNums.size,
+      collected_invoice_numbers: Array.from(collectedInvNums).sort(),
+      receipts_count: receiptsCount,
+      bank_statement: savedBankMeta,
+    },
     summary: {
       depenses_ht: Math.round(totDepenseHT * 100) / 100,
       depenses_tva: Math.round(totDepenseTVA * 100) / 100,
@@ -3819,13 +4222,22 @@ apiRouter.put('/compta/entries/:id', upload.single('receipt'), (req, res) => {
     WHERE id = ?
   `).run(date, object, party, ht, vatRate, vat, ttc, comment, receipt_filename, receipt_original_name, req.params.id);
 
-  // If update_recurring_template is true and this entry is linked to a recurring expense, update the template too
+  // If update_recurring_template is true and this entry is linked to a recurring expense, update the template
+  // effective from existing.month ONLY (never touches past months)
   if ((req.body.update_recurring_template === true || req.body.update_recurring_template === 'true') && existing.recurring_expense_id) {
+    const effectiveFrom = existing.month || new Date().toISOString().slice(0, 7);
     db.prepare(`
       UPDATE recurring_expenses
-      SET object = ?, party = ?, amount_ht = ?, vat_rate = ?, vat_amount = ?, amount_ttc = ?, comment = ?
+      SET object = ?, party = ?, amount_ht = ?, vat_rate = ?, vat_amount = ?, amount_ttc = ?, effective_from = ?, comment = ?
       WHERE id = ?
-    `).run(object, party, ht, vatRate, vat, ttc, comment, existing.recurring_expense_id);
+    `).run(object, party, ht, vatRate, vat, ttc, effectiveFrom, comment, existing.recurring_expense_id);
+
+    // Update only future/current generated entries (>= effectiveFrom), never past months
+    db.prepare(`
+      UPDATE accounting_entries
+      SET object = ?, party = ?, amount_ht = ?, vat_rate = ?, vat_amount = ?, amount_ttc = ?
+      WHERE recurring_expense_id = ? AND month > ?
+    `).run(object, party, ht, vatRate, vat, ttc, existing.recurring_expense_id, effectiveFrom);
   }
 
   res.json({ message: "Écriture comptable mise à jour", receipt_filename, receipt_original_name });
@@ -3875,7 +4287,19 @@ apiRouter.get('/compta/recurring', (_req, res) => {
 });
 
 apiRouter.post('/compta/recurring', (req, res) => {
-  const { object, party, category = 'autre', frequency = 'mensuel', day_of_month = 5, amount_ht, vat_rate = 0, vat_amount = 0, amount_ttc, comment } = req.body;
+  const {
+    object,
+    party,
+    category = 'autre',
+    frequency = 'mensuel',
+    day_of_month = 5,
+    amount_ht,
+    vat_rate = 0,
+    vat_amount = 0,
+    amount_ttc,
+    effective_from = new Date().toISOString().slice(0, 7),
+    comment,
+  } = req.body;
   if (!object || !party || amount_ht === undefined) {
     return res.status(400).json({ error: "Objet, fournisseur et montant HT requis" });
   }
@@ -3883,13 +4307,16 @@ apiRouter.post('/compta/recurring', (req, res) => {
   const vat = Math.round(Number(vat_amount) * 100) / 100;
   const ttc = amount_ttc !== undefined ? Math.round(Number(amount_ttc) * 100) / 100 : Math.round((ht + vat) * 100) / 100;
   const id = `rec-${uuidv4().slice(0, 8)}`;
+  const effFrom = /^\d{4}-\d{2}$/.test(String(effective_from || ''))
+    ? String(effective_from)
+    : new Date().toISOString().slice(0, 7);
 
   db.prepare(`
-    INSERT INTO recurring_expenses (id, object, party, category, frequency, day_of_month, amount_ht, vat_rate, vat_amount, amount_ttc, active, comment)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `).run(id, object, party, category, frequency, Number(day_of_month) || 5, ht, Number(vat_rate) || 0, vat, ttc, comment || null);
+    INSERT INTO recurring_expenses (id, object, party, category, frequency, day_of_month, amount_ht, vat_rate, vat_amount, amount_ttc, active, effective_from, comment)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+  `).run(id, object, party, category, frequency, Number(day_of_month) || 5, ht, Number(vat_rate) || 0, vat, ttc, effFrom, comment || null);
 
-  res.json({ id, message: "Frais récurrent / abonnement enregistré" });
+  res.json({ id, effective_from: effFrom, message: `Frais récurrent enregistré (applicable à compter de ${effFrom}, sans toucher au passé)` });
 });
 
 apiRouter.put('/compta/recurring/:id', (req, res) => {
@@ -3907,38 +4334,238 @@ apiRouter.put('/compta/recurring/:id', (req, res) => {
   const ttc = req.body.amount_ttc !== undefined ? Math.round(Number(req.body.amount_ttc) * 100) / 100 : Math.round((ht + vat) * 100) / 100;
   const active = req.body.active !== undefined ? (req.body.active ? 1 : 0) : existing.active;
   const comment = req.body.comment !== undefined ? req.body.comment : existing.comment;
+  const effective_from =
+    req.body.effective_from && /^\d{4}-\d{2}$/.test(String(req.body.effective_from))
+      ? String(req.body.effective_from)
+      : new Date().toISOString().slice(0, 7);
 
-  db.prepare(`
-    UPDATE recurring_expenses
-    SET object = ?, party = ?, category = ?, frequency = ?, day_of_month = ?, amount_ht = ?, vat_rate = ?, vat_amount = ?, amount_ttc = ?, active = ?, comment = ?
-    WHERE id = ?
-  `).run(object, party, category, frequency, day_of_month, ht, vat_rate, vat, ttc, active, comment, req.params.id);
+  const tx = db.transaction(() => {
+    db.prepare(`
+      UPDATE recurring_expenses
+      SET object = ?, party = ?, category = ?, frequency = ?, day_of_month = ?, amount_ht = ?, vat_rate = ?, vat_amount = ?, amount_ttc = ?, active = ?, effective_from = ?, comment = ?
+      WHERE id = ?
+    `).run(object, party, category, frequency, day_of_month, ht, vat_rate, vat, ttc, active, effective_from, comment, req.params.id);
 
-  res.json({ message: "Modèle de frais récurrent mis à jour" });
+    // IMPORTANT : ne JAMAIS modifier les écritures des mois passés (< effective_from).
+    // Mettre à jour uniquement les écritures déjà générées à compter de effective_from (>= effective_from).
+    if (active) {
+      db.prepare(`
+        UPDATE accounting_entries
+        SET object = ?, party = ?, amount_ht = ?, vat_rate = ?, vat_amount = ?, amount_ttc = ?, frequency = ?
+        WHERE recurring_expense_id = ? AND month >= ?
+      `).run(object, party, ht, vat_rate, vat, ttc, frequency, req.params.id, effective_from);
+    }
+  });
+  tx();
+
+  res.json({
+    effective_from,
+    message: `Abonnement mis à jour à compter de ${effective_from} (les mois passés restent strictement inchangés).`,
+  });
 });
 
 apiRouter.delete('/compta/recurring/:id', (req, res) => {
   db.prepare('DELETE FROM recurring_expenses WHERE id = ?').run(req.params.id);
-  res.json({ message: "Abonnement récurrent supprimé" });
+  res.json({ message: "Abonnement récurrent supprimé (les écritures passées sont conservées)" });
 });
 
-// Export monthly Excel workbook matching Compta_2026 format
+// Export monthly Excel workbook matching Compta_2026 format (comptabilité à l'encaissement)
 apiRouter.get('/compta/export', async (req, res) => {
-  const month = (req.query.month as string) || '2026-10';
-  const entries = db.prepare('SELECT * FROM accounting_entries WHERE month = ? ORDER BY date ASC').all(month) as any[];
-  const invoices = db.prepare("SELECT * FROM invoices WHERE status != 'annule' ORDER BY date ASC").all() as any[];
+  const month = (req.query.month as string) || new Date().toISOString().slice(0, 7);
+  if (month >= '2026-12') {
+    ensureRecurringEntriesForMonth(month);
+  }
+  if (month >= '2026-10') {
+    ensureDossierExpensesForMonth(month);
+  }
+  const entries = db.prepare('SELECT * FROM accounting_entries WHERE month = ? ORDER BY date ASC, id ASC').all(month) as any[];
+  const collectedNums = new Set<string>();
+  for (const e of entries) {
+    if (e.type === 'recette' && e.invoice_number && String(e.invoice_number).trim()) {
+      collectedNums.add(String(e.invoice_number).trim());
+    }
+  }
+  const paidRows = db.prepare(`
+    SELECT invoice_number FROM invoices
+    WHERE status IN ('regle', 'regle_partiel')
+      AND payment_date IS NOT NULL
+      AND strftime('%Y-%m', payment_date) = ?
+  `).all(month) as Array<{ invoice_number: string }>;
+  for (const r of paidRows) {
+    if (r.invoice_number) collectedNums.add(String(r.invoice_number).trim());
+  }
+  const collectedInvoices: any[] = [];
+  for (const num of Array.from(collectedNums).sort()) {
+    const inv = db.prepare('SELECT * FROM invoices WHERE invoice_number = ?').get(num) as any;
+    if (inv) collectedInvoices.push(inv);
+  }
 
   const [yearStr, monthNum] = month.split('-');
   const monthNames = ['Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin', 'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'];
-  const monthLabel = `${monthNames[parseInt(monthNum, 10) - 1]} ${yearStr}`;
+  const monthLabel = `${monthNames[parseInt(monthNum, 10) - 1] || monthNum} ${yearStr}`;
+  const asciiSlug = monthLabel.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
 
   try {
-    const excelBuffer = await generateMonthlyComptaWorkbook(monthLabel, entries, invoices);
+    const excelBuffer = await generateMonthlyComptaWorkbook(monthLabel, entries, collectedInvoices);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename=Compta_${monthLabel.replace(' ', '_')}.xlsx`);
+    res.setHeader('Content-Disposition', `attachment; filename="Compta_${asciiSlug}.xlsx"`);
     res.send(excelBuffer);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Export complete monthly Accountant ZIP Package:
+//   00_Tableau_Compta_<Mois>.xlsx
+//   00_Synthese_Comptable_<YYYY-MM>.txt
+//   01_Factures_Encaissees/Facture_<num>.pdf   (uniquement les factures ENCAISSÉES sur ce mois !)
+//   02_Justificatifs_Frais/<date>_<tiers>_<fichier>
+//   03_Releve_Bancaire/<releve>                (si importé pour ce mois)
+apiRouter.get('/compta/package-zip', async (req, res) => {
+  const month = (req.query.month as string) || new Date().toISOString().slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    return res.status(400).json({ error: "Format de mois invalide (attendu YYYY-MM)." });
+  }
+
+  try {
+    if (month >= '2026-12') ensureRecurringEntriesForMonth(month);
+    if (month >= '2026-10') ensureDossierExpensesForMonth(month);
+
+    const entries = db.prepare('SELECT * FROM accounting_entries WHERE month = ? ORDER BY date ASC, id ASC').all(month) as any[];
+    const [yearStr, monthNum] = month.split('-');
+    const monthNames = ['Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin', 'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'];
+    const monthLabel = `${monthNames[parseInt(monthNum, 10) - 1] || monthNum} ${yearStr}`;
+    const safeMonthSlug = monthLabel.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+
+    // Collect all invoice numbers that received a payment in this month (cash-basis only)
+    const collectedInvNums = new Set<string>();
+    for (const e of entries) {
+      if (e.type === 'recette' && e.invoice_number && String(e.invoice_number).trim()) {
+        collectedInvNums.add(String(e.invoice_number).trim());
+      }
+    }
+    const paidInMonth = db.prepare(`
+      SELECT invoice_number FROM invoices
+      WHERE status IN ('regle', 'regle_partiel')
+        AND payment_date IS NOT NULL
+        AND strftime('%Y-%m', payment_date) = ?
+    `).all(month) as Array<{ invoice_number: string }>;
+    for (const r of paidInMonth) {
+      if (r.invoice_number) collectedInvNums.add(String(r.invoice_number).trim());
+    }
+
+    const collectedInvoices: any[] = [];
+    for (const invNum of Array.from(collectedInvNums).sort()) {
+      const inv = db.prepare('SELECT * FROM invoices WHERE invoice_number = ?').get(invNum) as any;
+      if (inv) {
+        const lines = db.prepare('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY order_index ASC').all(inv.id) as any[];
+        collectedInvoices.push({ ...inv, lines });
+      }
+    }
+
+    const zip = new JSZip();
+
+    // 1. Monthly Excel workbook (with collected invoices on sheet 2)
+    const excelBuffer = await generateMonthlyComptaWorkbook(monthLabel, entries, collectedInvoices);
+    zip.file(`00_Tableau_Compta_${safeMonthSlug}.xlsx`, excelBuffer);
+
+    // 2. Collected invoices PDFs (01_Factures_Encaissees/)
+    const pdfFolder = zip.folder('01_Factures_Encaissees');
+    const includedPdfs: string[] = [];
+    for (const inv of collectedInvoices) {
+      const safeNum = String(inv.invoice_number).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const pdfName = `Facture_${safeNum}.pdf`;
+      const pdfBuf = await generateInvoicePdf(inv as Invoice);
+      pdfFolder?.file(pdfName, pdfBuf);
+      includedPdfs.push(pdfName);
+    }
+
+    // 3. Expense receipts (02_Justificatifs_Frais/)
+    const justifFolder = zip.folder('02_Justificatifs_Frais');
+    const includedReceipts: string[] = [];
+    const seenReceiptFiles = new Set<string>();
+    const addReceiptFromDisk = (filename: string, originalName: string | null, datePrefix: string, partyLabel: string) => {
+      if (!filename || seenReceiptFiles.has(filename)) return;
+      const diskPath = path.resolve(uploadsDir, path.basename(filename));
+      if (!fs.existsSync(diskPath)) return;
+      seenReceiptFiles.add(filename);
+      const safeParty = String(partyLabel || 'Frais').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 28);
+      const safeOrig = String(originalName || filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const zipName = `${datePrefix || month}_${safeParty}_${safeOrig}`;
+      justifFolder?.file(zipName, fs.readFileSync(diskPath));
+      includedReceipts.push(zipName);
+    };
+
+    for (const e of entries) {
+      if (e.type === 'depense' && e.receipt_filename) {
+        addReceiptFromDisk(e.receipt_filename, e.receipt_original_name, e.date, e.party);
+      }
+    }
+    // Also check mission expenses for this month in case a grouped travel PDF was attached directly on a mission expense
+    const missionExps = db.prepare(`
+      SELECT date, mission_code, label, receipt_filename, receipt_original_name
+      FROM expenses
+      WHERE strftime('%Y-%m', date) = ? AND receipt_filename IS NOT NULL AND receipt_filename != ''
+    `).all(month) as any[];
+    for (const me of missionExps) {
+      addReceiptFromDisk(me.receipt_filename, me.receipt_original_name, me.date, me.mission_code || me.label);
+    }
+
+    // 4. Bank statement if uploaded during reconciliation for this month (03_Releve_Bancaire/)
+    let includedBankStatement: string | null = null;
+    const savedBankMeta = parseJsonSafe<{ filename: string; original_name: string; uploaded_at: string } | null>(
+      getSyncMeta(`bank_statement_${month}`),
+      null
+    );
+    if (savedBankMeta?.filename) {
+      const bankDiskPath = path.resolve(uploadsDir, path.basename(savedBankMeta.filename));
+      if (fs.existsSync(bankDiskPath)) {
+        const bankFolder = zip.folder('03_Releve_Bancaire');
+        const safeBankName = String(savedBankMeta.original_name || savedBankMeta.filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+        bankFolder?.file(safeBankName, fs.readFileSync(bankDiskPath));
+        includedBankStatement = safeBankName;
+      }
+    }
+
+    // 5. Accountant summary text file
+    const depEntries = entries.filter(e => e.type === 'depense');
+    const recEntries = entries.filter(e => e.type === 'recette');
+    const totDepTTC = depEntries.reduce((s, e) => s + Number(e.amount_ttc || 0), 0);
+    const totRecTTC = recEntries.reduce((s, e) => s + Number(e.amount_ttc || 0), 0);
+    const notesLines = depEntries
+      .filter(e => e.comment && String(e.comment).trim())
+      .map(e => `  - ${e.date} | ${e.party} | ${e.object} (${Number(e.amount_ttc).toFixed(2)} € TTC) : ${e.comment}`);
+
+    const summaryTxt = [
+      `VP EXPERTISE — PACKAGE COMPTABLE MENSUEL (${monthLabel.toUpperCase()})`,
+      `Généré le ${new Date().toLocaleDateString('fr-FR')} — Comptabilité de trésorerie (à l'encaissement uniquement)`,
+      ``,
+      `1. TABLEAU EXCEL`,
+      `   - 00_Tableau_Compta_${safeMonthSlug}.xlsx (${entries.length} écritures : ${recEntries.length} recettes encaissées, ${depEntries.length} dépenses)`,
+      `   - Total recettes encaissées : ${totRecTTC.toFixed(2).replace('.', ',')} € TTC`,
+      `   - Total dépenses / frais    : ${totDepTTC.toFixed(2).replace('.', ',')} € TTC`,
+      ``,
+      `2. FACTURES ENCAISSÉES EN PDF (${includedPdfs.length})`,
+      ...(includedPdfs.length > 0 ? includedPdfs.map(n => `   - 01_Factures_Encaissees/${n}`) : ['   (Aucune facture encaissée sur ce mois)']),
+      ``,
+      `3. JUSTIFICATIFS DE FRAIS (${includedReceipts.length})`,
+      ...(includedReceipts.length > 0 ? includedReceipts.map(n => `   - 02_Justificatifs_Frais/${n}`) : ['   (Aucun justificatif joint sur le cache serveur pour ce mois)']),
+      ``,
+      `4. RELEVÉ BANCAIRE`,
+      includedBankStatement ? `   - 03_Releve_Bancaire/${includedBankStatement}` : '   (Non encore déposé dans le rapprochement bancaire de ce mois)',
+      ``,
+      ...(notesLines.length > 0 ? [`5. COMMENTAIRES & EXPLICATIONS SUR LES FRAIS`, ...notesLines] : []),
+    ].join('\n');
+
+    zip.file(`00_Synthese_Comptable_${month}.txt`, summaryTxt);
+
+    const zipBuffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="Package_Compta_VP_Expertise_${safeMonthSlug}.zip"`);
+    res.send(zipBuffer);
+  } catch (err: any) {
+    console.error('[Compta Package ZIP Error]:', err);
+    res.status(500).json({ error: err.message || "Erreur lors de la création du package comptable ZIP" });
   }
 });
 
@@ -3952,12 +4579,30 @@ apiRouter.post('/compta/bank-reconciliation', upload.single('statement'), async 
   }
 
   try {
-    // 1. Récupération des données comptables de référence pour le mois
+    // Mémoriser le relevé bancaire du mois pour l'inclure automatiquement dans le package comptable ZIP
+    if (file?.filename) {
+      setSyncMeta(
+        `bank_statement_${month}`,
+        JSON.stringify({
+          filename: file.filename,
+          original_name: file.originalname,
+          uploaded_at: new Date().toISOString(),
+        })
+      );
+    }
+
+    // 1. Récupération des données comptables de référence pour le mois (comptabilité à l'encaissement)
+    // Inclure les factures impayées / partielles (même émises un mois précédent) + factures encaissées sur ce mois
     const invoices = db.prepare(`
-      SELECT * FROM invoices 
-      WHERE strftime('%Y-%m', date) = ? AND status != 'annule'
+      SELECT * FROM invoices
+      WHERE status != 'annule' AND status != 'brouillon'
+        AND (
+          status IN ('emis', 'regle_partiel')
+          OR strftime('%Y-%m', payment_date) = ?
+          OR strftime('%Y-%m', date) = ?
+        )
       ORDER BY date ASC
-    `).all(month) as any[];
+    `).all(month, month) as any[];
 
     const accountingEntries = db.prepare(`
       SELECT * FROM accounting_entries 
@@ -4182,16 +4827,19 @@ Renvoie UNIQUEMENT un JSON valide au format :
       if (line.type === 'credit') {
         totalBankCredits += lineAmount;
 
-        // Chercher dans les factures
+        // Chercher dans les factures (numéro de facture, montant TTC total OU solde restant sur facture partielle)
         const matchingInvoice = invoices.find(inv => {
           if (matchedBookIds.has(`inv-${inv.id}`)) return false;
           // Match 1: Numéro de facture présent dans le libellé
           if (line.raw_label.includes(inv.invoice_number)) return true;
-          // Match 2: Montant identique à 1 euro près
-          const diff = Math.abs(inv.total_ttc - lineAmount);
-          if (diff < 1.0) return true;
-          // Match 3: Client correspondant et montant proche
-          if (line.raw_label.toLowerCase().includes((inv.client_name || '').toLowerCase().slice(0, 5)) && diff < 50.0) return true;
+          // Match 2: Montant TTC identique à 1 euro près
+          const diffTotal = Math.abs(Number(inv.net_payable ?? inv.total_ttc) - lineAmount);
+          if (diffTotal < 1.0) return true;
+          // Match 3: Solde restant sur une facture partiellement réglée (ex: 2e virement)
+          const remaining = Math.max(0, Number(inv.net_payable ?? inv.total_ttc) - Number(inv.paid_amount || 0));
+          if (remaining > 0.05 && Math.abs(remaining - lineAmount) < 1.0) return true;
+          // Match 4: Client correspondant et montant proche
+          if (line.raw_label.toLowerCase().includes((inv.client_name || '').toLowerCase().slice(0, 5)) && diffTotal < 50.0) return true;
           return false;
         });
 
@@ -4331,22 +4979,50 @@ Renvoie UNIQUEMENT un JSON valide au format :
       }
     }
 
-    // 4. Écritures de la compta non encore passées en banque (ex: facture émise non payée)
-    const unmatchedBookItems: any[] = [];
-    for (const inv of invoices) {
-      if (!matchedBookIds.has(`inv-${inv.id}`)) {
-        unmatchedBookItems.push({
-          id: `book-inv-${inv.id}`,
-          type: 'recette',
-          label: `Facture N° ${inv.invoice_number} — ${inv.client_name}`,
-          amount: inv.total_ttc,
-          date: inv.date,
-          invoice_number: inv.invoice_number,
-          mission_code: inv.mission_code,
-        });
-      }
+    // 3b. Détection automatique des paires Échange / Remboursement compensé (ex: -115 € / +115 € billet de train SNCF)
+    // Avant de signaler un écart, on associe chaque débit non lettré avec un crédit non lettré du même montant exact (±0,02 €)
+    let refundPairsCount = 0;
+    const unmatchedDebits = reconciliationItems.filter(it => it.status === 'unmatched_bank' && it.type === 'debit');
+    const unmatchedCredits = reconciliationItems.filter(it => it.status === 'unmatched_bank' && it.type === 'credit');
+    const usedRefundCreditIds = new Set<string>();
+
+    for (const deb of unmatchedDebits) {
+      const mirrorCred = unmatchedCredits.find(
+        cred => !usedRefundCreditIds.has(cred.id) && Math.abs(Number(cred.amount) - Number(deb.amount)) <= 0.02
+      );
+      if (!mirrorCred) continue;
+      usedRefundCreditIds.add(mirrorCred.id);
+      refundPairsCount++;
+      const pairId = `refund-${uuidv4().slice(0, 8)}`;
+      const combinedLower = `${deb.raw_label} ${mirrorCred.raw_label}`.toLowerCase();
+      const suggestedJustif =
+        /sncf|train|tgv|ouigo|eurostar|inoui|ter/.test(combinedLower)
+          ? `Échange / remboursement billet de train (${deb.amount.toFixed(2).replace('.', ',')} €) — opération neutre`
+          : /hotel|h[oô]tel|booking|ibis|accor|airbnb/.test(combinedLower)
+          ? `Annulation / remboursement hôtel (${deb.amount.toFixed(2).replace('.', ',')} €) — opération neutre`
+          : /air\s*france|easyjet|vol|avion/.test(combinedLower)
+          ? `Échange / remboursement billet d'avion (${deb.amount.toFixed(2).replace('.', ',')} €) — opération neutre`
+          : `Remboursement / annulation compensé (${deb.amount.toFixed(2).replace('.', ',')} €) — opération neutre`;
+
+      deb.status = 'refund_pair';
+      deb.pair_id = pairId;
+      deb.paired_item_id = mirrorCred.id;
+      deb.paired_label = mirrorCred.raw_label;
+      deb.paired_date = mirrorCred.date;
+      deb.suggested_justification = suggestedJustif;
+
+      mirrorCred.status = 'refund_pair';
+      mirrorCred.pair_id = pairId;
+      mirrorCred.paired_item_id = deb.id;
+      mirrorCred.paired_label = deb.raw_label;
+      mirrorCred.paired_date = deb.date;
+      mirrorCred.suggested_justification = suggestedJustif;
+
+      unmatchedBankCount = Math.max(0, unmatchedBankCount - 2);
     }
 
+    // 4. Écritures de la compta du mois non encore passées en banque (comptabilité à l'encaissement)
+    const unmatchedBookItems: any[] = [];
     for (const ent of accountingEntries) {
       if (!matchedBookIds.has(`ent-${ent.id}`)) {
         unmatchedBookItems.push({
@@ -4355,15 +5031,15 @@ Renvoie UNIQUEMENT un JSON valide au format :
           label: `${ent.object} — ${ent.party}`,
           amount: ent.amount_ttc,
           date: ent.date,
+          invoice_number: ent.invoice_number || undefined,
+          mission_code: ent.mission_code || undefined,
         });
       }
     }
 
-    // Totaux comptables
+    // Totaux comptables (trésorerie : recettes encaissées et dépenses du mois uniquement)
     const totalBookCredits = Math.round(
-      (invoices.reduce((s, i) => s + Number(i.total_ttc), 0) +
-        accountingEntries.filter(e => e.type === 'recette').reduce((s, e) => s + Number(e.amount_ttc), 0)) *
-        100
+      accountingEntries.filter(e => e.type === 'recette').reduce((s, e) => s + Number(e.amount_ttc), 0) * 100
     ) / 100;
 
     const totalBookDebits = Math.round(
@@ -4374,19 +5050,22 @@ Renvoie UNIQUEMENT un JSON valide au format :
     totalBankDebits = Math.round(totalBankDebits * 100) / 100;
 
     const discrepancy = Math.round(Math.abs((totalBankCredits - totalBankDebits) - (totalBookCredits - totalBookDebits)) * 100) / 100;
-    const isBalanced = unmatchedBankCount === 0;
+    const isBalanced = unmatchedBankCount === 0 && refundPairsCount === 0;
 
     let summaryMessage = "";
     if (isBalanced) {
       summaryMessage = `🎉 Tout est carré ! Les ${matchedCount} opérations de votre relevé de compte bancaire concordent parfaitement avec votre comptabilité de ${month}.`;
+    } else if (refundPairsCount > 0 && unmatchedBankCount === 0) {
+      summaryMessage = `${matchedCount} opération(s) lettrée(s) et ${refundPairsCount} paire(s) échange/remboursement (+/− même montant) détectée(s) : validez simplement la justification ci-dessous pour votre comptable.`;
     } else {
-      summaryMessage = `Rapprochement effectué : ${matchedCount} opération(s) lettrée(s) avec succès. Attention : ${unmatchedBankCount} dépense(s) bancaire(s) ne figurent pas encore dans votre tableau compta. Cliquez sur « Ajouter à la compta » pour les intégrer en 1 clic et déduire la TVA !`;
+      summaryMessage = `Rapprochement effectué : ${matchedCount} opération(s) lettrée(s)${refundPairsCount > 0 ? `, ${refundPairsCount} échange(s)/remboursement(s) à valider` : ''}, et ${unmatchedBankCount} opération(s) bancaire(s) manquante(s) à ajouter en 1 clic.`;
     }
 
     const report: any = {
       id: `rec-rep-${uuidv4().slice(0, 8)}`,
       month,
       filename: file.originalname,
+      statement_filename: file.filename,
       generated_at: new Date().toISOString(),
       total_bank_credits: totalBankCredits,
       total_bank_debits: totalBankDebits,
@@ -4397,6 +5076,7 @@ Renvoie UNIQUEMENT un JSON valide au format :
       matched_count: matchedCount,
       unmatched_bank_count: unmatchedBankCount,
       unmatched_book_count: unmatchedBookItems.length,
+      refund_pairs_count: refundPairsCount,
       items: reconciliationItems,
       unmatched_book_items: unmatchedBookItems,
       summary_message: summaryMessage,
@@ -4409,35 +5089,58 @@ Renvoie UNIQUEMENT un JSON valide au format :
   }
 });
 
-// Ajouter une écriture compta en 1 clic directement depuis une ligne bancaire non lettrée
+// Ajouter une écriture compta (ou une note de justification d'échange/remboursement) en 1 clic depuis le rapprochement bancaire
 apiRouter.post('/compta/entries-from-bank', (req, res) => {
-  const { month, date, object, party, amount_ttc, vat_rate, category, comment } = req.body;
+  const { month, date, object, party, amount_ttc, vat_rate, category, comment, type = 'depense', is_refund_note = false } = req.body;
 
-  if (!month || !object || amount_ttc === undefined) {
+  if (!month || !object || (!is_refund_note && amount_ttc === undefined)) {
     return res.status(400).json({ error: "Mois, objet et montant TTC requis" });
   }
 
+  const id = `ent-bank-${uuidv4().slice(0, 8)}`;
+
+  if (is_refund_note) {
+    const absAmt = Math.round(Math.abs(Number(amount_ttc) || 0) * 100) / 100;
+    const noteText = comment || `Échange / remboursement compensé (−${absAmt.toFixed(2).replace('.', ',')} € / +${absAmt.toFixed(2).replace('.', ',')} € = solde 0,00 €)`;
+    db.prepare(`
+      INSERT INTO accounting_entries (id, month, type, date, object, party, amount_ht, vat_rate, vat_amount, amount_ttc, comment)
+      VALUES (?, ?, 'depense', ?, ?, ?, 0, 0, 0, 0, ?)
+    `).run(
+      id,
+      month,
+      date || `${month}-15`,
+      object,
+      party || 'Remboursement compensé',
+      noteText
+    );
+    return res.json({
+      id,
+      message: `Échange / remboursement validé et documenté pour la comptable (solde neutre 0,00 €).`,
+    });
+  }
+
+  const entryType = type === 'recette' ? 'recette' : 'depense';
   const ttc = Math.round(Number(amount_ttc) * 100) / 100;
   let rate = vat_rate !== undefined ? Number(vat_rate) : 0.20;
-  if (category === 'train' || category === 'urssaf' || category === 'assurance' || category === 'bancaire') {
+  if (entryType === 'depense' && (category === 'train' || category === 'urssaf' || category === 'assurance' || category === 'bancaire')) {
     rate = 0;
-  } else if (category === 'repas' || category === 'hotel' || category === 'taxi') {
+  } else if (entryType === 'depense' && (category === 'repas' || category === 'hotel' || category === 'taxi')) {
     rate = 0.10;
   }
 
   const ht = Math.round((ttc / (1 + rate)) * 100) / 100;
   const vat = Math.round((ttc - ht) * 100) / 100;
-  const id = `ent-bank-${uuidv4().slice(0, 8)}`;
 
   db.prepare(`
     INSERT INTO accounting_entries (id, month, type, date, object, party, amount_ht, vat_rate, vat_amount, amount_ttc, comment)
-    VALUES (?, ?, 'depense', ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     month,
+    entryType,
     date || `${month}-15`,
     object,
-    party || 'Fournisseur / CB',
+    party || (entryType === 'recette' ? 'Client / Virement' : 'Fournisseur / CB'),
     ht,
     rate,
     vat,
@@ -4445,7 +5148,10 @@ apiRouter.post('/compta/entries-from-bank', (req, res) => {
     comment || 'Importé via Rapprochement Bancaire IA'
   );
 
-  res.json({ id, message: `Dépense « ${object} » (${ttc.toFixed(2).replace('.', ',')} € TTC) ajoutée à la compta avec succès !` });
+  res.json({
+    id,
+    message: `${entryType === 'recette' ? 'Recette' : 'Dépense'} « ${object} » (${ttc.toFixed(2).replace('.', ',')} € TTC) ajoutée à la compta avec succès !`,
+  });
 });
 
 // ---------------- ASSISTANT IA (ROCCO — ACCÈS COMPLET 10 ANS D'HISTORIQUE) ----------------
@@ -6919,6 +7625,9 @@ apiRouter.post('/sync/import-state', (req, res) => {
       const incomingHasCleanAddrMigration = Array.isArray(payload.sync_migrations) && payload.sync_migrations.some(
         (m: any) => m && m.key === CLEAN_BILLING_ADDRESSES_MIGRATION_KEY && String(m.value) === '1'
       );
+      const incomingHasBillingCleanupMigration = Array.isArray(payload.sync_migrations) && payload.sync_migrations.some(
+        (m: any) => m && m.key === BILLING_CLEANUP_MIGRATION_KEY && String(m.value) === '1'
+      );
       if (hasUnsyncedLocalMutations) {
         return res.json({
           success: true,
@@ -6933,20 +7642,23 @@ apiRouter.post('/sync/import-state', (req, res) => {
         const extInvFix = ensureExternalInvoices2026109And110({ markMutation: true });
         const inv111Fix = ensureExternalInvoice2026111({ markMutation: true });
         const addrFix = ensureCleanBillingAddresses({ markMutation: true });
+        const cleanupFix = ensureBillingCleanup({ markMutation: true });
         const needsPushForMigrations =
           decFix.applied ||
           extInvFix.applied ||
           inv111Fix.applied ||
           addrFix.applied ||
+          cleanupFix.applied ||
           (!incomingHasDecMigration && getSyncMeta(DEC_2026_EXCEL_MIGRATION_KEY) === '1') ||
           (!incomingHasExtInvMigration && getSyncMeta(EXTERNAL_INVOICES_109_110_MIGRATION_KEY) === '1') ||
           (!incomingHasInv111Migration && getSyncMeta(EXTERNAL_INVOICE_111_MIGRATION_KEY) === '1') ||
-          (!incomingHasCleanAddrMigration && getSyncMeta(CLEAN_BILLING_ADDRESSES_MIGRATION_KEY) === '1');
+          (!incomingHasCleanAddrMigration && getSyncMeta(CLEAN_BILLING_ADDRESSES_MIGRATION_KEY) === '1') ||
+          (!incomingHasBillingCleanupMigration && getSyncMeta(BILLING_CLEANUP_MIGRATION_KEY) === '1');
         return res.json({
           success: true,
           skipped: true,
           reason: 'already_up_to_date',
-          migrated: decFix.applied || extInvFix.applied || inv111Fix.applied || addrFix.applied,
+          migrated: decFix.applied || extInvFix.applied || inv111Fix.applied || addrFix.applied || cleanupFix.applied,
           needsCloudPush: needsPushForMigrations,
           missions: currentMissionsCount,
         });
@@ -7028,8 +7740,8 @@ apiRouter.post('/sync/import-state', (req, res) => {
     const insertRecurring = db.prepare(`
       INSERT INTO recurring_expenses (
         id, object, party, category, frequency, day_of_month,
-        amount_ht, vat_rate, vat_amount, amount_ttc, active, comment
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        amount_ht, vat_rate, vat_amount, amount_ttc, active, effective_from, comment
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const insertAttendee = db.prepare(`
@@ -7236,7 +7948,7 @@ apiRouter.post('/sync/import-state', (req, res) => {
           rec.id, rec.object || '', rec.party || '', rec.category || 'autre',
           rec.frequency || 'mensuel', rec.day_of_month ?? 5,
           rec.amount_ht ?? 0, rec.vat_rate ?? 0, rec.vat_amount ?? 0,
-          rec.amount_ttc ?? 0, rec.active ?? 1, rec.comment ?? null
+          rec.amount_ttc ?? 0, rec.active ?? 1, rec.effective_from || '', rec.comment ?? null
         );
       }
 
@@ -7430,7 +8142,8 @@ apiRouter.post('/sync/import-state', (req, res) => {
     const extInvFix = ensureExternalInvoices2026109And110({ markMutation: true });
     const inv111Fix = ensureExternalInvoice2026111({ markMutation: true });
     const addrFix = ensureCleanBillingAddresses({ markMutation: true });
-    const anyMigrated = decFix.applied || extInvFix.applied || inv111Fix.applied || addrFix.applied;
+    const cleanupFix = ensureBillingCleanup({ markMutation: true });
+    const anyMigrated = decFix.applied || extInvFix.applied || inv111Fix.applied || addrFix.applied || cleanupFix.applied;
 
     res.json({
       success: true,

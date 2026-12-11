@@ -306,17 +306,17 @@ export type ActivityCategory =
   | 'echanges_tel';
 
 export const ACTIVITY_CATEGORY_LABELS: Record<ActivityCategory, string> = {
-  etude_documents: 'Étude de documents, analyse, gestion du dossier',
+  etude_documents: 'Étude de documents, gestion du dossier',
   expertise: 'Expertise',
   reunion_assureurs: 'Réunion avec les assureurs',
   reunion_assure: 'Réunion avec l’assuré',
   redaction: 'Rédaction Expert',
   deplacement: 'Déplacement expert',
   // Alias de rétrocompatibilité
-  analyse: 'Étude de documents, analyse, gestion du dossier',
+  analyse: 'Étude de documents, gestion du dossier',
   visio: 'Réunion avec les assureurs',
   reunion: 'Expertise',
-  echanges_tel: 'Étude de documents, analyse, gestion du dossier',
+  echanges_tel: 'Étude de documents, gestion du dossier',
 };
 
 export type ActivityStatus = 
@@ -417,12 +417,15 @@ export interface InvoiceLine {
 }
 
 export interface InvoicePayerSplit {
-  payer_name: string;
+  payer_name?: string;
+  name?: string;
+  ref?: string;
   percentage: number;
   amount_ht: number;
-  amount_ttc: number;
-  paid: boolean;
-  paid_date?: string;
+  amount_ttc?: number;
+  net_payable?: number;
+  paid?: boolean;
+  paid_date?: string | null;
 }
 
 export interface Invoice {
@@ -448,6 +451,7 @@ export interface Invoice {
   payment_method?: string | null;
   paid_amount: number;
   split_details?: InvoicePayerSplit[] | null;
+  payments?: InvoicePaymentRecord[];
   lines?: InvoiceLine[];
   docx_path?: string | null;
   created_at: string;
@@ -613,6 +617,16 @@ export interface RegisteredMail {
 
 export type RecurringFrequency = 'ponctuel' | 'mensuel' | 'trimestriel' | 'annuel';
 
+export interface InvoicePaymentRecord {
+  id: string;
+  date: string;
+  party: string;
+  amount_ht: number;
+  vat_amount: number;
+  amount_ttc: number;
+  comment?: string;
+}
+
 export interface RecurringExpense {
   id: string;
   object: string; // Ex: Abonnement mobile, Loyer mensuel, URSSAF, Expert comptable
@@ -625,6 +639,7 @@ export interface RecurringExpense {
   vat_amount: number;
   amount_ttc: number;
   active: boolean;
+  effective_from?: string; // YYYY-MM : mois d'application de la dernière modification (ne touche jamais le passé)
   comment?: string;
 }
 
@@ -653,14 +668,20 @@ export interface BankStatementItem {
   id: string;
   date: string; // YYYY-MM-DD
   raw_label: string;
-  amount: number; // Positif (crédit) ou négatif (débit)
+  amount: number; // Positif (montant absolu)
   type: 'credit' | 'debit';
-  status: 'matched' | 'unmatched_bank' | 'unmatched_book';
+  status: 'matched' | 'unmatched_bank' | 'unmatched_book' | 'refund_pair' | 'refund_validated';
   matched_entity_type?: 'invoice' | 'accounting_entry' | 'expense';
   matched_entity_id?: string;
   matched_entity_label?: string;
   suggested_category?: ExpenseCategory | string;
   confidence?: number;
+  pair_id?: string;
+  paired_item_id?: string;
+  paired_label?: string;
+  paired_date?: string;
+  suggested_justification?: string;
+  justification?: string;
 }
 
 export interface BankReconciliationReport {
@@ -677,6 +698,8 @@ export interface BankReconciliationReport {
   matched_count: number;
   unmatched_bank_count: number;
   unmatched_book_count: number;
+  refund_pairs_count?: number;
+  statement_filename?: string;
   items: BankStatementItem[];
   unmatched_book_items: Array<{
     id: string;

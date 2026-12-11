@@ -29,7 +29,7 @@ import { restoreMissingUploadsToServer } from '../utils/storageSync.js';
 interface HeaderProps {
   activeTab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta' | 'knowledge';
   setActiveTab: (tab: 'today' | 'missions' | 'pointages' | 'billing' | 'compta' | 'knowledge') => void;
-  onOpenQuickAdd: () => void;
+  onOpenQuickAdd: (defaultTab?: 'activity' | 'expense') => void;
   onOpenCaptureExpress?: () => void;
   inboxFieldNotesCount?: number;
   onOpenAssistant: () => void;
@@ -379,16 +379,26 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             )}
 
-            {/* Single Primary Action in Header */}
+            {/* Two clear actions in Header: Pointer heures vs + Frais */}
             <button
               type="button"
-              onClick={onOpenQuickAdd}
-              className="hidden sm:inline-flex items-center space-x-1.5 bg-[#0f3854] hover:bg-[#16496d] text-white px-3 py-1.5 lg:py-2 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => onOpenQuickAdd('activity')}
+              title="Pointer des heures sur un dossier"
+              className="hidden sm:inline-flex items-center space-x-1.5 bg-[#0f3854] hover:bg-[#16496d] text-white px-2.5 lg:px-3 py-1.5 lg:py-2 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Plus className="w-4 h-4 shrink-0" />
+              <Clock className="w-3.5 h-3.5 shrink-0" />
               <span>
-                Pointer<span className="hidden lg:inline"> / Ajouter</span>
+                Pointer<span className="hidden lg:inline"> heures</span>
               </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenQuickAdd('expense')}
+              title="Déclarer un frais (train, hôtel, repas, km ou frais cabinet)"
+              className="hidden sm:inline-flex items-center space-x-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 px-2.5 py-1.5 lg:py-2 rounded-lg text-xs font-semibold shadow-2xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+              <span>Frais</span>
             </button>
           </div>
         </div>

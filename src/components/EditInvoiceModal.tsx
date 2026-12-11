@@ -9,6 +9,8 @@ export interface EditInvoiceSavePayload {
   client_address: string;
   case_title: string;
   subject: string;
+  client_ref?: string;
+  our_ref?: string;
   date?: string;
   advance_amount?: number;
   lines?: Array<{
@@ -37,6 +39,8 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
   const [clientAddress, setClientAddress] = useState('');
   const [caseTitle, setCaseTitle] = useState('');
   const [subject, setSubject] = useState('');
+  const [clientRef, setClientRef] = useState('');
+  const [ourRef, setOurRef] = useState('');
   const [invoiceDate, setInvoiceDate] = useState('');
   const [advance, setAdvance] = useState('0');
   const [lines, setLines] = useState<any[]>([]);
@@ -48,6 +52,8 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
     setClientAddress(invoice.client_address || '');
     setCaseTitle(invoice.case_title || '');
     setSubject(invoice.subject || '');
+    setClientRef(invoice.client_ref || '');
+    setOurRef(invoice.our_ref || invoice.mission_code || '');
     setInvoiceDate(invoice.date || '');
     setAdvance(String(invoice.advance_amount || 0));
     setLines(
@@ -113,6 +119,8 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
           client_address: clientAddress.trim(),
           case_title: caseTitle.trim(),
           subject: subject.trim(),
+          client_ref: clientRef.trim(),
+          our_ref: ourRef.trim(),
         });
       } else {
         const cleanedLines = lines.map((l) => ({
@@ -130,6 +138,8 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
           client_address: clientAddress.trim(),
           case_title: caseTitle.trim(),
           subject: subject.trim(),
+          client_ref: clientRef.trim(),
+          our_ref: ourRef.trim(),
           date: invoiceDate.trim() || invoice.date,
           advance_amount: parsedAdv,
           lines: cleanedLines,
@@ -230,6 +240,29 @@ export const EditInvoiceModal: React.FC<EditInvoiceModalProps> = ({
                 placeholder="ex: EUROPORTE - Incident moteur DE 18 5028-2249 le 13/04/2026"
                 className="w-full rounded-lg border-slate-300 p-2 border bg-white font-semibold text-slate-900"
               />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">V/RÉF. (Référence client / assureur)</label>
+                <input
+                  type="text"
+                  value={clientRef}
+                  onChange={(e) => setClientRef(e.target.value)}
+                  placeholder="ex: 11126963"
+                  className="w-full rounded-lg border-slate-300 p-2 border bg-white font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">N/RÉF. (Référence dossier VP)</label>
+                <input
+                  type="text"
+                  value={ourRef}
+                  onChange={(e) => setOurRef(e.target.value)}
+                  placeholder="ex: VP2026916"
+                  className="w-full rounded-lg border-slate-300 p-2 border bg-white font-mono font-semibold"
+                />
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">

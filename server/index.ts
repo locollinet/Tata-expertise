@@ -10,6 +10,7 @@ import { seedData } from './seed.ts';
 import { ensureDecember2026ExactSnapshot } from './decemberReconcile.ts';
 import { ensureExternalInvoices2026109And110, ensureExternalInvoice2026111 } from './externalInvoicesMigration.ts';
 import { ensureCleanBillingAddresses } from './addressCleanupMigration.ts';
+import { ensureBillingCleanup } from './billingCleanupMigration.ts';
 
 dotenv.config();
 
@@ -28,6 +29,7 @@ ensureDecember2026ExactSnapshot();
 ensureExternalInvoices2026109And110();
 ensureExternalInvoice2026111();
 ensureCleanBillingAddresses();
+ensureBillingCleanup();
 
 app.use(cors());
 app.use(express.json());

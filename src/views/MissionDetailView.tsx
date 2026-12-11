@@ -968,12 +968,42 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
     }
   };
 
+  const handleDownloadInvoicePdf = async (inv: any) => {
+    try {
+      const res = await fetch(`/api/invoices/${inv.id}/pdf`);
+      if (!res.ok) throw new Error('Erreur lors de la génération PDF');
+      const blob = await res.blob();
+      const fileName = `Facture_${inv.invoice_number}.pdf`;
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+
+      await syncFileToLocalMacFolder({
+        missionCode: mission.code,
+        subFolder: VALENTINE_FOLDERS.honoraires,
+        fileName,
+        data: blob,
+        nativeOnly: true,
+      });
+    } catch (err: any) {
+      showToast(err.message, 'error');
+    }
+  };
+
   const handleSaveEditedInvoice = async (payload: {
     id: string;
     client_name: string;
     client_address: string;
     case_title?: string;
     subject: string;
+    client_ref?: string;
+    our_ref?: string;
     date?: string;
     advance_amount?: number;
     lines?: any[];
@@ -985,6 +1015,8 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
         subject: payload.subject,
       };
       if (payload.case_title !== undefined) updateBody.case_title = payload.case_title;
+      if (payload.client_ref !== undefined) updateBody.client_ref = payload.client_ref;
+      if (payload.our_ref !== undefined) updateBody.our_ref = payload.our_ref;
       if (payload.date !== undefined) updateBody.date = payload.date;
       if (payload.advance_amount !== undefined) updateBody.advance_amount = payload.advance_amount;
       if (payload.lines !== undefined) updateBody.lines = payload.lines;
@@ -3846,6 +3878,15 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                     >
                                       <Download className="w-3 h-3 text-slate-500" />
                                       <span>.docx</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadInvoicePdf(inv)}
+                                      title="Télécharger la facture en PDF"
+                                      className="inline-flex items-center space-x-1 px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200/80 rounded text-[11px] font-semibold transition-colors cursor-pointer"
+                                    >
+                                      <FileText className="w-3 h-3 text-rose-700" />
+                                      <span>.pdf</span>
                                     </button>
                                     {inv.status !== 'annule' && (
                                       <button

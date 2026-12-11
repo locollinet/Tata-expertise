@@ -46,7 +46,7 @@ interface PointagesViewProps {
   recentMissionIds?: string[];
   onNavigateToMission: (codeOrId: string) => void;
   onNavigateToBilling: (missionCode: string) => void;
-  onOpenQuickAdd: (missionId?: string) => void;
+  onOpenQuickAdd: (missionId?: string, defaultTab?: 'activity' | 'expense') => void;
   onEditActivity: (act: Activity) => void;
   onOpenAssistant: () => void;
   onDataChanged: () => void;
@@ -239,7 +239,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
         mission_id: expressMissionId,
         date: expressDate,
         category: expressCategory,
-        label: ACTIVITY_CATEGORY_LABELS[expressCategory] || 'Étude de documents, analyse, gestion du dossier',
+        label: ACTIVITY_CATEGORY_LABELS[expressCategory] || 'Étude de documents, gestion du dossier',
         hours: parsedH,
         hourly_rate: rate,
         notes: expressNotes.trim() || undefined,
@@ -484,11 +484,19 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => onOpenQuickAdd()}
+            onClick={() => onOpenQuickAdd(undefined, 'activity')}
             className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-[#0f3854] hover:bg-[#16496d] text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Pointer des heures</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenQuickAdd(undefined, 'expense')}
+            className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 text-xs font-bold shadow-xs transition-colors cursor-pointer"
+          >
+            <Plus className="w-4 h-4 text-emerald-700" />
+            <span>Déclarer un frais</span>
           </button>
         </div>
       </div>

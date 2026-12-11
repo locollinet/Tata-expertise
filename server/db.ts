@@ -420,6 +420,7 @@ export function initDatabase() {
     "ALTER TABLE missions ADD COLUMN memo_notes TEXT DEFAULT ''",
     "ALTER TABLE photos ADD COLUMN photo_group TEXT DEFAULT ''",
     "ALTER TABLE photos ADD COLUMN field_note_id TEXT DEFAULT ''",
+    "ALTER TABLE recurring_expenses ADD COLUMN effective_from TEXT DEFAULT ''",
   ];
 
   for (const stmt of alterStatements) {

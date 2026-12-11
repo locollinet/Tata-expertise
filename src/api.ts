@@ -29,6 +29,7 @@ const READ_ONLY_POST_PATHS = [
   '/extract-deadlines',
   '/field-notes/transcribe',
   '/knowledge/import-file',
+  '/invoices/proforma',
 ];
 
 function shouldAutoSync(url: string, method?: string): boolean {
@@ -200,30 +201,88 @@ export const api = {
     expense_ids: string[];
     subject?: string;
     case_title?: string;
+    client_ref?: string;
+    our_ref?: string;
     advance_amount?: number;
     group_by_category?: boolean;
     date?: string;
     split_details?: any;
     client_name?: string;
     client_address?: string;
+    custom_lines?: Array<{
+      description: string;
+      quantity: number;
+      time_spent: number | null;
+      unit_price_ht: number;
+    }>;
     emit_immediately?: boolean;
   }) =>
     fetchJSON<{ invoiceId: string; nextNum: string; totalHT: number; vatAmount: number; totalTTC: number; netPayable: number; status?: string; message: string }>('/invoices/prepare', {
       method: 'POST',
       body: JSON.stringify(data),
     }),
-  updateInvoice: (id: string, data: { subject?: string; case_title?: string; advance_amount?: number; date?: string; lines?: any[]; client_name?: string; client_address?: string }) =>
+  updateInvoice: (id: string, data: { subject?: string; case_title?: string; client_ref?: string; our_ref?: string; advance_amount?: number; date?: string; lines?: any[]; client_name?: string; client_address?: string }) =>
     fetchJSON<{ message: string; totalHT: number; vatAmount: number; totalTTC: number; netPayable: number }>(`/invoices/${id}`, {
       method: 'PUT',
       body: JSON.stringify(data),
     }),
   emitInvoice: (id: string) => fetchJSON<{ message: string }>(`/invoices/${id}/emit`, { method: 'POST' }),
   cancelInvoice: (id: string) => fetchJSON<{ message: string }>(`/invoices/${id}/cancel`, { method: 'POST' }),
-  recordPayment: (id: string, data: { payment_date?: string; payment_method?: string; paid_amount?: number; split_details?: any }) =>
-    fetchJSON<{ message: string; status: string }>(`/invoices/${id}/payment`, {
+  deleteInvoice: (id: string, releaseItems = true) =>
+    fetchJSON<{ message: string; released_activities?: number; released_expenses?: number }>(
+      `/invoices/${id}?release_items=${releaseItems ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    ),
+  recordPayment: (
+    id: string,
+    data: {
+      payment_date?: string;
+      payment_method?: string;
+      paid_amount?: number;
+      split_details?: any;
+      payer_name?: string;
+      split_index?: number;
+      mode?: 'add' | 'set_total';
+    }
+  ) =>
+    fetchJSON<{ message: string; status: string; paid_amount?: number; remaining_amount?: number; amount_received?: number }>(`/invoices/${id}/payment`, {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  exportProforma: async (
+    format: 'docx' | 'pdf',
+    payload: {
+      mission_id?: string;
+      mission_code?: string;
+      date?: string;
+      client_name: string;
+      client_address: string;
+      case_title: string;
+      subject: string;
+      client_ref?: string;
+      our_ref?: string;
+      vat_rate?: number;
+      advance_amount?: number;
+      split_details?: any;
+      lines: Array<{
+        description: string;
+        quantity: number;
+        time_spent: number | null;
+        unit_price_ht: number;
+      }>;
+    }
+  ): Promise<Blob> => {
+    const res = await fetch(`${BASE_URL}/invoices/proforma/${format}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Erreur lors de la génération de la proforma ${format.toUpperCase()}`);
+    }
+    return res.blob();
+  },
 
   // Credit Notes (Avoirs)
   getCreditNotes: () => fetchJSON<CreditNote[]>('/credit-notes'),
@@ -852,6 +911,8 @@ export const api = {
     vat_rate?: number;
     category?: string;
     comment?: string;
+    type?: 'depense' | 'recette';
+    is_refund_note?: boolean;
   }) => fetchJSON<{ id: string; message: string }>('/compta/entries-from-bank', {
     method: 'POST',
     body: JSON.stringify(data),

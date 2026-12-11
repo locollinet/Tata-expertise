@@ -457,7 +457,7 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
         category: newCategory,
         label:
           ACTIVITY_CATEGORY_LABELS[newCategory] ||
-          'Étude de documents, analyse, gestion du dossier',
+          'Étude de documents, gestion du dossier',
         hours: parsed,
         hourly_rate: rate,
         notes: newNotes.trim() || undefined,
@@ -517,7 +517,7 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
         label:
           ACTIVITY_CATEGORY_LABELS[editEntryCategory] ||
           act.label ||
-          'Étude de documents, analyse, gestion du dossier',
+          'Étude de documents, gestion du dossier',
         hourly_rate: rate,
         notes: editEntryNotes.trim(),
       });

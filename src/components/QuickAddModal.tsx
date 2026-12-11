@@ -321,6 +321,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
   const [rows, setRows] = useState<BatchEntryRow[]>([]);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [isFirstRowPristine, setIsFirstRowPristine] = useState<boolean>(true);
+  const [draggingReceiptRowId, setDraggingReceiptRowId] = useState<string | null>(null);
 
   // Edit single activity state
   const [editMissionId, setEditMissionId] = useState('');
@@ -1498,7 +1499,30 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                         </div>
                       </div>
                     ) : (
-                      <div className="mt-2.5 lg:pl-6 grid grid-cols-2 sm:grid-cols-12 gap-2 items-center">
+                      <div
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDraggingReceiptRowId(row.id);
+                        }}
+                        onDragLeave={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (draggingReceiptRowId === row.id) setDraggingReceiptRowId(null);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDraggingReceiptRowId(null);
+                          const dropped = e.dataTransfer?.files?.[0];
+                          if (dropped) {
+                            updateRow(row.id, (r) => ({ ...r, receiptFile: dropped }));
+                          }
+                        }}
+                        className={`mt-2.5 lg:pl-6 grid grid-cols-2 sm:grid-cols-12 gap-2 items-center rounded-xl transition-colors ${
+                          draggingReceiptRowId === row.id ? 'bg-sky-50/90 ring-2 ring-[#0f3854] p-1.5' : ''
+                        }`}
+                      >
                         {/* Nature frais */}
                         <div className="col-span-2 sm:col-span-3">
                           <select
@@ -1601,15 +1625,24 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                             title={
                               row.receiptFile
                                 ? `Justificatif joint : ${row.receiptFile.name}`
-                                : 'Joindre un ticket / reçu (facultatif)'
+                                : 'Cliquez ou glissez-déposez un justificatif PDF / photo (facultatif)'
                             }
-                            className={`p-1.5 rounded-lg border shrink-0 cursor-pointer transition-colors ${
-                              row.receiptFile
+                            className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-dashed shrink-0 cursor-pointer transition-colors text-[11px] font-semibold ${
+                              draggingReceiptRowId === row.id
+                                ? 'bg-sky-100 border-[#0f3854] text-[#0f3854]'
+                                : row.receiptFile
                                 ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
-                                : 'bg-white border-slate-200 text-slate-500 hover:text-[#0f3854] hover:border-slate-300'
+                                : 'bg-white border-slate-300 text-slate-600 hover:text-[#0f3854] hover:border-[#0f3854]'
                             }`}
                           >
-                            <Paperclip className="w-3.5 h-3.5" />
+                            <Paperclip className="w-3.5 h-3.5 shrink-0" />
+                            <span className="hidden sm:inline">
+                              {draggingReceiptRowId === row.id
+                                ? 'Déposer'
+                                : row.receiptFile
+                                ? 'Joint ✓'
+                                : 'Glisser justif'}
+                            </span>
                             <input
                               type="file"
                               accept="image/*,application/pdf"

@@ -9,6 +9,7 @@ import { seedData } from './server/seed.ts';
 import { ensureDecember2026ExactSnapshot } from './server/decemberReconcile.ts';
 import { ensureExternalInvoices2026109And110, ensureExternalInvoice2026111 } from './server/externalInvoicesMigration.ts';
 import { ensureCleanBillingAddresses } from './server/addressCleanupMigration.ts';
+import { ensureBillingCleanup } from './server/billingCleanupMigration.ts';
 
 dotenv.config();
 
@@ -41,6 +42,7 @@ try {
   ensureExternalInvoices2026109And110();
   ensureExternalInvoice2026111();
   ensureCleanBillingAddresses();
+  ensureBillingCleanup();
 } catch (e) {
   console.error('[VP Expertise] Error checking/seeding DB:', e);
 }

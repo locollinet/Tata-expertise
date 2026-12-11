@@ -22,21 +22,29 @@ import {
   ExternalLink,
   Paperclip,
   FolderOpen,
+  Package,
 } from 'lucide-react';
 import { AccountingEntry, RecurringExpense, RecurringFrequency, BankReconciliationReport, BankStatementItem } from '@shared/types.js';
 import { api } from '../api.js';
 import { syncComptaFileToMac, isLocalSyncConnected, getLocalSyncFolderName } from '../utils/localFolderSync.js';
 import { CloudFileAnchor } from '../components/CloudFileLink.js';
+import { ReceiptDropzone } from '../components/ReceiptDropzone.js';
 
 export const ComptaView: React.FC = () => {
   const [selectedMonth, setSelectedMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [activeSubTab, setActiveSubTab] = useState<'livre' | 'recurrents' | 'tva' | 'rapprochement'>('livre');
-  const [receiptFilter, setReceiptFilter] = useState<'all' | 'missing'>('all');
   const [scopeFilter, setScopeFilter] = useState<'all' | 'entreprise' | 'dossiers' | 'recettes'>('all');
   const [data, setData] = useState<{
     month: string;
+    available_months?: string[];
     entries: AccountingEntry[];
     recurring_expenses: RecurringExpense[];
+    package_info?: {
+      collected_invoices_count: number;
+      collected_invoice_numbers: string[];
+      receipts_count: number;
+      bank_statement: { filename: string; original_name: string; uploaded_at: string } | null;
+    };
     vat_breakdown: Array<{
       label: string;
       rate_label: string;
@@ -70,6 +78,11 @@ export const ComptaView: React.FC = () => {
   const [reconciliationReport, setReconciliationReport] = useState<BankReconciliationReport | null>(null);
   const [reconcileError, setReconcileError] = useState<string | null>(null);
   const [addingEntryId, setAddingEntryId] = useState<string | null>(null);
+  const [draggingBankStatement, setDraggingBankStatement] = useState(false);
+  const [draggingRowId, setDraggingRowId] = useState<string | null>(null);
+  const [refundJustifications, setRefundJustifications] = useState<Record<string, string>>({});
+  const [validatingPairId, setValidatingPairId] = useState<string | null>(null);
+  const [downloadingZip, setDownloadingZip] = useState(false);
 
   // Add Entry / Recurring Modal state
   const [showAddModal, setShowAddModal] = useState(false);
@@ -109,6 +122,7 @@ export const ComptaView: React.FC = () => {
   const [recHT, setRecHT] = useState('');
   const [recVatRate, setRecVatRate] = useState('0');
   const [recVat, setRecVat] = useState('0');
+  const [recEffectiveFrom, setRecEffectiveFrom] = useState(() => new Date().toISOString().slice(0, 7));
   const [recComment, setRecComment] = useState('');
 
   const loadMonthData = async () => {
@@ -141,11 +155,101 @@ export const ComptaView: React.FC = () => {
     try {
       const rep = await api.reconcileBankStatement(selectedMonth, targetFile);
       setReconciliationReport(rep);
-      setFeedback(rep.is_balanced ? "🎉 Tout est carré ! Votre relevé bancaire concorde avec votre compta." : "Rapprochement effectué : vérifiez les dépenses suggérées ci-dessous.");
+      // Pre-fill suggested justifications for any detected refund / ticket exchange pairs
+      const initJustifs: Record<string, string> = {};
+      for (const it of rep.items || []) {
+        if (it.status === 'refund_pair' && it.pair_id && !initJustifs[it.pair_id]) {
+          initJustifs[it.pair_id] = it.suggested_justification || 'Échange / remboursement compensé (opération neutre)';
+        }
+      }
+      setRefundJustifications(initJustifs);
+      setFeedback(
+        rep.is_balanced
+          ? "🎉 Tout est carré ! Votre relevé bancaire concorde avec votre compta et a été ajouté au package mensuel."
+          : "Rapprochement effectué : vérifiez les opérations et échanges/remboursements ci-dessous."
+      );
+      loadMonthData();
     } catch (err: any) {
       setReconcileError(err.message || "Erreur lors de l'analyse du relevé bancaire");
     } finally {
       setReconciling(false);
+    }
+  };
+
+  const handleValidateRefundPair = async (debitItem: BankStatementItem, creditItem: BankStatementItem) => {
+    const pairKey = debitItem.pair_id || debitItem.id;
+    const justification =
+      (refundJustifications[pairKey] || debitItem.suggested_justification || 'Échange / remboursement compensé (opération neutre)').trim();
+    setValidatingPairId(pairKey);
+    try {
+      await api.addAccountingEntryFromBank({
+        month: selectedMonth,
+        date: debitItem.date,
+        object: `Échange / remboursement compensé (${debitItem.amount.toFixed(2).replace('.', ',')} €)`,
+        party: debitItem.raw_label.slice(0, 40),
+        amount_ttc: debitItem.amount,
+        is_refund_note: true,
+        comment: `${justification} [Débit ${debitItem.date.split('-').reverse().join('/')} : −${debitItem.amount.toFixed(2).replace('.', ',')} € « ${debitItem.raw_label} » / Crédit ${creditItem.date.split('-').reverse().join('/')} : +${creditItem.amount.toFixed(2).replace('.', ',')} € « ${creditItem.raw_label} »]`,
+      });
+
+      if (reconciliationReport) {
+        const remainingPairs = Math.max(0, (reconciliationReport.refund_pairs_count || 1) - 1);
+        const nowBalanced = reconciliationReport.unmatched_bank_count === 0 && remainingPairs === 0;
+        setReconciliationReport({
+          ...reconciliationReport,
+          refund_pairs_count: remainingPairs,
+          matched_count: reconciliationReport.matched_count + 2,
+          is_balanced: nowBalanced,
+          items: reconciliationReport.items.map((it) =>
+            it.pair_id === pairKey
+              ? {
+                  ...it,
+                  status: 'refund_validated',
+                  justification,
+                  matched_entity_label: `Validé (opération neutre 0,00 €) — ${justification}`,
+                }
+              : it
+          ),
+          summary_message: nowBalanced
+            ? `🎉 Tout est carré ! Toutes les opérations et échanges/remboursements de ${selectedMonth} sont validés.`
+            : reconciliationReport.summary_message,
+        });
+      }
+      setFeedback(`Échange / remboursement (${debitItem.amount.toFixed(2).replace('.', ',')} €) validé et documenté pour votre comptable !`);
+      setTimeout(() => setFeedback(null), 4000);
+      loadMonthData();
+    } catch (err: any) {
+      setReconcileError(err.message);
+    } finally {
+      setValidatingPairId(null);
+    }
+  };
+
+  const handleDownloadMonthlyPackageZip = async () => {
+    setDownloadingZip(true);
+    try {
+      const res = await fetch(`/api/compta/package-zip?month=${encodeURIComponent(selectedMonth)}`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Erreur lors de la génération du package ZIP');
+      }
+      const blob = await res.blob();
+      const labelSlug = (monthLabels[selectedMonth] || selectedMonth).replace(/\s+/g, '_');
+      const fileName = `Package_Compta_VP_Expertise_${labelSlug}.zip`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 2500);
+      setFeedback(`Package comptable ${fileName} téléchargé (Excel + PDF factures encaissées + justificatifs).`);
+      setTimeout(() => setFeedback(null), 5000);
+    } catch (err: any) {
+      setFeedback(`Erreur export ZIP : ${err.message}`);
+    } finally {
+      setDownloadingZip(false);
     }
   };
 
@@ -183,15 +287,18 @@ export const ComptaView: React.FC = () => {
         party: cleanParty,
         amount_ttc: item.amount,
         category: item.suggested_category,
+        type: item.type === 'credit' ? 'recette' : 'depense',
         comment: `Rapproché automatiquement depuis le relevé bancaire : "${item.raw_label}"`,
       });
 
       if (reconciliationReport) {
+        const remainingUnmatched = Math.max(0, reconciliationReport.unmatched_bank_count - 1);
+        const nowBalanced = remainingUnmatched === 0 && (reconciliationReport.refund_pairs_count || 0) === 0;
         setReconciliationReport({
           ...reconciliationReport,
-          unmatched_bank_count: Math.max(0, reconciliationReport.unmatched_bank_count - 1),
+          unmatched_bank_count: remainingUnmatched,
           matched_count: reconciliationReport.matched_count + 1,
-          is_balanced: reconciliationReport.unmatched_bank_count <= 1,
+          is_balanced: nowBalanced,
           items: reconciliationReport.items.map(it =>
             it.id === item.id
               ? {
@@ -202,10 +309,9 @@ export const ComptaView: React.FC = () => {
                 }
               : it
           ),
-          summary_message:
-            reconciliationReport.unmatched_bank_count <= 1
-              ? `🎉 Tout est carré ! Les ${reconciliationReport.matched_count + 1} opérations de votre relevé bancaire concordent parfaitement avec votre comptabilité de ${selectedMonth}.`
-              : reconciliationReport.summary_message,
+          summary_message: nowBalanced
+            ? `🎉 Tout est carré ! Les ${reconciliationReport.matched_count + 1} opérations de votre relevé bancaire concordent parfaitement avec votre comptabilité de ${selectedMonth}.`
+            : reconciliationReport.summary_message,
         });
       }
 
@@ -419,6 +525,7 @@ export const ComptaView: React.FC = () => {
     setRecHT(String(rec.amount_ht));
     setRecVatRate(String(rec.vat_rate));
     setRecVat(String(rec.vat_amount));
+    setRecEffectiveFrom(new Date().toISOString().slice(0, 7));
     setRecComment(rec.comment || '');
   };
 
@@ -439,9 +546,10 @@ export const ComptaView: React.FC = () => {
         vat_rate: parseFloat(recVatRate) || 0,
         vat_amount: vat,
         amount_ttc: ttc,
+        effective_from: recEffectiveFrom,
         comment: recComment,
       });
-      setFeedback("Nouvel abonnement / frais récurrent enregistré : il sera intégré automatiquement chaque mois !");
+      setFeedback(`Abonnement récurrent enregistré à compter de ${recEffectiveFrom} (sans toucher au passé).`);
     } else {
       await api.updateRecurringExpense(editingRecurring.id, {
         object: recObject,
@@ -452,12 +560,13 @@ export const ComptaView: React.FC = () => {
         vat_rate: parseFloat(recVatRate) || 0,
         vat_amount: vat,
         amount_ttc: ttc,
+        effective_from: recEffectiveFrom,
         comment: recComment,
       });
-      setFeedback("Abonnement récurrent mis à jour !");
+      setFeedback(`Abonnement mis à jour à compter de ${recEffectiveFrom} (les mois passés restent inchangés).`);
     }
     setEditingRecurring(null);
-    setTimeout(() => setFeedback(null), 4000);
+    setTimeout(() => setFeedback(null), 4500);
     loadMonthData();
   };
 
@@ -500,15 +609,15 @@ export const ComptaView: React.FC = () => {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-12">
-      {/* Title & Month Selector Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      {/* Title & Simplified, Harmonized Top Action Bar */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-bold text-slate-900 tracking-tight flex items-center space-x-2">
             <Calculator className="w-5 h-5 text-[#0f3854]" />
-            <span>Comptabilité & Justificatifs</span>
+            <span>Comptabilité &amp; Justificatifs</span>
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Livre mensuel, abonnements récurrents intégrés automatiquement et classement des reçus.
+            Comptabilité à l&apos;encaissement : factures encaissées (PDF), frais mensuels, abonnements et export comptable.
           </p>
         </div>
 
@@ -516,47 +625,90 @@ export const ComptaView: React.FC = () => {
           <select
             value={selectedMonth}
             onChange={(e) => setSelectedMonth(e.target.value)}
-            className="text-xs font-semibold rounded-lg border-slate-300 shadow-2xs focus:border-[#0f3854] focus:ring-[#0f3854] py-2 px-3 bg-white border"
+            className="text-xs font-semibold rounded-lg border-slate-300 shadow-2xs focus:border-[#0f3854] focus:ring-[#0f3854] py-2 px-3 bg-white border cursor-pointer"
           >
             {Object.entries(monthLabels).map(([val, label]) => (
               <option key={val} value={val}>{label}</option>
             ))}
           </select>
 
-          <a
-            href={`/api/compta/export?month=${selectedMonth}`}
-            download
-            className="inline-flex items-center space-x-1.5 bg-[#0f3854] hover:bg-[#16496d] text-white px-3.5 py-2 rounded-lg text-xs font-semibold shadow-2xs transition-colors"
-          >
-            <Download className="w-4 h-4" />
-            <span>Exporter Excel (.xlsx)</span>
-          </a>
-
           <button
             type="button"
-            onClick={() => setActiveSubTab('rapprochement')}
-            className={`inline-flex items-center space-x-1.5 px-3 py-2 rounded-lg text-xs font-semibold shadow-2xs transition-colors border ${
-              activeSubTab === 'rapprochement'
-                ? 'bg-emerald-700 text-white border-emerald-800'
-                : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-            }`}
-          >
-            <ShieldCheck className="w-4 h-4 text-emerald-500" />
-            <span>Rapprocher Relevé Bancaire</span>
-          </button>
-
-          <button
             onClick={() => {
               setEntryFrequency('ponctuel');
               setShowAddModal(true);
             }}
-            className="inline-flex items-center space-x-1 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 px-3 py-2 rounded-lg text-xs font-semibold shadow-2xs transition-colors"
+            className="inline-flex items-center space-x-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 px-3 py-2 rounded-lg text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4 text-[#0f3854]" />
-            <span>+ Écriture / Frais</span>
+            <span>Ajouter un frais</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSubTab(activeSubTab === 'recurrents' ? 'livre' : 'recurrents')}
+            className={`inline-flex items-center space-x-1.5 px-3 py-2 rounded-lg text-xs font-semibold shadow-2xs transition-colors border cursor-pointer ${
+              activeSubTab === 'recurrents'
+                ? 'bg-emerald-700 text-white border-emerald-800'
+                : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+            }`}
+          >
+            <Repeat className={`w-4 h-4 ${activeSubTab === 'recurrents' ? 'text-white' : 'text-emerald-700'}`} />
+            <span>Abonnements récurrents ({data?.recurring_expenses?.length || 0})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDownloadMonthlyPackageZip}
+            disabled={downloadingZip}
+            className="inline-flex items-center space-x-1.5 bg-[#0f3854] hover:bg-[#16496d] disabled:opacity-60 text-white px-3.5 py-2 rounded-lg text-xs font-bold shadow-2xs transition-colors cursor-pointer"
+            title="Compile en 1 clic : Tableau Excel + PDF des factures encaissées du mois + Justificatifs de frais + Relevé bancaire"
+          >
+            <Package className="w-4 h-4" />
+            <span>{downloadingZip ? 'Préparation ZIP…' : 'Package comptable (.zip)'}</span>
+          </button>
+
+          <a
+            href={`/api/compta/export?month=${selectedMonth}`}
+            download
+            title="Télécharger uniquement le tableau Excel (.xlsx)"
+            className="inline-flex items-center space-x-1 bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-2 rounded-lg text-xs font-semibold transition-colors"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Excel</span>
+          </a>
         </div>
       </div>
+
+      {/* Bandeau synthétique du Package Comptable du mois (factures encaissées PDF + justificatifs + relevé) */}
+      {data?.package_info && (
+        <div className="bg-sky-50/70 border border-sky-200/90 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span className="font-bold text-[#0f3854]">
+              Contenu prêt pour le ZIP de {monthLabels[selectedMonth] || selectedMonth} :
+            </span>
+            <span>
+              <strong>{data.package_info.collected_invoices_count}</strong> facture{data.package_info.collected_invoices_count > 1 ? 's' : ''} encaissée{data.package_info.collected_invoices_count > 1 ? 's' : ''} (PDF)
+            </span>
+            <span>·</span>
+            <span>
+              <strong>{data.package_info.receipts_count}</strong> justificatif{data.package_info.receipts_count > 1 ? 's' : ''} joint{data.package_info.receipts_count > 1 ? 's' : ''}
+            </span>
+            <span>·</span>
+            <span>
+              Relevé bancaire :{' '}
+              {data.package_info.bank_statement ? (
+                <strong className="text-emerald-700">inclus ({data.package_info.bank_statement.original_name})</strong>
+              ) : (
+                <span className="text-slate-500">non déposé (onglet Rapprochement)</span>
+              )}
+            </span>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            Seules les factures encaissées entrent en compta.
+          </span>
+        </div>
+      )}
 
       {feedback && (
         <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs flex items-center space-x-2">
@@ -692,91 +844,61 @@ export const ComptaView: React.FC = () => {
             );
           })()}
 
-          {/* Sub-navigation Tabs : Livre Mensuel | Abonnements & Frais Récurrents | Détail de la TVA */}
-          <div className="flex flex-wrap gap-2 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-fit">
+          {/* Sub-navigation Tabs (épurée : Livre mensuel | Rapprochement bancaire | TVA — Abonnements récurrents accessible directement dans la barre du haut) */}
+          <div className="flex flex-wrap gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200 w-fit">
             <button
               type="button"
               onClick={() => setActiveSubTab('livre')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center space-x-2 transition-all ${
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center space-x-2 transition-all cursor-pointer ${
                 activeSubTab === 'livre' ? 'bg-white text-[#0f3854] shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Calculator className="w-4 h-4" />
-              <span>Livre mensuel ({data.entries.length} lignes)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveSubTab('recurrents')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center space-x-2 transition-all ${
-                activeSubTab === 'recurrents' ? 'bg-white text-[#0f3854] shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Repeat className="w-4 h-4 text-emerald-600" />
-              <span>Abonnements & Charges fixes récurrentes ({data.recurring_expenses?.length || 0})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveSubTab('tva')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center space-x-2 transition-all ${
-                activeSubTab === 'tva' ? 'bg-white text-[#0f3854] shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Percent className="w-4 h-4 text-amber-600" />
-              <span>Détail & Ventilation de la TVA</span>
+              <span>Livre mensuel ({data.entries.length})</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveSubTab('rapprochement')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center space-x-2 transition-all ${
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center space-x-2 transition-all cursor-pointer ${
                 activeSubTab === 'rapprochement'
                   ? 'bg-[#0f3854] text-white shadow-xs'
-                  : 'text-slate-700 hover:text-[#0f3854] hover:bg-white/60'
+                  : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <ShieldCheck className={`w-4 h-4 ${activeSubTab === 'rapprochement' ? 'text-emerald-300' : 'text-emerald-600'}`} />
-              <span>Rapprochement Bancaire IA ("Tout est carré")</span>
-              <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] font-extrabold bg-emerald-500/20 text-emerald-700 border border-emerald-500/30">
-                IA
-              </span>
+              <span>Rapprochement bancaire</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('tva')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center space-x-2 transition-all cursor-pointer ${
+                activeSubTab === 'tva' ? 'bg-white text-[#0f3854] shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Percent className="w-4 h-4 text-amber-600" />
+              <span>TVA</span>
+            </button>
+            {activeSubTab === 'recurrents' && (
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('recurrents')}
+                className="px-3.5 py-2 rounded-lg text-xs font-bold flex items-center space-x-2 bg-white text-emerald-800 shadow-xs cursor-pointer"
+              >
+                <Repeat className="w-4 h-4 text-emerald-600" />
+                <span>Abonnements récurrents ({data.recurring_expenses?.length || 0})</span>
+              </button>
+            )}
           </div>
 
           {activeSubTab === 'livre' && (
             <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-2xs space-y-4">
-              {/* Bandeau discret : Dossier Mac Compta séparé */}
-              <div className="py-2.5 px-3.5 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                <div className="flex items-center space-x-2 text-slate-600">
-                  <FolderOpen className="w-4 h-4 text-[#0f3854] shrink-0" />
-                  <span>
-                    Dossier Mac dédié :{' '}
-                    <code className="font-mono font-semibold text-[#0f3854] bg-white px-1.5 py-0.5 rounded border border-slate-200">
-                      {isLocalSyncConnected() ? `${getLocalSyncFolderName()}/` : ''}02_Frais_Generaux_Compta/{selectedMonth}/Justificatifs/
-                    </code>
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEntryFrequency('ponctuel');
-                    setShowAddModal(true);
-                  }}
-                  className="text-xs font-semibold text-[#0f3854] hover:underline shrink-0"
-                >
-                  + Nouveau frais avec justificatif →
-                </button>
-              </div>
-
-              {/* Barre de filtrage : Distinction Frais Entreprise vs Frais Dossiers vs Recettes & Justificatifs manquants */}
+              {/* Barre de filtrage sobre : Tout | Frais Entreprise | Frais Dossiers | Recettes encaissées (aucune alerte justif manquant pour les frais déplacements compactés) */}
               {(() => {
-                const missingCount = data.entries.filter(e => e.type === 'depense' && !e.receipt_filename).length;
                 const entrepriseCount = data.entries.filter(e => e.type === 'depense' && !e.mission_code).length;
                 const dossiersCount = data.entries.filter(e => e.type === 'depense' && Boolean(e.mission_code)).length;
                 const recettesCount = data.entries.filter(e => e.type === 'recette').length;
 
                 const displayedEntries = data.entries.filter(e => {
-                  if (receiptFilter === 'missing' && !(e.type === 'depense' && !e.receipt_filename)) {
-                    return false;
-                  }
                   if (scopeFilter === 'entreprise') return e.type === 'depense' && !e.mission_code;
                   if (scopeFilter === 'dossiers') return e.type === 'depense' && Boolean(e.mission_code);
                   if (scopeFilter === 'recettes') return e.type === 'recette';
@@ -786,12 +908,11 @@ export const ComptaView: React.FC = () => {
                 return (
                   <>
                     <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-1">
-                      <div className="space-y-1.5">
+                      <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <h2 className="text-sm font-bold text-slate-900">
-                            Livre des recettes et dépenses — {monthLabels[selectedMonth] || selectedMonth}
+                            Livre des encaissements et dépenses — {monthLabels[selectedMonth] || selectedMonth}
                           </h2>
-                          {/* Filtre par nature : Tout | Frais Entreprise | Frais liés aux Dossiers | Recettes */}
                           <div className="inline-flex flex-wrap rounded-lg bg-slate-100 p-0.5 border border-slate-200 gap-0.5">
                             <button
                               type="button"
@@ -813,7 +934,7 @@ export const ComptaView: React.FC = () => {
                                   : 'text-rose-800 hover:bg-rose-50'
                               }`}
                             >
-                              🏢 Frais de l'entreprise ({entrepriseCount})
+                              Frais entreprise ({entrepriseCount})
                             </button>
                             <button
                               type="button"
@@ -824,7 +945,7 @@ export const ComptaView: React.FC = () => {
                                   : 'text-emerald-800 hover:bg-emerald-50'
                               }`}
                             >
-                              📁 Frais liés aux dossiers ({dossiersCount})
+                              Frais dossiers ({dossiersCount})
                             </button>
                             <button
                               type="button"
@@ -835,43 +956,14 @@ export const ComptaView: React.FC = () => {
                                   : 'text-[#0f3854] hover:bg-sky-50'
                               }`}
                             >
-                              💶 Recettes dossiers ({recettesCount})
+                              Factures encaissées ({recettesCount})
                             </button>
                           </div>
-
-                          <button
-                            type="button"
-                            onClick={() => setReceiptFilter(receiptFilter === 'missing' ? 'all' : 'missing')}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all inline-flex items-center space-x-1 border cursor-pointer ${
-                              receiptFilter === 'missing'
-                                ? 'bg-amber-500 text-white border-amber-600 shadow-xs'
-                                : missingCount > 0
-                                ? 'text-amber-800 bg-amber-50 border-amber-200 hover:bg-amber-100'
-                                : 'text-slate-400 border-slate-200 hover:text-slate-600'
-                            }`}
-                            title="Afficher uniquement les dépenses sans reçu ou ticket pour votre comptable"
-                          >
-                            <span>⚠️ Sans justif</span>
-                            <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-extrabold ${
-                              receiptFilter === 'missing' ? 'bg-white/30 text-white' : 'bg-amber-200 text-amber-900'
-                            }`}>
-                              {missingCount}
-                            </span>
-                          </button>
                         </div>
                         <p className="text-[11px] text-slate-500">
-                          Distinction automatique entre <strong>🏢 Frais généraux de l'entreprise (Cabinet)</strong> et <strong>📁 Frais rattachés à un dossier d'expertise (Débours refacturés)</strong>.
+                          Glissez-déposez un justificatif directement sur une ligne (ou joignez un PDF unique regroupant vos frais de déplacement).
                         </p>
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={() => setActiveSubTab('recurrents')}
-                        className="text-xs font-semibold text-[#0f3854] hover:underline inline-flex items-center space-x-1 self-start lg:self-auto"
-                      >
-                        <Repeat className="w-3.5 h-3.5" />
-                        <span>Gérer mes abonnements mensuels / annuels →</span>
-                      </button>
                     </div>
 
                     <div className="overflow-x-auto">
@@ -896,9 +988,7 @@ export const ComptaView: React.FC = () => {
                           {displayedEntries.length === 0 ? (
                             <tr>
                               <td colSpan={12} className="py-8 text-center text-xs text-slate-400">
-                                {receiptFilter === 'missing'
-                                  ? '🎉 Aucun justificatif manquant pour cette sélection ! Tout est carré.'
-                                  : 'Aucune écriture comptable pour ce filtre.'}
+                                Aucune écriture comptable pour ce filtre.
                               </td>
                             </tr>
                           ) : (
@@ -965,8 +1055,29 @@ export const ComptaView: React.FC = () => {
                           <td className="py-2 px-2.5 text-right font-bold text-[#0f3854] bg-sky-50/20 whitespace-nowrap">
                             {entry.type === 'recette' ? `${entry.amount_ttc.toFixed(2).replace('.', ',')} €` : '—'}
                           </td>
-                          {/* Justificatif */}
-                          <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                          {/* Justificatif (avec glisser-déposer direct sur la cellule) */}
+                          <td
+                            className={`py-2 px-2.5 text-center whitespace-nowrap transition-colors ${
+                              draggingRowId === entry.id ? 'bg-sky-100 ring-2 ring-inset ring-[#0f3854]' : ''
+                            }`}
+                            onDragOver={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setDraggingRowId(entry.id);
+                            }}
+                            onDragLeave={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (draggingRowId === entry.id) setDraggingRowId(null);
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setDraggingRowId(null);
+                              const dropped = e.dataTransfer?.files?.[0];
+                              if (dropped) handleQuickAttachReceipt(entry, dropped);
+                            }}
+                          >
                             {entry.receipt_filename ? (
                               <div className="inline-flex items-center space-x-1">
                                 <CloudFileAnchor
@@ -980,10 +1091,21 @@ export const ComptaView: React.FC = () => {
                                   <span>Voir justif</span>
                                 </CloudFileAnchor>
                               </div>
+                            ) : entry.type === 'recette' && entry.invoice_number ? (
+                              <span
+                                className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-sky-50 text-[#0f3854] border border-sky-200 text-[10px] font-semibold"
+                                title="Le PDF de cette facture encaissée est automatiquement inclus dans le Package Comptable (.zip)"
+                              >
+                                <FileText className="w-3 h-3" />
+                                <span>PDF auto (ZIP)</span>
+                              </span>
                             ) : (
-                              <label className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-600 text-[10px] font-semibold cursor-pointer">
+                              <label
+                                title="Cliquez ou glissez-déposez un justificatif PDF/photo ici"
+                                className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-600 text-[10px] font-semibold cursor-pointer border border-dashed border-slate-300"
+                              >
                                 <Plus className="w-3 h-3 text-[#0f3854]" />
-                                <span>Joindre justif</span>
+                                <span>{draggingRowId === entry.id ? 'Déposer ici' : 'Glisser / Joindre'}</span>
                                 <input
                                   type="file"
                                   accept="image/*,application/pdf"
@@ -1152,7 +1274,7 @@ export const ComptaView: React.FC = () => {
                 {/* TVA Collectée */}
                 <div className="p-4 rounded-xl border border-sky-200 bg-sky-50/30 space-y-3">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-[#0f3854]">
-                    1. TVA Collectée sur les Notes d'honoraires encaissées / émises
+                    1. TVA Collectée sur les Notes d&apos;honoraires encaissées
                   </h3>
                   <table className="w-full text-xs">
                     <thead>
@@ -1257,8 +1379,34 @@ export const ComptaView: React.FC = () => {
 
                 </div>
 
-                {/* Zone de Drag & Drop Relevé */}
-                <div className="mt-5 border-2 border-dashed border-slate-300 hover:border-[#0f3854] bg-slate-50/60 rounded-xl p-6 text-center transition-colors">
+                {/* Zone de Drag & Drop Relevé (glisser-déposer réel) */}
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDraggingBankStatement(true);
+                  }}
+                  onDragLeave={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDraggingBankStatement(false);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDraggingBankStatement(false);
+                    const f = e.dataTransfer?.files?.[0];
+                    if (f) {
+                      setStatementFile(f);
+                      handleReconcileStatement(f);
+                    }
+                  }}
+                  className={`mt-5 border-2 border-dashed rounded-xl p-6 text-center transition-colors ${
+                    draggingBankStatement
+                      ? 'border-[#0f3854] bg-sky-100/70'
+                      : 'border-slate-300 hover:border-[#0f3854] bg-slate-50/60'
+                  }`}
+                >
                   <input
                     type="file"
                     id="bank-statement-upload"
@@ -1397,6 +1545,96 @@ export const ComptaView: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* Paires Échange / Remboursement compensé (+115 € / -115 € : ex. échange billet de train SNCF) */}
+                  {(() => {
+                    const refundDebits = reconciliationReport.items.filter(
+                      (it) => it.status === 'refund_pair' && it.type === 'debit'
+                    );
+                    if (refundDebits.length === 0) return null;
+                    return (
+                      <div className="bg-white p-5 rounded-2xl border border-indigo-200 shadow-2xs space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center space-x-2">
+                            <RefreshCw className="w-4 h-4 text-indigo-600" />
+                            <h3 className="text-sm font-bold text-slate-900">
+                              Échanges / Remboursements compensés à valider ({refundDebits.length})
+                            </h3>
+                          </div>
+                          <span className="text-[11px] font-bold text-indigo-700 bg-indigo-50 px-2.5 py-0.5 rounded-full border border-indigo-200">
+                            Solde net 0,00 €
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500">
+                          Rocco a repéré un débit et un crédit du même montant (ex. échange de billet de train ou annulation remboursée). Indiquez une courte explication pour votre comptable et validez.
+                        </p>
+
+                        <div className="space-y-2.5">
+                          {refundDebits.map((deb) => {
+                            const cred = reconciliationReport.items.find((it) => it.id === deb.paired_item_id);
+                            if (!cred) return null;
+                            const pairKey = deb.pair_id || deb.id;
+                            const justifVal =
+                              refundJustifications[pairKey] ??
+                              deb.suggested_justification ??
+                              'Échange / remboursement compensé (opération neutre)';
+                            return (
+                              <div
+                                key={pairKey}
+                                className="p-3.5 rounded-xl bg-indigo-50/40 border border-indigo-200/80 space-y-2.5 text-xs"
+                              >
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                  <div className="bg-white p-2.5 rounded-lg border border-rose-200/70 flex items-center justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <span className="text-[10px] font-mono text-slate-400 block">
+                                        Débit · {deb.date.split('-').reverse().join('/')}
+                                      </span>
+                                      <span className="font-semibold text-slate-800 block truncate">{deb.raw_label}</span>
+                                    </div>
+                                    <span className="font-extrabold text-rose-700 whitespace-nowrap">
+                                      − {deb.amount.toFixed(2).replace('.', ',')} €
+                                    </span>
+                                  </div>
+                                  <div className="bg-white p-2.5 rounded-lg border border-emerald-200/70 flex items-center justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <span className="text-[10px] font-mono text-slate-400 block">
+                                        Crédit · {cred.date.split('-').reverse().join('/')}
+                                      </span>
+                                      <span className="font-semibold text-slate-800 block truncate">{cred.raw_label}</span>
+                                    </div>
+                                    <span className="font-extrabold text-emerald-700 whitespace-nowrap">
+                                      + {cred.amount.toFixed(2).replace('.', ',')} €
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                                  <input
+                                    type="text"
+                                    value={justifVal}
+                                    onChange={(e) =>
+                                      setRefundJustifications((prev) => ({ ...prev, [pairKey]: e.target.value }))
+                                    }
+                                    placeholder="Explication pour la comptable (ex: Échange billet SNCF)"
+                                    className="flex-1 rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-xs text-slate-800"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={validatingPairId === pairKey}
+                                    onClick={() => handleValidateRefundPair(deb, cred)}
+                                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 disabled:opacity-60 text-white text-xs font-bold shrink-0 cursor-pointer"
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                    <span>{validatingPairId === pairKey ? 'Validation…' : 'Valider & justifier'}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Tableau des opérations bancaires non encore dans la compta (Actions 1-clic) */}
                   {reconciliationReport.unmatched_bank_count > 0 && (
                     <div className="bg-white p-5 rounded-2xl border border-amber-200 shadow-2xs space-y-3">
@@ -1437,8 +1675,13 @@ export const ComptaView: React.FC = () => {
                                       {it.suggested_category || 'Dépense'}
                                     </span>
                                   </td>
-                                  <td className="py-2.5 px-3 text-right font-extrabold text-rose-700 whitespace-nowrap">
-                                    − {it.amount.toFixed(2).replace('.', ',')} €
+                                  <td
+                                    className={`py-2.5 px-3 text-right font-extrabold whitespace-nowrap ${
+                                      it.type === 'credit' ? 'text-emerald-700' : 'text-rose-700'
+                                    }`}
+                                  >
+                                    {it.type === 'credit' ? '+ ' : '− '}
+                                    {it.amount.toFixed(2).replace('.', ',')} €
                                   </td>
                                   <td className="py-2.5 px-3 text-center whitespace-nowrap">
                                     <button
@@ -1492,7 +1735,7 @@ export const ComptaView: React.FC = () => {
                         </thead>
                         <tbody className="divide-y divide-slate-100">
                           {reconciliationReport.items
-                            .filter((it) => it.status === 'matched')
+                            .filter((it) => it.status === 'matched' || it.status === 'refund_validated')
                             .map((it) => (
                               <tr key={it.id} className="hover:bg-slate-50/50">
                                 <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
@@ -1748,19 +1991,16 @@ export const ComptaView: React.FC = () => {
                 />
               </div>
 
-              <div className="p-3 bg-sky-50/60 border border-sky-200 rounded-xl space-y-1.5">
+              <div className="space-y-1.5">
                 <label className="block font-bold text-[#0f3854]">
                   📎 Justificatif (Facture PDF, ticket, reçu photo — facultatif)
                 </label>
-                <input
-                  type="file"
-                  accept="image/*,application/pdf"
-                  onChange={(e) => setEntryReceiptFile(e.target.files ? e.target.files[0] : null)}
-                  className="w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-white file:text-[#0f3854]"
+                <ReceiptDropzone
+                  file={entryReceiptFile}
+                  onChange={(f) => setEntryReceiptFile(f)}
+                  label="Glissez-déposez votre justificatif ici ou cliquez pour choisir"
+                  hint="Inclus automatiquement dans le Package Comptable (.zip) de fin de mois."
                 />
-                <span className="block text-[10px] text-slate-500">
-                  Sera classé automatiquement dans votre dossier Mac séparé : <code>Compta/{selectedMonth}/Justificatifs/</code>
-                </span>
               </div>
 
               <div className="flex justify-end space-x-2 pt-3">
@@ -1865,7 +2105,7 @@ export const ComptaView: React.FC = () => {
                 />
               </div>
 
-              <div className="p-3 bg-sky-50/60 border border-sky-200 rounded-xl space-y-1.5">
+              <div className="space-y-1.5">
                 <label className="block font-bold text-[#0f3854]">
                   📎 Justificatif ({editingEntry.receipt_filename ? 'Remplacer le justificatif existant' : 'Joindre un justificatif'})
                 </label>
@@ -1880,11 +2120,11 @@ export const ComptaView: React.FC = () => {
                     <span>Voir le justificatif actuel ({editingEntry.receipt_original_name || editingEntry.receipt_filename})</span>
                   </CloudFileAnchor>
                 )}
-                <input
-                  type="file"
-                  accept="image/*,application/pdf"
-                  onChange={(e) => setEditReceiptFile(e.target.files ? e.target.files[0] : null)}
-                  className="w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-white file:text-[#0f3854]"
+                <ReceiptDropzone
+                  file={editReceiptFile}
+                  onChange={(f) => setEditReceiptFile(f)}
+                  compact
+                  label="Glissez-déposez un nouveau PDF / photo ou cliquez"
                 />
               </div>
 
@@ -2030,14 +2270,29 @@ export const ComptaView: React.FC = () => {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-slate-600 mb-1">Note / Commentaire</label>
-                <input
-                  type="text"
-                  value={recComment}
-                  onChange={(e) => setRecComment(e.target.value)}
-                  className="w-full rounded-md border-slate-300 p-2 border bg-white"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1 font-medium">Applicable à partir du mois *</label>
+                  <input
+                    type="month"
+                    value={recEffectiveFrom}
+                    onChange={(e) => setRecEffectiveFrom(e.target.value)}
+                    required
+                    className="w-full rounded-md border-slate-300 p-2 border bg-white font-semibold"
+                  />
+                  <span className="block text-[10px] text-emerald-700 mt-1">
+                    ✓ La comptabilité des mois précédents n&apos;est jamais modifiée.
+                  </span>
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">Note / Commentaire</label>
+                  <input
+                    type="text"
+                    value={recComment}
+                    onChange={(e) => setRecComment(e.target.value)}
+                    className="w-full rounded-md border-slate-300 p-2 border bg-white"
+                  />
+                </div>
               </div>
 
               <div className="flex justify-end space-x-2 pt-2">

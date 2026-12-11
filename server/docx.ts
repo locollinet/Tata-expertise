@@ -130,7 +130,11 @@ function createVPFooter(): Footer {
  * - Tableau épuré Century Gothic 9pt (comme dans son Excel Expertise File Register)
  *   avec IBAN / BIC à gauche des totaux et Net à payer encadré en gras
  */
-export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
+export async function generateInvoiceDocx(
+  invoice: Invoice,
+  options?: { isProforma?: boolean }
+): Promise<Buffer> {
+  const isProforma = Boolean(options?.isProforma);
   const templateCandidates = [
     path.resolve(process.cwd(), 'server/assets/template_facture.docx'),
     path.resolve(process.cwd(), 'sources/Facture_2026-099.docx'),
@@ -193,9 +197,24 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
 
     // 3. Nettoyer les métadonnées OOXML (auteur, dernier modificateur, modèle, entreprise, dates)
     const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const docTitleMeta = isProforma
+      ? `Note d'honoraires PROFORMA — ${invoice.mission_code || invoice.our_ref || ''}`
+      : `Note d'honoraires N° ${invoice.invoice_number}`;
     const cleanCoreXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>${escapeXml(`Note d'honoraires N° ${invoice.invoice_number}`)}</dc:title><dc:creator>Valentine Pécheux — VP Expertise</dc:creator><cp:lastModifiedBy>VP Expertise</cp:lastModifiedBy><cp:revision>1</cp:revision><dcterms:created xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:modified></cp:coreProperties>`;
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>${escapeXml(docTitleMeta)}</dc:title><dc:creator>Valentine Pécheux — VP Expertise</dc:creator><cp:lastModifiedBy>VP Expertise</cp:lastModifiedBy><cp:revision>1</cp:revision><dcterms:created xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:modified></cp:coreProperties>`;
     zip.file('docProps/core.xml', cleanCoreXml);
+
+    // Harmoniser le code postal du pied de page (92600 Asnières-sur-Seine — y compris si Word a scindé les runs "921" + "10 ")
+    const footerFile = zip.file('word/footer1.xml');
+    if (footerFile) {
+      const footerXml = await footerFile.async('string');
+      const fixedFooterXml = footerXml
+        .replace(/92110/g, '92600')
+        .replace(/(<w:t[^>]*>)921(<\/w:t>[\s\S]{0,600}?<w:t[^>]*>)10(\s*<\/w:t>)/g, '$1926$200$3');
+      if (fixedFooterXml !== footerXml) {
+        zip.file('word/footer1.xml', fixedFooterXml);
+      }
+    }
 
     const appPropsFile = zip.file('docProps/app.xml');
     if (appPropsFile) {
@@ -250,10 +269,11 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
     const COL_LEFT_3 = COL_OBJET + COL_QTE + COL_TPS; // 4744 dxa
     const TABLE_WIDTH = COL_LEFT_3 + COL_PU + COL_MT; // 6804 dxa
 
-    // Densité calibrée exactement sur le rendu final validé par Valentine (Facture_2026-111 : 11,75 pt / ligne)
-    const rowSpacing = lines.length >= 11 ? 12 : 18;
-    const rowHeight = lines.length >= 11 ? 205 : 235;
-    const itemFontSz = 15; // 7.5pt Century Gothic : net, régulier, une seule ligne
+    // Densité & police harmonisées exactement sur le rendu final ajusté par Valentine (FILE 9411 / Facture 2026-112) :
+    // Century Gothic 8pt (sz=16) partout dans le tableau + hauteur de ligne aérée 397 dxa (adaptée si >12 lignes)
+    const rowSpacing = lines.length >= 13 ? 14 : 18;
+    const rowHeight = lines.length >= 13 ? 280 : 397;
+    const itemFontSz = 16; // 8pt Century Gothic : identique aux en-têtes & totaux (harmonisé)
 
     const itemRowsXml = lines
       .map(line => {
@@ -389,16 +409,17 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
       if (Array.isArray(splitData) && splitData.length > 0) {
         const splitLinesXml = splitData.map((s: any) => {
           const pct = s.percentage ? `${s.percentage} %` : '';
-          const name = s.name || s.client_name || 'Co-assureur';
+          const name = s.name || s.payer_name || s.client_name || 'Co-assureur';
           const ht = s.amount_ht ? formatFrCurrency(s.amount_ht) : (s.percentage ? formatFrCurrency((invoice.total_ht * Number(s.percentage)) / 100) : '');
-          const ttc = s.net_payable ? formatFrCurrency(s.net_payable) : (s.percentage ? formatFrCurrency((invoice.net_payable * Number(s.percentage)) / 100) : '');
+          const ttcVal = s.net_payable ?? s.amount_ttc;
+          const ttc = ttcVal !== undefined && ttcVal !== null ? formatFrCurrency(ttcVal) : (s.percentage ? formatFrCurrency((invoice.net_payable * Number(s.percentage)) / 100) : '');
           const ref = s.ref ? ` (Réf: ${s.ref})` : '';
           return `
             <w:p>
-              <w:pPr><w:spacing w:before="20" w:after="20"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:sz w:val="15"/><w:color w:val="595959"/></w:rPr></w:pPr>
-              <w:r><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:sz w:val="15"/><w:color w:val="006A8E"/></w:rPr><w:t xml:space="preserve">• ${escapeXml(name)}${ref} [${escapeXml(pct)}] : </w:t></w:r>
-              <w:r><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:sz w:val="15"/><w:color w:val="595959"/></w:rPr><w:t xml:space="preserve">${escapeXml(ht)} HT — Net à payer TTC : </w:t></w:r>
-              <w:r><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:sz w:val="15"/><w:color w:val="262626"/></w:rPr><w:t>${escapeXml(ttc)}</w:t></w:r>
+              <w:pPr><w:spacing w:before="20" w:after="20"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:sz w:val="16"/><w:color w:val="595959"/></w:rPr></w:pPr>
+              <w:r><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:sz w:val="16"/><w:color w:val="006A8E"/></w:rPr><w:t xml:space="preserve">• ${escapeXml(name)}${ref} [${escapeXml(pct)}] : </w:t></w:r>
+              <w:r><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:sz w:val="16"/><w:color w:val="595959"/></w:rPr><w:t xml:space="preserve">${escapeXml(ht)} HT — Net à payer TTC : </w:t></w:r>
+              <w:r><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:sz w:val="16"/><w:color w:val="262626"/></w:rPr><w:t>${escapeXml(ttc)}</w:t></w:r>
             </w:p>`;
         }).join('');
 
@@ -410,6 +431,45 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
         `;
       }
     } catch (_) {}
+
+    const proformaNoticeXml = isProforma
+      ? `
+    <w:p>
+      <w:pPr>
+        <w:spacing w:before="100" w:after="40"/>
+        <w:jc w:val="left"/>
+        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="595959"/><w:sz w:val="16"/></w:rPr>
+      </w:pPr>
+      <w:r>
+        <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="595959"/><w:sz w:val="16"/></w:rPr>
+        <w:t>Document proforma — estimatif non comptabilisé, ne vaut pas facture définitive.</w:t>
+      </w:r>
+    </w:p>`
+      : '';
+
+    const spacerRowXml = `
+      <w:tr>
+        <w:trPr><w:trHeight w:val="200"/></w:trPr>
+        <w:tc><w:tcPr><w:tcW w:w="${COL_LEFT_3}" w:type="dxa"/><w:gridSpan w:val="3"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:rPr><w:sz w:val="16"/></w:rPr></w:pPr></w:p></w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="${COL_PU}" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:rPr><w:sz w:val="16"/></w:rPr></w:pPr></w:p></w:tc>
+        <w:tc><w:tcPr><w:tcW w:w="${COL_MT}" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:rPr><w:sz w:val="16"/></w:rPr></w:pPr></w:p></w:tc>
+      </w:tr>`;
+    const spacerRowsCount = lines.length >= 12 ? 2 : lines.length >= 10 ? 3 : 4;
+    const spacerRowsXml = Array.from({ length: spacerRowsCount }, () => spacerRowXml).join('');
+
+    const headerTitleRunsXml = isProforma
+      ? `<w:r>
+              <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/></w:rPr>
+              <w:t>NOTE D'HONORAIRES PROFORMA</w:t>
+            </w:r>`
+      : `<w:r>
+              <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/></w:rPr>
+              <w:t xml:space="preserve">NOTE D'HONORAIRES N° </w:t>
+            </w:r>
+            <w:r>
+              <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/></w:rPr>
+              <w:t>${escapeXml(invoice.invoice_number)}</w:t>
+            </w:r>`;
 
     const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"
@@ -475,14 +535,7 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
               <w:ind w:left="175"/>
               <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/></w:rPr>
             </w:pPr>
-            <w:r>
-              <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:b/><w:color w:val="006A8E"/><w:sz w:val="18"/></w:rPr>
-              <w:t xml:space="preserve">NOTE D'HONORAIRES N° </w:t>
-            </w:r>
-            <w:r>
-              <w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:color w:val="404040"/><w:sz w:val="18"/></w:rPr>
-              <w:t>${escapeXml(invoice.invoice_number)}</w:t>
-            </w:r>
+            ${headerTitleRunsXml}
           </w:p>
         </w:tc>
       </w:tr>
@@ -693,13 +746,8 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
       <!-- Lignes de facturation -->
       ${itemRowsXml}
 
-      <!-- Ligne d'espacement avant totaux -->
-      <w:tr>
-        <w:trPr><w:trHeight w:val="200"/></w:trPr>
-        <w:tc><w:tcPr><w:tcW w:w="${COL_LEFT_3}" w:type="dxa"/><w:gridSpan w:val="3"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:rPr><w:sz w:val="16"/></w:rPr></w:pPr></w:p></w:tc>
-        <w:tc><w:tcPr><w:tcW w:w="${COL_PU}" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:rPr><w:sz w:val="16"/></w:rPr></w:pPr></w:p></w:tc>
-        <w:tc><w:tcPr><w:tcW w:w="${COL_MT}" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:rPr><w:sz w:val="16"/></w:rPr></w:pPr></w:p></w:tc>
-      </w:tr>
+      <!-- Lignes d'espacement avant totaux (calibrées sur FILE 9411 de Valentine) -->
+      ${spacerRowsXml}
 
       <!-- Total HT -->
       <w:tr>
@@ -979,6 +1027,7 @@ export async function generateInvoiceDocx(invoice: Invoice): Promise<Buffer> {
     </w:tbl>
 
     ${vatExemptionXml}
+    ${proformaNoticeXml}
     ${splitXml}
     ${lines.length >= 10 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="80"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="006A8E"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>'}
     ${lines.length >= 11 ? '' : '<w:p><w:pPr><w:spacing w:before="0" w:after="80"/><w:rPr><w:rFonts w:ascii="Century Gothic" w:hAnsi="Century Gothic"/><w:i/><w:color w:val="006A8E"/><w:sz w:val="20"/></w:rPr></w:pPr></w:p>'}

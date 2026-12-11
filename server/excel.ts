@@ -41,7 +41,8 @@ export async function generateMonthlyComptaWorkbook(
     'Pièce', 'Date', 'Facture', 'Dossier', 'Objet', 'Client / Fournisseur',
     'Montant HT', 'TVA', 'Montant TTC',
     'Montant HT', 'TVA', 'Montant TTC',
-    'Commentaires'
+    'Justificatif',
+    'Commentaires / Explications'
   ];
 
   const headerRow = sheet.getRow(2);
@@ -78,7 +79,8 @@ export async function generateMonthlyComptaWorkbook(
     { width: 14 }, // Recette HT
     { width: 12 }, // Recette TVA
     { width: 14 }, // Recette TTC
-    { width: 30 }, // Commentaires
+    { width: 26 }, // Justificatif
+    { width: 38 }, // Commentaires / Explications
   ];
 
   let rowIndex = 3;
@@ -109,7 +111,8 @@ export async function generateMonthlyComptaWorkbook(
       row.getCell(12).numFmt = '#,##0.00 €';
     }
 
-    row.getCell(13).value = entry.comment || '';
+    row.getCell(13).value = entry.receipt_original_name || entry.receipt_filename || (entry.type === 'recette' && entry.invoice_number ? `Facture_${entry.invoice_number}.pdf` : '');
+    row.getCell(14).value = entry.comment || '';
     rowIndex++;
   }
 
@@ -119,12 +122,17 @@ export async function generateMonthlyComptaWorkbook(
   totalRow.getCell(6).font = { bold: true };
   totalRow.getCell(6).alignment = { horizontal: 'right' };
 
-  totalRow.getCell(7).value = { formula: `SUM(G3:G${rowIndex - 1})` };
-  totalRow.getCell(8).value = { formula: `SUM(H3:H${rowIndex - 1})` };
-  totalRow.getCell(9).value = { formula: `SUM(I3:I${rowIndex - 1})` };
-  totalRow.getCell(10).value = { formula: `SUM(J3:J${rowIndex - 1})` };
-  totalRow.getCell(11).value = { formula: `SUM(K3:K${rowIndex - 1})` };
-  totalRow.getCell(12).value = { formula: `SUM(L3:L${rowIndex - 1})` };
+  const lastDataRow = Math.max(3, rowIndex - 1);
+  if (entries.length > 0) {
+    totalRow.getCell(7).value = { formula: `SUM(G3:G${lastDataRow})` };
+    totalRow.getCell(8).value = { formula: `SUM(H3:H${lastDataRow})` };
+    totalRow.getCell(9).value = { formula: `SUM(I3:I${lastDataRow})` };
+    totalRow.getCell(10).value = { formula: `SUM(J3:J${lastDataRow})` };
+    totalRow.getCell(11).value = { formula: `SUM(K3:K${lastDataRow})` };
+    totalRow.getCell(12).value = { formula: `SUM(L3:L${lastDataRow})` };
+  } else {
+    [7, 8, 9, 10, 11, 12].forEach((c) => { totalRow.getCell(c).value = 0; });
+  }
 
   [7, 8, 9, 10, 11, 12].forEach(col => {
     const c = totalRow.getCell(col);
@@ -133,13 +141,13 @@ export async function generateMonthlyComptaWorkbook(
     c.border = { top: { style: 'thin' }, bottom: { style: 'double' } };
   });
 
-  // 2. Factures 2026 Sheet (Suivi des encaissements)
-  const facturesSheet = workbook.addWorksheet('Factures 2026', {
+  // 2. Factures encaissées Sheet (Suivi des encaissements - comptabilité de trésorerie)
+  const facturesSheet = workbook.addWorksheet('Factures encaissées', {
     views: [{ showGridLines: true }],
   });
 
   facturesSheet.getRow(1).values = [
-    'Date', 'Facture', 'Dossier', 'Client', 'Montant HT', 'TVA', 'Montant TTC', 'Mode paiement', 'Date crédit'
+    'Date facture', 'Facture', 'Dossier', 'Client', 'Montant HT', 'TVA', 'Montant TTC', 'Montant encaissé', 'Statut', 'Mode paiement', 'Date crédit'
   ];
   facturesSheet.getRow(1).font = { bold: true };
   facturesSheet.getRow(1).eachCell((cell) => {
@@ -152,24 +160,26 @@ export async function generateMonthlyComptaWorkbook(
   });
 
   facturesSheet.columns = [
-    { width: 12 }, { width: 14 }, { width: 14 }, { width: 24 },
-    { width: 14 }, { width: 12 }, { width: 14 }, { width: 16 }, { width: 14 }
+    { width: 13 }, { width: 14 }, { width: 14 }, { width: 24 },
+    { width: 14 }, { width: 12 }, { width: 14 }, { width: 16 }, { width: 14 }, { width: 16 }, { width: 14 }
   ];
 
   let fRowIndex = 2;
   for (const inv of invoices) {
     const row = facturesSheet.getRow(fRowIndex);
-    row.getCell(1).value = inv.date.split('-').reverse().join('/');
+    row.getCell(1).value = inv.date ? inv.date.split('-').reverse().join('/') : '';
     row.getCell(2).value = inv.invoice_number;
     row.getCell(3).value = inv.mission_code;
     row.getCell(4).value = inv.client_name;
     row.getCell(5).value = inv.total_ht;
     row.getCell(6).value = inv.vat_amount;
     row.getCell(7).value = inv.total_ttc;
-    row.getCell(8).value = inv.payment_method || (inv.status === 'regle' ? 'Virement' : '');
-    row.getCell(9).value = inv.payment_date ? inv.payment_date.split('-').reverse().join('/') : '';
+    row.getCell(8).value = inv.paid_amount ?? (inv.status === 'regle' ? inv.net_payable : 0);
+    row.getCell(9).value = inv.status === 'regle' ? 'Réglé' : inv.status === 'regle_partiel' ? 'Partiel' : inv.status;
+    row.getCell(10).value = inv.payment_method || (inv.status === 'regle' ? 'Virement' : '');
+    row.getCell(11).value = inv.payment_date ? inv.payment_date.split('-').reverse().join('/') : '';
 
-    [5, 6, 7].forEach(col => {
+    [5, 6, 7, 8].forEach(col => {
       row.getCell(col).numFmt = '#,##0.00 €';
     });
     fRowIndex++;
