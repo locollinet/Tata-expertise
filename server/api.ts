@@ -1742,11 +1742,62 @@ apiRouter.get('/invoices', (_req, res) => {
     if (arr) arr.push(rec);
     else paymentsByInvNum.set(key, [rec]);
   }
+
+  // Extract best client email from mission contacts, client directory, or attendees for 1-click relances
+  const emailRx = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+  const extractEmails = (raw?: string | null): string[] => {
+    if (!raw) return [];
+    const matches = String(raw).match(emailRx) || [];
+    return Array.from(new Set(matches.map((m) => m.trim())));
+  };
+  const missionContacts = db
+    .prepare('SELECT id, code, client_contact, billing_contact_name FROM missions')
+    .all() as Array<{ id: string; code: string; client_contact: string | null; billing_contact_name: string | null }>;
+  const missionEmailById = new Map<string, string>();
+  for (const m of missionContacts) {
+    const found = [...extractEmails(m.billing_contact_name), ...extractEmails(m.client_contact)];
+    if (found.length > 0) missionEmailById.set(m.id, found.join(', '));
+  }
+  const dirRows = db
+    .prepare('SELECT name, default_contact FROM client_directory WHERE default_contact LIKE ?')
+    .all('%@%') as Array<{ name: string; default_contact: string }>;
+  const dirEmailByName = new Map<string, string>();
+  for (const d of dirRows) {
+    const found = extractEmails(d.default_contact);
+    if (found.length > 0) dirEmailByName.set(d.name.trim().toLowerCase(), found.join(', '));
+  }
+  const attendeeEmails = db
+    .prepare("SELECT mission_id, organization, role, email FROM attendees WHERE email IS NOT NULL AND email LIKE '%@%'")
+    .all() as Array<{ mission_id: string; organization: string | null; role: string | null; email: string }>;
+  const attendeesByMission = new Map<string, Array<{ organization: string; role: string; email: string }>>();
+  for (const a of attendeeEmails) {
+    const arr = attendeesByMission.get(a.mission_id) || [];
+    arr.push({ organization: (a.organization || '').toLowerCase(), role: (a.role || '').toLowerCase(), email: a.email.trim() });
+    attendeesByMission.set(a.mission_id, arr);
+  }
+
+  const resolveInvoiceClientEmail = (inv: any): string | null => {
+    const fromMission = missionEmailById.get(inv.mission_id);
+    if (fromMission) return fromMission;
+    const clientLower = String(inv.client_name || '').trim().toLowerCase();
+    if (clientLower && dirEmailByName.has(clientLower)) return dirEmailByName.get(clientLower)!;
+    const atts = attendeesByMission.get(inv.mission_id) || [];
+    if (atts.length > 0 && clientLower) {
+      const clientFirstWord = clientLower.split(/[\s/\-()]+/)[0];
+      const exactMatch = atts.find((a) => clientFirstWord.length >= 3 && a.organization.includes(clientFirstWord));
+      if (exactMatch) return exactMatch.email;
+      const mandantMatch = atts.find((a) => /mandant|assureur|compagnie|client/.test(a.role));
+      if (mandantMatch) return mandantMatch.email;
+    }
+    return null;
+  };
+
   const enriched = invoices.map(inv => ({
     ...inv,
     split_details: inv.split_details ? parseJsonSafe(inv.split_details, null) : null,
     lines: linesByInv.get(inv.id) || [],
     payments: paymentsByInvNum.get(String(inv.invoice_number || '').trim()) || [],
+    client_email: resolveInvoiceClientEmail(inv),
   }));
   res.json(enriched);
 });
@@ -2764,7 +2815,7 @@ apiRouter.post('/invoices/:id/payment', (req, res) => {
     const remainingAfter = Math.round(Math.max(0, netPayable - clampedPaidTotal) * 100) / 100;
     res.json({
       message: newStatus === 'regle'
-        ? `Facture ${inv.invoice_number} soldée (Réglé) et ajoutée au package comptable de ${String(payment_date).slice(0, 7)}.`
+        ? `Facture ${inv.invoice_number} soldée (Encaissée) et ajoutée au package comptable de ${String(payment_date).slice(0, 7)}.`
         : `Encaissement partiel de ${amountReceived.toFixed(2).replace('.', ',')} € enregistré (reste ${remainingAfter.toFixed(2).replace('.', ',')} € à encaisser) et ajouté en compta (${String(payment_date).slice(0, 7)}).`,
       status: newStatus,
       paid_amount: clampedPaidTotal,

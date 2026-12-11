@@ -453,6 +453,7 @@ export interface Invoice {
   split_details?: InvoicePayerSplit[] | null;
   payments?: InvoicePaymentRecord[];
   lines?: InvoiceLine[];
+  client_email?: string | null;
   docx_path?: string | null;
   created_at: string;
   updated_at: string;

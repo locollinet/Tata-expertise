@@ -175,7 +175,7 @@ export async function generateMonthlyComptaWorkbook(
     row.getCell(6).value = inv.vat_amount;
     row.getCell(7).value = inv.total_ttc;
     row.getCell(8).value = inv.paid_amount ?? (inv.status === 'regle' ? inv.net_payable : 0);
-    row.getCell(9).value = inv.status === 'regle' ? 'Réglé' : inv.status === 'regle_partiel' ? 'Partiel' : inv.status;
+    row.getCell(9).value = inv.status === 'regle' ? 'Encaissée' : inv.status === 'regle_partiel' ? 'Partielle' : inv.status;
     row.getCell(10).value = inv.payment_method || (inv.status === 'regle' ? 'Virement' : '');
     row.getCell(11).value = inv.payment_date ? inv.payment_date.split('-').reverse().join('/') : '';
 

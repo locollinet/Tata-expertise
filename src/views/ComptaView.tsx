@@ -84,9 +84,8 @@ export const ComptaView: React.FC = () => {
   const [validatingPairId, setValidatingPairId] = useState<string | null>(null);
   const [downloadingZip, setDownloadingZip] = useState(false);
 
-  // Add Entry / Recurring Modal state
+  // Add Entry / Recurring Modal state (uniquement Dépense / Frais : les recettes viennent automatiquement des factures encaissées)
   const [showAddModal, setShowAddModal] = useState(false);
-  const [entryType, setEntryType] = useState<'depense' | 'recette'>('depense');
   const [entryFrequency, setEntryFrequency] = useState<RecurringFrequency>('ponctuel');
   const [entryDate, setEntryDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [entryPiece, setEntryPiece] = useState('');
@@ -223,6 +222,34 @@ export const ComptaView: React.FC = () => {
     } finally {
       setValidatingPairId(null);
     }
+  };
+
+  const handleIgnoreRefundPair = (debitItem: BankStatementItem, _creditItem: BankStatementItem) => {
+    const pairKey = debitItem.pair_id || debitItem.id;
+    if (!reconciliationReport) return;
+    const remainingPairs = Math.max(0, (reconciliationReport.refund_pairs_count || 1) - 1);
+    const nowBalanced = reconciliationReport.unmatched_bank_count === 0 && remainingPairs === 0;
+    setReconciliationReport({
+      ...reconciliationReport,
+      refund_pairs_count: remainingPairs,
+      matched_count: reconciliationReport.matched_count + 2,
+      is_balanced: nowBalanced,
+      items: reconciliationReport.items.map((it) =>
+        it.pair_id === pairKey
+          ? {
+              ...it,
+              status: 'refund_validated',
+              justification: 'Ignoré (échange / remboursement neutre)',
+              matched_entity_label: 'Ignoré (opération neutre 0,00 € — aucune écriture ajoutée)',
+            }
+          : it
+      ),
+      summary_message: nowBalanced
+        ? `🎉 Tout est carré ! Toutes les opérations et échanges/remboursements de ${selectedMonth} sont traités.`
+        : reconciliationReport.summary_message,
+    });
+    setFeedback(`Paire ${debitItem.amount.toFixed(2).replace('.', ',')} € ignorée (aucune écriture ajoutée en compta).`);
+    setTimeout(() => setFeedback(null), 4000);
   };
 
   const handleDownloadMonthlyPackageZip = async () => {
@@ -373,8 +400,8 @@ export const ComptaView: React.FC = () => {
       if (entryReceiptFile) {
         const formData = new FormData();
         formData.append('month', selectedMonth);
-        formData.append('type', entryType);
-        formData.append('frequency', entryType === 'depense' ? entryFrequency : 'ponctuel');
+        formData.append('type', 'depense');
+        formData.append('frequency', entryFrequency);
         formData.append('date', entryDate);
         if (entryPiece) formData.append('piece_number', entryPiece);
         if (entryInvoice) formData.append('invoice_number', entryInvoice);
@@ -399,8 +426,8 @@ export const ComptaView: React.FC = () => {
       } else {
         res = await api.addAccountingEntry({
           month: selectedMonth,
-          type: entryType,
-          frequency: entryType === 'depense' ? entryFrequency : 'ponctuel',
+          type: 'depense',
+          frequency: entryFrequency,
           date: entryDate,
           piece_number: entryPiece || undefined,
           invoice_number: entryInvoice || undefined,
@@ -1617,15 +1644,27 @@ export const ComptaView: React.FC = () => {
                                     placeholder="Explication pour la comptable (ex: Échange billet SNCF)"
                                     className="flex-1 rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-xs text-slate-800"
                                   />
-                                  <button
-                                    type="button"
-                                    disabled={validatingPairId === pairKey}
-                                    onClick={() => handleValidateRefundPair(deb, cred)}
-                                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 disabled:opacity-60 text-white text-xs font-bold shrink-0 cursor-pointer"
-                                  >
-                                    <Check className="w-3.5 h-3.5" />
-                                    <span>{validatingPairId === pairKey ? 'Validation…' : 'Valider & justifier'}</span>
-                                  </button>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      disabled={validatingPairId === pairKey}
+                                      onClick={() => handleValidateRefundPair(deb, cred)}
+                                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+                                      title="Enregistrer une note explicative à 0,00 € dans l'Excel pour la comptable"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                      <span>{validatingPairId === pairKey ? 'Validation…' : 'Valider & justifier'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={validatingPairId === pairKey}
+                                      onClick={() => handleIgnoreRefundPair(deb, cred)}
+                                      className="inline-flex items-center justify-center px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-600 border border-slate-300 text-xs font-semibold cursor-pointer"
+                                      title="Ignorer cette paire sans ajouter de ligne dans le tableau Excel"
+                                    >
+                                      Ignorer
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             );
@@ -1845,25 +1884,12 @@ export const ComptaView: React.FC = () => {
                 </div>
               )}
 
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-slate-600 mb-1 font-medium">Type *</label>
-                  <select
-                    value={entryType}
-                    onChange={(e: any) => setEntryType(e.target.value)}
-                    className="w-full rounded-md border-slate-300 p-2 border bg-white font-semibold"
-                  >
-                    <option value="depense">Dépense / Frais</option>
-                    <option value="recette">Recette</option>
-                  </select>
-                </div>
-
+              <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-slate-600 mb-1 font-medium">Fréquence *</label>
                   <select
                     value={entryFrequency}
                     onChange={(e: any) => setEntryFrequency(e.target.value)}
-                    disabled={entryType === 'recette'}
                     className="w-full rounded-md border-slate-300 p-2 border bg-white font-semibold text-[#0f3854]"
                   >
                     <option value="ponctuel">Ponctuel (ce mois)</option>
@@ -1884,6 +1910,9 @@ export const ComptaView: React.FC = () => {
                   />
                 </div>
               </div>
+              <p className="text-[11px] text-slate-500">
+                Saisie réservée aux <strong>dépenses / frais</strong> (vos recettes sont ajoutées automatiquement à l&apos;encaissement de chaque facture).
+              </p>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>

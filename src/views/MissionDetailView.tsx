@@ -3815,7 +3815,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                   </div>
                                   {inv.payment_date && (
                                     <div className="text-[10px] text-emerald-700 font-medium mt-0.5">
-                                      Réglée : {String(inv.payment_date).split('-').reverse().join('/')}
+                                      Encaissée : {String(inv.payment_date).split('-').reverse().join('/')}
                                     </div>
                                   )}
                                 </td>
@@ -3859,9 +3859,9 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                     }`}
                                   >
                                     {inv.status === 'regle'
-                                      ? 'Réglée'
+                                      ? 'Encaissée'
                                       : inv.status === 'regle_partiel'
-                                      ? `Partiel (${Number(inv.paid_amount || 0).toFixed(0)}/${Number(net).toFixed(0)} €)`
+                                      ? `Partielle (${Number(inv.paid_amount || 0).toFixed(0)}/${Number(net).toFixed(0)} €)`
                                       : inv.status === 'brouillon'
                                       ? 'Brouillon'
                                       : inv.status === 'annule'

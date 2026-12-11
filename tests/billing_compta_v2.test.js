@@ -8,7 +8,7 @@ import { initDatabase, db } from '../server/db.ts';
 import { apiRouter } from '../server/api.ts';
 import { generateInvoiceDocx } from '../server/docx.ts';
 import { generateInvoicePdf } from '../server/invoicePdf.ts';
-import { ensureBillingCleanup, BILLING_CLEANUP_MIGRATION_KEY } from '../server/billingCleanupMigration.ts';
+import { ensureBillingCleanup, BILLING_CLEANUP_MIGRATION_KEY, BILLING_CLEANUP_V2_KEY } from '../server/billingCleanupMigration.ts';
 import { ACTIVITY_CATEGORY_LABELS } from '../shared/types.ts';
 
 initDatabase();
@@ -373,14 +373,17 @@ test('Rapprochement bancaire : détection automatique d’une paire échange/rem
   }
 });
 
-test('ensureBillingCleanup supprime 2026-113, corrige 2028-06-09 et est idempotente', () => {
-  const prevSentinel = db.prepare('SELECT value FROM sync_meta WHERE key = ?').get(BILLING_CLEANUP_MIGRATION_KEY);
+test('ensureBillingCleanup supprime 2026-113, répare 2026-089 (4727,11 + 945,42 = Encaissée) et est idempotente', () => {
+  const prevSentinelV1 = db.prepare('SELECT value FROM sync_meta WHERE key = ?').get(BILLING_CLEANUP_MIGRATION_KEY);
+  const prevSentinelV2 = db.prepare('SELECT value FROM sync_meta WHERE key = ?').get(BILLING_CLEANUP_V2_KEY);
+  const prev089 = db.prepare("SELECT * FROM invoices WHERE invoice_number = '2026-089'").get();
+  const prev089Recs = db.prepare("SELECT * FROM accounting_entries WHERE invoice_number = '2026-089'").all();
   const testMissionId = db.prepare('SELECT id FROM missions LIMIT 1').get()?.id;
   assert.ok(testMissionId);
   const fake113Id = 'inv-test-2026-113';
   const fakeActId = 'act-test-2026-113';
 
-  db.prepare('DELETE FROM sync_meta WHERE key = ?').run(BILLING_CLEANUP_MIGRATION_KEY);
+  db.prepare('DELETE FROM sync_meta WHERE key IN (?, ?)').run(BILLING_CLEANUP_MIGRATION_KEY, BILLING_CLEANUP_V2_KEY);
   db.prepare(`
     INSERT OR REPLACE INTO invoices (id, invoice_number, mission_id, mission_code, client_name, client_address, subject, case_title, client_ref, our_ref, date, total_ht, vat_rate, vat_amount, total_ttc, advance_amount, net_payable, status, paid_amount)
     VALUES (?, '2026-113', ?, 'VP2026TEST', 'Test', 'Paris', 'Test', 'Test', 'R', 'VP2026TEST', '2026-12-11', 190, 0.2, 38, 228, 0, 228, 'emis', 0)
@@ -390,6 +393,15 @@ test('ensureBillingCleanup supprime 2026-113, corrige 2028-06-09 et est idempote
     VALUES (?, ?, 'VP2026TEST', '2026-12-10', 'etude_documents', 'Étude de documents, gestion du dossier', 1, 190, 190, 1, 'facture', ?)
   `).run(fakeActId, testMissionId, fake113Id);
 
+  // Simuler l'état prod corrompu de 2026-089 (paid_amount écrasé à 945 le 18/11 sans écriture compta 2026-11)
+  if (prev089) {
+    db.prepare(`
+      UPDATE invoices SET status = 'regle_partiel', paid_amount = 945, payment_date = '2026-11-18', split_details = NULL
+      WHERE invoice_number = '2026-089'
+    `).run();
+    db.prepare("DELETE FROM accounting_entries WHERE invoice_number = '2026-089' AND month = '2026-11'").run();
+  }
+
   try {
     const r1 = ensureBillingCleanup();
     assert.equal(r1.applied, true);
@@ -397,15 +409,75 @@ test('ensureBillingCleanup supprime 2026-113, corrige 2028-06-09 et est idempote
     assert.equal(db.prepare("SELECT * FROM invoices WHERE invoice_number = '2026-113'").get(), undefined);
     assert.equal(db.prepare('SELECT status FROM activities WHERE id = ?').get(fakeActId).status, 'a_facturer');
 
+    if (prev089) {
+      const fixed089 = db.prepare("SELECT * FROM invoices WHERE invoice_number = '2026-089'").get();
+      assert.equal(fixed089.status, 'regle', '2026-089 doit être réparée en Encaissée (regle)');
+      assert.equal(Number(fixed089.paid_amount), 5672.53);
+      assert.equal(fixed089.payment_date, '2026-11-18');
+      const novRec = db
+        .prepare("SELECT * FROM accounting_entries WHERE invoice_number = '2026-089' AND month = '2026-11' AND type = 'recette'")
+        .get();
+      assert.ok(novRec, 'La recette TVA 945,42 € de novembre 2026 doit être créée');
+      assert.equal(Number(novRec.amount_ttc), 945.42);
+      assert.equal(Number(novRec.vat_amount), 945.42);
+      assert.equal(Number(novRec.amount_ht), 0);
+      assert.equal(novRec.party, 'BAI RAIL');
+    }
+
     const r2 = ensureBillingCleanup();
     assert.equal(r2.applied, false, 'La migration doit être strictement idempotente');
   } finally {
     db.prepare('DELETE FROM activities WHERE id = ?').run(fakeActId);
     db.prepare('DELETE FROM invoices WHERE id = ?').run(fake113Id);
-    if (prevSentinel) {
-      db.prepare('INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)').run(BILLING_CLEANUP_MIGRATION_KEY, prevSentinel.value);
+    if (prev089) {
+      db.prepare(`
+        UPDATE invoices
+        SET status = ?, paid_amount = ?, payment_date = ?, payment_method = ?, split_details = ?
+        WHERE id = ?
+      `).run(prev089.status, prev089.paid_amount, prev089.payment_date, prev089.payment_method, prev089.split_details, prev089.id);
+      db.prepare("DELETE FROM accounting_entries WHERE invoice_number = '2026-089'").run();
+      for (const rec of prev089Recs) {
+        db.prepare(`
+          INSERT INTO accounting_entries (
+            id, month, type, piece_number, date, invoice_number, mission_code, object, party,
+            amount_ht, vat_rate, vat_amount, amount_ttc, comment
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          rec.id, rec.month, rec.type, rec.piece_number, rec.date, rec.invoice_number, rec.mission_code,
+          rec.object, rec.party, rec.amount_ht, rec.vat_rate, rec.vat_amount, rec.amount_ttc, rec.comment
+        );
+      }
+    }
+    if (prevSentinelV1) {
+      db.prepare('INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)').run(BILLING_CLEANUP_MIGRATION_KEY, prevSentinelV1.value);
     } else {
       db.prepare('DELETE FROM sync_meta WHERE key = ?').run(BILLING_CLEANUP_MIGRATION_KEY);
     }
+    if (prevSentinelV2) {
+      db.prepare('INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)').run(BILLING_CLEANUP_V2_KEY, prevSentinelV2.value);
+    } else {
+      db.prepare('DELETE FROM sync_meta WHERE key = ?').run(BILLING_CLEANUP_V2_KEY);
+    }
   }
+});
+
+test('Vocabulaire Encaissée (zéro Réglé/Réglée) + GET /invoices retourne client_email pour relances Mail', async () => {
+  const billingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/views/BillingView.tsx'), 'utf-8');
+  const missionSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/views/MissionDetailView.tsx'), 'utf-8');
+  const excelSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/excel.ts'), 'utf-8');
+  assert.ok(!/>\s*Réglé\s*</.test(billingSrc), 'BillingView ne doit plus afficher le badge Réglé');
+  assert.ok(!/'Réglée'/.test(missionSrc), 'MissionDetailView ne doit plus afficher Réglée');
+  assert.ok(!/'Réglé'/.test(excelSrc), 'server/excel.ts ne doit plus afficher Réglé');
+  assert.ok(billingSrc.includes('Ouvrir dans Mail'), 'BillingView doit proposer le bouton Ouvrir dans Mail');
+  assert.ok(!billingSrc.includes('window.open('), 'Zéro window.open dans BillingView');
+
+  await withServer(async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/invoices`);
+    assert.equal(res.status, 200);
+    const list = await res.json();
+    assert.ok(Array.isArray(list) && list.length > 0);
+    // Vérifie qu'au moins une facture dont le dossier a un e-mail dans client_contact (ex. VP2026G02) résout client_email
+    const withEmail = list.find((inv) => inv.client_email && inv.client_email.includes('@'));
+    assert.ok(withEmail, 'GET /invoices doit extraire client_email quand un e-mail figure sur le dossier');
+  });
 });
