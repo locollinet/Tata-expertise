@@ -564,7 +564,7 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
   }, [activeCell, missionById, missionByCode]);
 
   const startEditExistingEntry = (act: WeeklyEnrichedActivity) => {
-    if (act.status !== 'a_facturer') return;
+    if (act.status === 'facture' || act.status === 'reserve' || (act.status as string) === 'brouillon_facture') return;
     setEditingActivityId(act.id);
     setCellHours(String(act.hours));
     setCellCategory(normalizeCategory(act.category));
@@ -632,7 +632,7 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
   };
 
   const handleDeleteEntry = async (act: WeeklyEnrichedActivity) => {
-    if (act.status !== 'a_facturer') return;
+    if (act.status === 'facture' || act.status === 'reserve' || (act.status as string) === 'brouillon_facture') return;
     setDeletingId(act.id);
     setCellError(null);
     try {
@@ -1545,8 +1545,8 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
                   </div>
                   <div className="space-y-1.5 max-h-36 overflow-y-auto">
                     {activeCellEntries.map((act) => {
-                      const isLocked = act.status !== 'a_facturer';
-                      const isReserved = act.status === 'reserve';
+                      const isReserved = act.status === 'reserve' || (act.status as string) === 'brouillon_facture';
+                      const isLocked = act.status === 'facture' || isReserved;
                       const isEditing = editingActivityId === act.id;
                       return (
                         <div

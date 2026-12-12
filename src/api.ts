@@ -9,6 +9,7 @@ import {
   scheduleAutoSyncToFirestore,
   ensureServerHydratedBeforeWrite,
   observeServerSyncHeaders,
+  isServerKnownCloudHydrated,
 } from './utils/firestoreSync.js';
 import { uploadFileToCloudStorage, deleteFileFromCloudStorage, restoreMissingUploadsToServer } from './utils/storageSync.js';
 import { compressPhotoForUpload } from './utils/imageCompression.js';
@@ -63,7 +64,7 @@ async function fetchJSON<T>(url: string, options?: RequestInit, _retriedAfterHyd
     res.headers.get('X-Sync-Cloud-Hydrated') === '0'
   ) {
     const hydrated = await ensureServerHydratedBeforeWrite(true);
-    if (hydrated) {
+    if (hydrated || isServerKnownCloudHydrated()) {
       return fetchJSON<T>(url, options, true);
     }
   }

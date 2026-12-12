@@ -124,6 +124,10 @@ export function observeServerSyncHeaders(headers: Headers | null | undefined): v
   }
 }
 
+export function isServerKnownCloudHydrated(): boolean {
+  return knownServerCloudHydrated;
+}
+
 async function fetchServerSyncStatus(): Promise<{
   serverInstanceId: string | null;
   cloudHydrated: boolean;

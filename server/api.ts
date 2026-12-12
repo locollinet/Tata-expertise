@@ -11,7 +11,7 @@ import { generateInvoiceDocx, generateReportDocx, generateDeliverableDocx, build
 import { generateInvoicePdf } from './invoicePdf.ts';
 import { generateMonthlyComptaWorkbook } from './excel.ts';
 import { extractReadableDocumentText, extractTextFromDocxBuffer } from './docxExtract.ts';
-import { registerAiFieldRoutes } from './aiFieldRoutes.ts';
+import { registerAiFieldRoutes, syncMissionNextDeadline } from './aiFieldRoutes.ts';
 import type { Invoice, InvoiceLine, ReportDraft, Attendee, Photo, DamageLine, DeliverableType, DeliverableRequestPayload } from '../shared/types.ts';
 import { parseGuaranteeTypes } from '../shared/types.ts';
 import { BASE_VALENTINE_FOLDERS, JUDICIAL_VALENTINE_FOLDERS, VALENTINE_FOLDERS, resolveValentineExportFolder } from '../shared/folderMapping.ts';
@@ -3222,7 +3222,28 @@ apiRouter.post('/invoices/:id/cancel', (req, res) => {
 });
 
 // Record invoice payment (cumulative by default, with split tracking & cash-basis accounting entry)
-apiRouter.post('/invoices/:id/payment', (req, res) => {
+function recordInvoicePaymentCore(
+  invoiceId: string,
+  params: {
+    payment_date?: string;
+    payment_method?: string;
+    paid_amount?: number | string | null;
+    split_details?: any;
+    payer_name?: string;
+    split_index?: number;
+    mode?: string;
+  }
+): {
+  ok: true;
+  message: string;
+  status: string;
+  paid_amount: number;
+  remaining_amount: number;
+  amount_received: number;
+  split_details: any[] | null;
+  invoice_number: string;
+  mission_code: string;
+} | { ok: false; statusCode: number; error: string } {
   const {
     payment_date = new Date().toISOString().slice(0, 10),
     payment_method = 'Virement',
@@ -3230,18 +3251,18 @@ apiRouter.post('/invoices/:id/payment', (req, res) => {
     split_details,
     payer_name,
     split_index,
-    mode = 'add', // 'add' = cumulative new payment received (default); 'set_total' = explicit absolute total
-  } = req.body || {};
-  const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(req.params.id) as any;
-  if (!inv) return res.status(404).json({ error: "Facture non trouvée" });
+    mode = 'add',
+  } = params || {};
+  const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(invoiceId) as any;
+  if (!inv) return { ok: false, statusCode: 404, error: "Facture non trouvée" };
   if (inv.status === 'brouillon') {
-    return res.status(400).json({ error: "Impossible d'enregistrer un encaissement sur un brouillon. Émettez d'abord la facture." });
+    return { ok: false, statusCode: 400, error: "Impossible d'enregistrer un encaissement sur un brouillon. Émettez d'abord la facture." };
   }
   if (inv.status === 'annule') {
-    return res.status(400).json({ error: "Impossible d'enregistrer un encaissement sur une facture annulée." });
+    return { ok: false, statusCode: 400, error: "Impossible d'enregistrer un encaissement sur une facture annulée." };
   }
   if (inv.status === 'regle' && mode !== 'set_total') {
-    return res.status(400).json({ error: `La facture ${inv.invoice_number} est déjà entièrement encaissée.` });
+    return { ok: false, statusCode: 400, error: `La facture ${inv.invoice_number} est déjà entièrement encaissée.` };
   }
 
   const prevPaid = Math.round(Number(inv.paid_amount || 0) * 100) / 100;
@@ -3253,7 +3274,7 @@ apiRouter.post('/invoices/:id/payment', (req, res) => {
     ? Number(String(paid_amount).replace(/\s+/g, '').replace(',', '.'))
     : remainingBefore;
   if (hasExplicitPaidAmount && (!Number.isFinite(parsedInput) || parsedInput <= 0)) {
-    return res.status(400).json({ error: "Le montant encaissé doit être strictement positif." });
+    return { ok: false, statusCode: 400, error: "Le montant encaissé doit être strictement positif." };
   }
   const inputAmount = Number.isFinite(parsedInput) && parsedInput > 0
     ? Math.round(parsedInput * 100) / 100
@@ -3263,7 +3284,7 @@ apiRouter.post('/invoices/:id/payment', (req, res) => {
     ? Math.round(Math.max(0, inputAmount - prevPaid) * 100) / 100
     : inputAmount;
   if (mode !== 'set_total' && amountReceived <= 0) {
-    return res.status(400).json({ error: "Aucun solde restant à encaisser sur cette facture." });
+    return { ok: false, statusCode: 400, error: "Aucun solde restant à encaisser sur cette facture." };
   }
   const newPaidTotal = mode === 'set_total'
     ? inputAmount
@@ -3298,7 +3319,6 @@ apiRouter.post('/invoices/:id/payment', (req, res) => {
         matchedSplit = existingSplits[idx];
       }
     } else {
-      // Auto-match an unpaid split whose TTC matches amountReceived within 0.05 €
       const idx = existingSplits.findIndex(
         (s) => !s.paid && Math.abs(Number(s.amount_ttc ?? s.net_payable ?? 0) - amountReceived) <= 0.05
       );
@@ -3308,7 +3328,6 @@ apiRouter.post('/invoices/:id/payment', (req, res) => {
         matchedSplit = existingSplits[idx];
       }
     }
-    // If invoice is now fully settled, mark any remaining unpaid splits as paid
     if (newStatus === 'regle') {
       for (const s of existingSplits) {
         if (!s.paid) {
@@ -3335,10 +3354,9 @@ apiRouter.post('/invoices/:id/payment', (req, res) => {
       payment_method,
       clampedPaidTotal,
       existingSplits ? JSON.stringify(existingSplits) : null,
-      req.params.id
+      invoiceId
     );
 
-    // Comptabilité de trésorerie : enregistrer l'encaissement dans le mois de la date de crédit !
     if (amountReceived > 0.005) {
       const payMonth = String(payment_date).slice(0, 7);
       let recHT: number;
@@ -3349,7 +3367,6 @@ apiRouter.post('/invoices/:id/payment', (req, res) => {
         matchedSplit.amount_ht !== null &&
         Math.abs(Number(matchedSplit.amount_ttc ?? matchedSplit.net_payable ?? 0) - amountReceived) <= 0.05
       ) {
-        // Respects special VAT-only or HT-only splits (e.g. TT club HT + BAI RAIL TVA)
         recHT = Math.round(Number(matchedSplit.amount_ht) * 100) / 100;
         recVat = Math.round((amountReceived - recHT) * 100) / 100;
       } else {
@@ -3387,18 +3404,36 @@ apiRouter.post('/invoices/:id/payment', (req, res) => {
     }
   });
 
+  payTx();
+  const remainingAfter = Math.round(Math.max(0, netPayable - clampedPaidTotal) * 100) / 100;
+  return {
+    ok: true,
+    message: newStatus === 'regle'
+      ? `Facture ${inv.invoice_number} soldée (Encaissée) et ajoutée au package comptable de ${String(payment_date).slice(0, 7)}.`
+      : `Encaissement partiel de ${amountReceived.toFixed(2).replace('.', ',')} € enregistré (reste ${remainingAfter.toFixed(2).replace('.', ',')} € à encaisser) et ajouté en compta (${String(payment_date).slice(0, 7)}).`,
+    status: newStatus,
+    paid_amount: clampedPaidTotal,
+    remaining_amount: remainingAfter,
+    amount_received: amountReceived,
+    split_details: existingSplits,
+    invoice_number: inv.invoice_number,
+    mission_code: inv.mission_code,
+  };
+}
+
+apiRouter.post('/invoices/:id/payment', (req, res) => {
   try {
-    payTx();
-    const remainingAfter = Math.round(Math.max(0, netPayable - clampedPaidTotal) * 100) / 100;
+    const result = recordInvoicePaymentCore(req.params.id, req.body || {});
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
     res.json({
-      message: newStatus === 'regle'
-        ? `Facture ${inv.invoice_number} soldée (Encaissée) et ajoutée au package comptable de ${String(payment_date).slice(0, 7)}.`
-        : `Encaissement partiel de ${amountReceived.toFixed(2).replace('.', ',')} € enregistré (reste ${remainingAfter.toFixed(2).replace('.', ',')} € à encaisser) et ajouté en compta (${String(payment_date).slice(0, 7)}).`,
-      status: newStatus,
-      paid_amount: clampedPaidTotal,
-      remaining_amount: remainingAfter,
-      amount_received: amountReceived,
-      split_details: existingSplits,
+      message: result.message,
+      status: result.status,
+      paid_amount: result.paid_amount,
+      remaining_amount: result.remaining_amount,
+      amount_received: result.amount_received,
+      split_details: result.split_details,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -6652,7 +6687,7 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
     mentionedMissionCodes.length > 0 ||
     mentionedInvoiceNums.length > 0 ||
     mentionedYears.length > 0 ||
-    /\b(combien|quel|quels|quelle|quelles|liste|lister|relanc|impay|factur|chiffre|ca\b|heures?|pointag|redig|ecri|courrier|mail|synthese|bilan|top\s+\d)\b/i.test(normalizedQuery);
+    /\b(combien|quel|quels|quelle|quelles|liste|lister|relanc|impay|factur|chiffre|ca\b|heures?|pointag|redig|ecri|courrier|mail|synthese|bilan|top\s+\d|manque|manquant|complet|pret|prete|justif|brouillon|janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre|ce\s+mois|mois\s+dernier|cette\s+semaine)\b/i.test(normalizedQuery);
 
   const isVoiceNoteQuery =
     !hasDataOrDraftIntent &&
@@ -6689,7 +6724,7 @@ ${smDraft ? `- Brouillon rapport : Faits=${(smDraft.section_facts || '').slice(0
 
   if (isCapabilityQuery) {
     return res.json({
-      reply: `Voici ce que je fais en direct sur vos **${totalMissionsCount} dossiers** et **${totalInvoicesAll} factures** :\n* ✍️ **Co-rédiger vos rapports** : demandez *"Rédige le rapport de constatations sur [dossier]"* (ou note technique / situation / EAD) avec vos notes terrain, photos, pièces et Bibliothèque VP.\n* ⏱️ **Pointer vos heures & frais** (au micro ou en texte, même plusieurs dossiers d'un coup) ; dans **Pointages**, vous pouvez aussi répartir un pointage ou un frais sur **2 dossiers (50%/50%)** et gérer la carte **SNCF -30 %**.\n* 🧾 **Facturation & Impayés** : suivi des paliers, brouillons, **Proforma Word & PDF**, **paiements partiels cumulés / co-assurance**, relances Mail > 4 mois et statut **Encaissée**.\n* 🏦 **Compta mensuelle à l'encaissement** : synthèse recettes/dépenses/TVA, rapprochement bancaire IA (avec paires échange/remboursement) et **Package Comptable (.zip)** prêt pour votre comptable.`,
+      reply: `Voici ce que je fais en direct sans que vous ayez à naviguer (sur vos **${totalMissionsCount} dossiers** et **${totalInvoicesAll} factures**) :\n* ⏱️ **Pointer vos heures & frais** (au micro ou en texte, 1 ou plusieurs dossiers d'un coup, **répartition 50/50**, **carte SNCF -30 %**, et **frais cabinet hors dossier** comme Navigo/téléphone/comptable) avec validation en 1 clic.\n* 💶 **Encaisser une facture & suivre les impayés** : dites *"Facture 2026-108 encaissée"* (ou *"reçu 2 500 € sur 2026-089"*), vérifiez les paliers, brouillons, **Proforma Word & PDF**, **paiements partiels** et relances > 4 mois (statut **Encaissée**).\n* 📅 **Échéances & Co-rédaction IA** : ajoutez un délai/rappel sur un dossier ou demandez *"Rédige le rapport de constatations sur [dossier]"* (notes terrain + photos + pièces + Bibliothèque VP).\n* 🏦 **Compta mensuelle à l'encaissement** : synthèse recettes/dépenses/TVA, liste des justificatifs manquants, rapprochement bancaire IA (avec paires échange/remboursement) et **Package Comptable (.zip)** prêt pour votre comptable.`,
       model: 'Rocco (Aide)',
       hasKey: hasGeminiAuth,
     });
@@ -6722,9 +6757,10 @@ STYLE DE RÉPONSE OBLIGATOIRE :
 - Vocabulaire facturation : emploie toujours **Encaissée** (jamais « Réglée ») pour une facture soldée, et **Partielle** avec le solde restant dû pour un encaissement partiel.
 
 FONCTIONNALITÉS RÉCENTES DE L'APPLICATION (À CONNAÎTRE POUR GUIDER VALENTINE) :
-- **Pointage & Frais** : Feuille hebdomadaire + vues Mois/Année + barre Pointage express (15 min à 2h) ; **répartition (split) d'un pointage ou d'un frais sur 2 dossiers** (ex. 50%/50% sur déplacement commun) ; gestion **Carte SNCF Liberté / Avantage (-30 %)** (prix réel payé comptabilisé en compta vs tarif plein ÷ 0,7 refacturé au client).
-- **Facturation** : Brouillons modifiables (lignes, adresses, références) ou émission directe ; **Proforma Word & PDF** (hors registre, hors numérotation, hors compta) ; **co-assurance & paiements partiels cumulés** (ex. TT Club HT + BAI RAIL TVA) avec historique des encaissements ; alertes et **relances e-mail pré-remplies > 4 mois** ; génération d'avoirs.
-- **Comptabilité mensuelle à l'encaissement** : une facture émise n'entre en compta qu'à sa **date d'encaissement** ; séparation Frais entreprise / Frais dossiers / Recettes ; abonnements récurrents avec date d'effet (\`effective_from\`, ne modifie jamais le passé) ; **Rapprochement Bancaire IA** avec détection des **paires échange/remboursement compensé** (+/− même montant) ; **Package Comptable Mensuel (.zip)** en 1 clic (Excel 2 onglets + PDF des factures encaissées + justificatifs + relevé bancaire + synthèse) ; sauvegarde Cloud Firebase temps réel.
+- **Pointage & Frais** : Feuille hebdomadaire + vues Mois/Année + barre Pointage express (15 min à 2h) ; **répartition (split) d'un pointage ou d'un frais sur 2 dossiers** (ex. 50%/50% sur déplacement commun, aussi dictable directement dans ce chat) ; gestion **Carte SNCF Liberté / Avantage (-30 %)** (prix réel payé comptabilisé en compta vs tarif plein ÷ 0,7 refacturé au client) ; **frais cabinet hors dossier** (Navigo, téléphone, comptable, Amazon...) saisissables aussi directement dans ce chat.
+- **Facturation** : Brouillons modifiables (lignes, adresses, références) ou émission directe ; **Proforma Word & PDF** (hors registre, hors numérotation, hors compta) ; **co-assurance & paiements partiels cumulés** (ex. TT Club HT + BAI RAIL TVA) avec historique des encaissements (encaissables aussi en 1 clic dans ce chat via *"Facture 2026-XXX encaissée"*) ; alertes et **relances e-mail pré-remplies > 4 mois** (texte type Valentine : *"Madame, Monsieur, sauf erreur de ma comptabilité, la note d'honoraires n° [N°] du [Date] d'un montant restant dû de [Montant] € TTC est impayée à ce jour. Je vous remercie de bien vouloir procéder à sa régularisation dans les meilleurs délais. Cordialement, Valentine Pécheux — VP Expertise"*) ; génération d'avoirs.
+- **Échéances & Dossiers** : création d'échéances/rappels directement depuis ce chat (*"Ajoute une échéance le [date] sur [dossier] : [libellé]"*).
+- **Comptabilité mensuelle à l'encaissement** : une facture émise n'entre en compta qu'à sa **date d'encaissement** ; séparation Frais entreprise / Frais dossiers / Recettes ; suivi des justificatifs manquants ; abonnements récurrents avec date d'effet (\`effective_from\`, ne modifie jamais le passé) ; **Rapprochement Bancaire IA** avec détection des **paires échange/remboursement compensé** (+/− même montant) ; **Package Comptable Mensuel (.zip)** en 1 clic (Excel 2 onglets + PDF des factures encaissées + justificatifs + relevé bancaire + synthèse) ; sauvegarde Cloud Firebase temps réel.
 
 ${roccoSnapshot}`;
 
@@ -7008,6 +7044,50 @@ apiRouter.post('/assistant/ingest', upload.single('file'), async (req, res) => {
     // 1. Fetch ALL missions (active first) and expose ALL active missions (~160) to Gemini so voice notes recognize 2017-2026 dossiers
     const missions = db.prepare("SELECT id, code, title, case_reference, insurance_client, insured_party, custom_hourly_rate, custom_travel_rate, custom_km_rate, status FROM missions ORDER BY CASE WHEN status = 'cloture' THEN 1 ELSE 0 END ASC, reception_date DESC, code DESC").all() as any[];
 
+    // Also fetch unpaid/partial invoices so Rocco can prepare 1-click invoice payment cards directly from chat/voice
+    const openInvoices = db.prepare(`
+      SELECT id, invoice_number, mission_id, mission_code, client_name, date, total_ttc, net_payable, paid_amount, status
+      FROM invoices
+      WHERE status IN ('emis', 'regle_partiel')
+      ORDER BY date DESC, invoice_number DESC
+      LIMIT 40
+    `).all() as any[];
+
+    const resolveOpenInvoice = (rawNumOrId?: string | null, fallbackText?: string): any | null => {
+      if (rawNumOrId) {
+        const needle = String(rawNumOrId).trim().toLowerCase();
+        const exact = openInvoices.find(
+          (inv) => inv.id.toLowerCase() === needle || String(inv.invoice_number).toLowerCase() === needle
+        );
+        if (exact) return exact;
+        const suffixMatch = openInvoices.find((inv) => String(inv.invoice_number).toLowerCase().endsWith(needle));
+        if (suffixMatch) return suffixMatch;
+      }
+      if (fallbackText) {
+        const numMatch = fallbackText.match(/\b(20\d{2}-\d{2,4})\b/);
+        if (numMatch) {
+          const hit = openInvoices.find((inv) => String(inv.invoice_number).toLowerCase() === numMatch[1].toLowerCase());
+          if (hit) return hit;
+          // Also check all non-cancelled/non-draft invoices if exact number was cited
+          const anyInv = db.prepare("SELECT id, invoice_number, mission_id, mission_code, client_name, date, total_ttc, net_payable, paid_amount, status FROM invoices WHERE LOWER(invoice_number) = LOWER(?)").get(numMatch[1]) as any;
+          if (anyInv) return anyInv;
+        }
+        const shortNumMatch = fallbackText.match(/\bfacture\s*(?:n[°o]\s*)?(\d{2,4})\b/i);
+        if (shortNumMatch) {
+          const suf = `-${shortNumMatch[1].padStart(3, '0')}`;
+          const hit = openInvoices.find((inv) => String(inv.invoice_number).endsWith(suf) || String(inv.invoice_number).endsWith(`-${shortNumMatch[1]}`));
+          if (hit) return hit;
+        }
+        const lowFb = fallbackText.toLowerCase();
+        return openInvoices.find(
+          (inv) =>
+            (inv.mission_code && lowFb.includes(String(inv.mission_code).toLowerCase())) ||
+            (inv.client_name && inv.client_name.length >= 4 && lowFb.includes(String(inv.client_name).toLowerCase()))
+        ) || null;
+      }
+      return null;
+    };
+
     const resolveMissionByQuery = (rawCodeOrId?: string | null, fallbackText?: string): any | null => {
       if (rawCodeOrId) {
         const needle = String(rawCodeOrId).trim().toLowerCase();
@@ -7117,6 +7197,12 @@ Date du jour : ${todayIsoIngest} (résous "aujourd'hui", "hier", "avant-hier", "
 Tous les dossiers actifs (${promptMissions.length}) :
 ${promptMissions.map(m => `- [${m.code}] (${m.id}) ${String(m.title || '').slice(0, 55)} | ${m.insurance_client || ''}${m.insured_party ? ` / ${m.insured_party}` : ''}`).join('\n')}
 
+Factures impayées / partielles en attente d'encaissement (${openInvoices.length}) :
+${openInvoices.map(inv => {
+  const rem = Math.max(0, Math.round((Number(inv.net_payable ?? inv.total_ttc ?? 0) - Number(inv.paid_amount || 0)) * 100) / 100);
+  return `- ${inv.invoice_number} (${inv.id}) | Dossier ${inv.mission_code} | ${inv.client_name} | Reste ${rem} € TTC (${inv.status})`;
+}).join('\n') || 'Aucune'}
+
 Consigne de Valentine : "${instruction || 'Écoute attentivement cet enregistrement audio ou analyse ce fichier.'}"
 Fichier : "${file ? file.originalname : 'Saisie textuelle directe'}" (${!file ? 'Texte' : (isAudio ? 'Note vocale audio' : (isImage ? 'Image' : (extractedDocText?.kind === 'docx' ? 'Document Word (.docx)' : 'Document PDF')))})
 
@@ -7125,23 +7211,27 @@ RÈGLE N°1 — QUESTION / ANALYSE DE DOCUMENT vs ACTION À ENREGISTRER (CRITIQU
 - Si Valentine POSE UNE QUESTION ou demande une consultation / un récapitulatif / un tableau / un chiffre / un mail, OU si elle joint un PDF/document et demande de l'expliquer, le décortiquer, le résumer ou l'éclairer (ex. "je comprends rien au doc, tu peux m'éclairer", "décortique ce PDF", "tu vois le pdf ?", "Donne-moi mon tableau de pointage"), mets :
   "intent": "chat_question", "transcript": "<sa demande exacte>", "actions": [] !
 - Ne crée JAMAIS d'action "field_note" ou "activity" lorsqu'elle pose simplement une question ou demande d'analyser/expliquer un document !
-- Si Valentine DICTE des heures à pointer, des constatations terrain à enregistrer, un reçu/frais, une photo, une feuille d'émargement ou un document à classer directement, mets "intent": "actions" et remplis "actions".
+- Si Valentine DICTE des heures à pointer, des frais (dossier OU frais cabinet/entreprise), un encaissement de facture, une échéance/rappel, des constatations terrain à enregistrer, une photo, une feuille d'émargement ou un document à classer directement, mets "intent": "actions" et remplis "actions".
 
-RÈGLE N°2 — MULTI-POINTAGES / MULTI-DOSSIERS :
-- Si Valentine dicte ou écrit PLUSIEURS pointages (sur le même dossier avec des catégories distinctes comme Trajet + Expertise, OU sur PLUSIEURS dossiers différents), renvoie UN ÉLÉMENT PAR POINTAGE dans le tableau "actions" !
-- Exemple : "Hier sur BF50 j'ai fait 3h de trajet et 4h d'expertise, et aujourd'hui 1h30 de visio sur Alstom 914" => "intent": "actions" et 3 objets "activity" distincts dans "actions".
+RÈGLE N°2 — MULTI-POINTAGES, RÉPARTITION 50/50, CARTE SNCF -30% & FRAIS CABINET :
+- Si Valentine dicte ou écrit PLUSIEURS pointages ou frais (même mixtes heures + frais, sur 1 ou plusieurs dossiers), renvoie UN ÉLÉMENT PAR LIGNE dans "actions" !
+- **Répartition 50/50 (ou X/Y) sur 2 dossiers** : si elle demande de répartir un trajet, des heures ou un frais entre 2 dossiers (ex. "répartis 4h de trajet 50/50 entre BF50 et 916"), renvoie **2 objets distincts** dans "actions" (un par dossier avec sa quote-part et "(quote-part 50%)" dans le libellé).
+- **Carte SNCF -30 %** : si elle mentionne sa carte SNCF / -30% / tarif réduit / Liberté / Avantage sur un billet train/transport payé P €, mets \`"sncf_discount_applied": true\`, \`"actual_cost_ttc": P\`, \`"amount_ht": arrondi(P / 0.7)\`, \`"vat_rate": 0\`.
+- **Frais cabinet (hors dossier)** : pour une dépense générale du cabinet sans dossier (pass Navigo, téléphone, loyer, expert-comptable, Amazon, fournitures, logiciel, matériel bureau, frais cabinet/entreprise), utilise \`"action_type": "expense"\` avec \`"matched_mission_id": "CABINET"\` et \`"matched_mission_code": "CABINET"\` !
 - Si Valentine cite un code raccourci (ex. "BF50", "916", "E19", "914", "443") ou un nom de lieu/client ("Valognes", "Fréjus", "Alstom MP14"), retrouve le vrai code dossier exact dans la liste ci-dessus.
 - Convertis toutes les durées en décimal : 15 min / quart d'heure = 0.25, 30 min / demi-heure = 0.5, 45 min = 0.75, 1h30 = 1.5, 2h15 = 2.25.
 
 Types d'action possibles (uniquement si intent = "actions") :
 1. "activity" : pointage d'heures / vacation. Catégorie exacte : "etude_documents" | "expertise" | "redaction" | "reunion_assureurs" | "reunion_assure" | "deplacement" (ou "visio").
-2. "field_photo" : photo technique terrain (bogies, essieux, rails...).
-3. "attendance_sheet" : feuille d'émargement -> "attendees": [{"name","role","organization","email"}].
-4. "field_note" : note vocale/texte de constatations techniques factuelles sur un sinistre (sans inventer causes/responsabilités).
-5. "expense" : justificatif de frais (km / train SNCF = TVA 0% non récupérable, hôtel / repas / taxi = TVA 10%, péage / parking / location voiture = TVA 20%).
-6. "document" : Dire d'avocat, PV, convocation, NAP.
-7. "new_mission" : nouvelle ordonnance / lettre de mission.
-8. "deliverable_draft" : préparation de courrier / rapport Word.
+2. "expense" : justificatif de frais dossier OU frais cabinet (\`matched_mission_id: "CABINET"\`). TVA : km / train / avion / transport = 0%, hôtel / repas / taxi = 10%, péage / parking / location_voiture / autre = 20%.
+3. "invoice_payment" : encaissement total ou partiel d'une facture (ex. "Facture 2026-108 encaissée aujourd'hui", "J'ai reçu 2500 € par virement sur la 2026-089").
+4. "mission_deadline" : ajout d'une échéance / date limite / rappel sur un dossier (ex. "Ajoute une échéance au 20/01 sur BF50 : envoyer le rapport").
+5. "field_photo" : photo technique terrain (bogies, essieux, rails...).
+6. "attendance_sheet" : feuille d'émargement -> "attendees": [{"name","role","organization","email"}].
+7. "field_note" : note vocale/texte de constatations techniques factuelles sur un sinistre (sans inventer causes/responsabilités).
+8. "document" : Dire d'avocat, PV, convocation, NAP.
+9. "new_mission" : nouvelle ordonnance / lettre de mission.
+10. "deliverable_draft" : préparation de courrier / rapport Word.
 
 Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
 {
@@ -7150,10 +7240,10 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
   "summary": "Résumé court en 1 phrase",
   "actions": [
     {
-      "action_type": "activity" | "expense" | "document" | "new_mission" | "field_photo" | "field_note" | "attendance_sheet" | "deliverable_draft",
+      "action_type": "activity" | "expense" | "invoice_payment" | "mission_deadline" | "document" | "new_mission" | "field_photo" | "field_note" | "attendance_sheet" | "deliverable_draft",
       "confidence": 0.95,
-      "matched_mission_id": "id du dossier ou null",
-      "matched_mission_code": "code exact du dossier (ex: VP2026BF50) ou null",
+      "matched_mission_id": "id du dossier, 'CABINET' pour frais hors dossier, ou null",
+      "matched_mission_code": "code exact du dossier (ex: VP2026BF50), 'CABINET', ou null",
       "summary": "Résumé court de cette ligne",
       "payload": {
         "date": "YYYY-MM-DD",
@@ -7165,6 +7255,16 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
         "vat_rate": 0.10,
         "vat_amount": 0.0,
         "total_ttc": 0.0,
+        "sncf_discount_applied": false,
+        "actual_cost_ttc": null,
+        "invoice_id": "",
+        "invoice_number": "",
+        "paid_amount": 0.0,
+        "payment_date": "YYYY-MM-DD",
+        "payment_method": "Virement",
+        "payer_name": "",
+        "due_date": "YYYY-MM-DD",
+        "deadline_type": "dire" | "rapport" | "reunion" | "relance" | "autre",
         "document_title": "",
         "document_category": "dire" | "pv" | "technique" | "autre",
         "deadline": "",
@@ -7457,7 +7557,61 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
             meeting_time: (lower.match(/(\d{1,2}h(?:\d{2})?)/i)?.[1]) || '10h00',
           },
         }];
-      } else if (lower.includes('dire') || lower.includes('conclusions') || lower.includes('avocat') || lower.includes('signifi')) {
+      } else if (!file && /(?:^|\W)(?:encaiss[eé]e?s?|virement\s+re[cç]u|paiement\s+re[cç]u|r[eè]glement\s+re[cç]u|facture\s+(?:n[°o]\s*)?(?:20\d{2}-)?\d{2,4}\s+(?:pay[eé]e?s?|sold[eé]e?s?|r[eé]gl[eé]e?s?|encaiss[eé]e?s?))(?:$|\W)/i.test(lower)) {
+        const matchedInv = resolveOpenInvoice(null, instruction);
+        const rem = matchedInv
+          ? Math.max(0, Math.round((Number(matchedInv.net_payable ?? matchedInv.total_ttc ?? 0) - Number(matchedInv.paid_amount || 0)) * 100) / 100)
+          : 0;
+        const amtMatch = lower.match(/(\d+(?:[\s\u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*(?:€|eur|euros?)/i);
+        const explicitAmt = amtMatch ? parseFloat(amtMatch[1].replace(/[\s\u00a0]/g, '').replace(',', '.')) : null;
+        const paidAmt = explicitAmt && Number.isFinite(explicitAmt) && explicitAmt > 0 ? Math.round(explicitAmt * 100) / 100 : rem;
+        const payDate = inferActivityDate(lower);
+        extractedActions = [{
+          action_type: 'invoice_payment',
+          confidence: 0.93,
+          matched_mission_id: matchedInv?.mission_id || matchedMission?.id || null,
+          matched_mission_code: matchedInv?.mission_code || matchedMission?.code || null,
+          summary: matchedInv
+            ? `Encaissement de ${paidAmt.toFixed(2).replace('.', ',')} € sur la facture ${matchedInv.invoice_number} (${matchedInv.client_name})`
+            : `Enregistrer un encaissement de facture`,
+          payload: {
+            invoice_id: matchedInv?.id || '',
+            invoice_number: matchedInv?.invoice_number || '',
+            client_name: matchedInv?.client_name || '',
+            remaining_ttc: rem,
+            paid_amount: paidAmt,
+            payment_date: payDate,
+            payment_method: /ch[eè]que/i.test(lower) ? 'Chèque' : 'Virement',
+            payer_name: matchedInv?.client_name || '',
+          },
+        }];
+      } else if (!file && /(?:^|\s)(?:[eé]ch[eé]ances?|d[eé]lais?|rappels?|date\s+limite)(?:$|\s|[,.:;!?])/i.test(lower)) {
+        const dueDate = inferActivityDate(lower);
+        const dlType = /\bdire\b/i.test(lower)
+          ? 'dire'
+          : /\brapport\b/i.test(lower)
+          ? 'rapport'
+          : /\br[eé]union|visio|accedit|acc[eé]dit/i.test(lower)
+          ? 'reunion'
+          : /\brelance/i.test(lower)
+          ? 'relance'
+          : 'autre';
+        const afterColon = instruction.includes(':') ? instruction.split(':').slice(1).join(':').trim() : '';
+        const dlLabel = afterColon || instruction.trim();
+        extractedActions = [{
+          action_type: 'mission_deadline',
+          confidence: 0.90,
+          matched_mission_id: matchedMission?.id || null,
+          matched_mission_code: matchedMission?.code || null,
+          summary: `Échéance le ${dueDate} sur [${matchedMission?.code || 'Dossier à choisir'}] : ${dlLabel.slice(0, 60)}`,
+          payload: {
+            due_date: dueDate,
+            deadline_type: dlType,
+            label: dlLabel,
+            notes: '',
+          },
+        }];
+      } else if (/\bdire\b/i.test(lower) || lower.includes('conclusions') || lower.includes('avocat') || lower.includes('signifi')) {
         extractedActions = [{
           action_type: 'document',
           confidence: 0.90,
@@ -7615,29 +7769,44 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
             supplier = "Frais de mission";
           }
 
+          const isCabinetExpense =
+            /\b(hors\s+dossier|frais\s+(?:de\s+)?(?:cabinet|entreprise|g[eé]n[eé]raux)|navigo|t[eé]l[eé]phone|orange|free\s+mobile|sfr|bouygues|loyer|comptable|expert[- ]?comptable|amazon|fournitures?|abonnement|boulanger|mat[eé]riel\s+(?:bureau|informatique)|logiciel|ovh)\b/i.test(lower) &&
+            !matchedMission;
+
+          const isSncfCardHint =
+            (category === 'train' || category === 'transport') &&
+            /\b(carte\s+sncf|-30\s*%|30\s*%|0[.,]7|plein\s+tarif|libert[eé]|avantage)\b/i.test(lower);
+
           const amountMatch = lower.match(/(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur|euros?)/i) || lower.match(/(?:montant|total|prix|de)\s*(\d+(?:[.,]\d{1,2})?)/i);
           const amount_raw = amountMatch ? parseFloat(amountMatch[1].replace(',', '.')) : 0;
-          const amount_ht = Math.round((amount_raw / (1 + vat_rate)) * 100) / 100;
-          const vat_amount = Math.round((amount_raw - amount_ht) * 100) / 100;
+          const actual_cost_ttc = isSncfCardHint && amount_raw > 0 ? Math.round(amount_raw * 100) / 100 : null;
+          const effectiveRaw = isSncfCardHint && actual_cost_ttc ? Math.round((actual_cost_ttc / 0.7) * 100) / 100 : amount_raw;
+          const amount_ht = Math.round((effectiveRaw / (1 + vat_rate)) * 100) / 100;
+          const vat_amount = Math.round((effectiveRaw - amount_ht) * 100) / 100;
           const total_ttc = Math.round((amount_ht + vat_amount) * 100) / 100;
+          const targetLabel = isCabinetExpense && instruction.trim().length > 3 ? instruction.trim().slice(0, 90) : label;
 
           extractedActions = [{
             action_type: 'expense',
             confidence: 0.85,
-            matched_mission_id: matchedMission?.id || null,
-            matched_mission_code: matchedMission?.code || null,
-            summary: `${label} (${total_ttc.toFixed(2).replace('.', ',')} € TTC) rattaché à [${matchedMission?.code || 'Dossier à choisir'}]`,
+            matched_mission_id: isCabinetExpense ? 'CABINET' : (matchedMission?.id || null),
+            matched_mission_code: isCabinetExpense ? 'CABINET' : (matchedMission?.code || null),
+            summary: isCabinetExpense
+              ? `Frais cabinet (${total_ttc.toFixed(2).replace('.', ',')} € TTC) — Compta générale`
+              : `${targetLabel} (${total_ttc.toFixed(2).replace('.', ',')} € TTC${isSncfCardHint ? ', SNCF ÷0,7' : ''}) rattaché à [${matchedMission?.code || 'Dossier à choisir'}]`,
             payload: {
               date: inferActivityDate(lower),
               category,
-              label,
-              supplier,
+              label: targetLabel,
+              supplier: isCabinetExpense ? (targetLabel.split(/\s+/)[0] || 'Fournisseur cabinet') : supplier,
               quantity: 1,
               unit_price: amount_ht,
               amount_ht,
               vat_rate,
               vat_amount,
               total_ttc,
+              sncf_discount_applied: isSncfCardHint,
+              actual_cost_ttc,
             },
           }];
         }
@@ -7649,13 +7818,26 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
     for (const act of extractedActions) {
       if (!act.payload || typeof act.payload !== 'object') act.payload = {};
 
-      const resolved =
-        (act.matched_mission_id && missions.find(m => m.id === act.matched_mission_id)) ||
-        resolveMissionByQuery(act.matched_mission_code, `${act.summary || ''} ${act.payload.label || ''}`);
-      if (resolved) {
-        act.matched_mission_id = resolved.id;
-        act.matched_mission_code = resolved.code;
+      const isCabinetTarget =
+        act.action_type === 'expense' &&
+        (String(act.matched_mission_id || '').toUpperCase() === 'CABINET' ||
+          String(act.matched_mission_code || '').toUpperCase() === 'CABINET');
+
+      if (isCabinetTarget) {
+        act.matched_mission_id = 'CABINET';
+        act.matched_mission_code = 'CABINET';
+      } else {
+        const resolved =
+          (act.matched_mission_id && missions.find(m => m.id === act.matched_mission_id)) ||
+          resolveMissionByQuery(act.matched_mission_code, `${act.summary || ''} ${act.payload.label || ''}`);
+        if (resolved) {
+          act.matched_mission_id = resolved.id;
+          act.matched_mission_code = resolved.code;
+        }
       }
+      const resolved = isCabinetTarget
+        ? null
+        : (act.matched_mission_id ? missions.find(m => m.id === act.matched_mission_id) : null);
 
       if (act.action_type === 'activity') {
         if (!act.payload.date || !/^\d{4}-\d{2}-\d{2}$/.test(String(act.payload.date))) {
@@ -7675,7 +7857,7 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
         const p = act.payload;
         const isKm = p.category === 'km';
         const isTrain = p.category === 'train';
-        const isZeroVat = isKm || isTrain;
+        const isZeroVat = isKm || isTrain || p.category === 'avion' || p.category === 'transport';
         const defaultCatRate = isZeroVat
           ? 0
           : (p.category === 'repas' || p.category === 'hotel' || p.category === 'taxi' ? 0.10 : 0.20);
@@ -7684,23 +7866,70 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
         const unitPrice = Number(p.unit_price) > 0
           ? Number(p.unit_price)
           : (isKm && resolved?.custom_km_rate ? Number(resolved.custom_km_rate) : 0);
-        // Pour les catégories sans TVA récupérable (km, train SNCF), le montant TTC = HT (ne jamais déduire 10% sur un billet SNCF)
-        const ht = isTrain && Number(p.total_ttc) > 0
+        const sncfOn = Boolean(p.sncf_discount_applied) && (isTrain || p.category === 'transport');
+        const actualCostNum = Number(p.actual_cost_ttc);
+        const validActualCost = sncfOn && Number.isFinite(actualCostNum) && actualCostNum > 0
+          ? Math.round(actualCostNum * 100) / 100
+          : null;
+        // Pour les catégories sans TVA récupérable (km, train SNCF, avion, transport), le montant TTC = HT
+        let ht = isZeroVat && !isKm && Number(p.total_ttc) > 0
           ? Math.round(Number(p.total_ttc) * 100) / 100
           : (typeof p.amount_ht === 'number' && p.amount_ht > 0
             ? p.amount_ht
             : (p.total_ttc
               ? Math.round((p.total_ttc / (1 + rate)) * 100) / 100
               : (qty > 0 && unitPrice > 0 ? Math.round(qty * unitPrice * 100) / 100 : 0)));
+        if (sncfOn && validActualCost) {
+          const expectedFull = Math.round((validActualCost / 0.7) * 100) / 100;
+          if (Math.abs(ht - validActualCost) < 0.05 || ht <= 0) {
+            ht = expectedFull;
+          }
+        }
         const vat = Math.round(ht * rate * 100) / 100;
         const ttc = Math.round((ht + vat) * 100) / 100;
         p.quantity = qty;
-        p.unit_price = isTrain ? ht : (unitPrice > 0 ? unitPrice : ht);
+        p.unit_price = isZeroVat && !isKm ? ht : (unitPrice > 0 ? unitPrice : ht);
         p.amount_ht = ht;
         p.vat_rate = rate;
         p.vat_amount = vat;
         p.total_ttc = ttc;
+        p.sncf_discount_applied = sncfOn;
+        p.actual_cost_ttc = validActualCost;
         if (!p.date) p.date = todayDefault;
+      }
+
+      if (act.action_type === 'invoice_payment') {
+        const p = act.payload;
+        const inv = resolveOpenInvoice(p.invoice_id || p.invoice_number, `${act.summary || ''} ${instruction}`);
+        if (inv) {
+          const rem = Math.max(0, Math.round((Number(inv.net_payable ?? inv.total_ttc ?? 0) - Number(inv.paid_amount || 0)) * 100) / 100);
+          p.invoice_id = inv.id;
+          p.invoice_number = inv.invoice_number;
+          p.client_name = inv.client_name;
+          p.remaining_ttc = rem;
+          act.matched_mission_id = inv.mission_id || act.matched_mission_id;
+          act.matched_mission_code = inv.mission_code || act.matched_mission_code;
+          const paidVal = Number(String(p.paid_amount ?? '').replace(',', '.'));
+          p.paid_amount = Number.isFinite(paidVal) && paidVal > 0 ? Math.round(paidVal * 100) / 100 : rem;
+          if (!p.payer_name) p.payer_name = inv.client_name;
+        }
+        if (!p.payment_date || !/^\d{4}-\d{2}-\d{2}$/.test(String(p.payment_date))) {
+          p.payment_date = todayDefault;
+        }
+        if (!p.payment_method) p.payment_method = 'Virement';
+      }
+
+      if (act.action_type === 'mission_deadline') {
+        const p = act.payload;
+        if (!p.due_date || !/^\d{4}-\d{2}-\d{2}$/.test(String(p.due_date))) {
+          p.due_date = p.date && /^\d{4}-\d{2}-\d{2}$/.test(String(p.date)) ? p.date : todayDefault;
+        }
+        if (!p.deadline_type || !['dire', 'rapport', 'reunion', 'relance', 'autre'].includes(String(p.deadline_type))) {
+          p.deadline_type = 'autre';
+        }
+        if (!p.label || !String(p.label).trim()) {
+          p.label = act.summary || 'Échéance dossier';
+        }
       }
 
       if (act.action_type === 'deliverable_draft' && act.payload.meeting_time) {
@@ -7889,20 +8118,12 @@ apiRouter.post('/assistant/commit-action', (req, res) => {
     }
 
     if (action_type === 'expense') {
-      if (!mission_id) return res.status(400).json({ error: "Veuillez sélectionner un dossier de rattachement." });
-      const mission = db.prepare('SELECT id, code FROM missions WHERE id = ?').get(mission_id) as any;
-      if (!mission) return res.status(404).json({ error: "Dossier introuvable." });
-
+      if (!mission_id) return res.status(400).json({ error: "Veuillez sélectionner un dossier de rattachement (ou Frais cabinet)." });
       const date = payload.date || new Date().toISOString().slice(0, 10);
       const category = payload.category || 'train';
       const label = (payload.label || 'Note de frais terrain').trim();
       const qty = Number(payload.quantity) > 0 ? Number(payload.quantity) : 1;
       const amount_ht = Math.round((Number(payload.amount_ht) || 0) * 100) / 100;
-      const unit_price = qty === 1
-        ? amount_ht
-        : (Number(payload.unit_price) > 0
-          ? Number(payload.unit_price)
-          : Math.round((amount_ht / qty) * 100) / 100);
       const vat_rate = category === 'km' || category === 'train' || category === 'avion' || category === 'transport'
         ? (typeof payload.vat_rate === 'number' ? payload.vat_rate : 0)
         : (typeof payload.vat_rate === 'number' ? payload.vat_rate : (category === 'repas' || category === 'hotel' ? 0.10 : 0.20));
@@ -7910,6 +8131,49 @@ apiRouter.post('/assistant/commit-action', (req, res) => {
         ? Math.round(Number(payload.vat_amount) * 100) / 100
         : Math.round(amount_ht * vat_rate * 100) / 100;
       const total_ttc = Math.round((amount_ht + vat_amount) * 100) / 100;
+
+      // Frais général du cabinet (hors dossier) -> directement en comptabilité mensuelle
+      if (String(mission_id).toUpperCase() === 'CABINET') {
+        const accId = `acc-${uuidv4().slice(0, 8)}`;
+        const month = String(date).slice(0, 7);
+        const party = (payload.supplier && String(payload.supplier).trim()) || DEFAULT_EXPENSE_SUPPLIER[category] || 'Frais généraux cabinet';
+        db.prepare(`
+          INSERT INTO accounting_entries (
+            id, month, type, piece_number, date, invoice_number, mission_code, object, party,
+            amount_ht, vat_rate, vat_amount, amount_ttc, frequency, recurring_expense_id,
+            receipt_filename, receipt_original_name, comment
+          ) VALUES (?, ?, 'depense', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 'ponctuel', NULL, ?, ?, ?)
+        `).run(
+          accId,
+          month,
+          date,
+          label,
+          party,
+          amount_ht,
+          vat_rate,
+          vat_amount,
+          total_ttc,
+          filename || null,
+          original_name || null,
+          'Frais cabinet (saisi via Rocco)'
+        );
+        return res.json({
+          success: true,
+          action_type: 'expense',
+          id: accId,
+          mission_code: 'CABINET',
+          message: `Frais cabinet de ${total_ttc.toFixed(2).replace('.', ',')} € TTC (« ${label} ») enregistré dans la comptabilité de ${month}.`,
+        });
+      }
+
+      const mission = db.prepare('SELECT id, code FROM missions WHERE id = ?').get(mission_id) as any;
+      if (!mission) return res.status(404).json({ error: "Dossier introuvable." });
+
+      const unit_price = qty === 1
+        ? amount_ht
+        : (Number(payload.unit_price) > 0
+          ? Number(payload.unit_price)
+          : Math.round((amount_ht / qty) * 100) / 100);
       const sncfApplied = Boolean(payload.sncf_discount_applied);
       const parsedActualCost =
         payload.actual_cost_ttc !== undefined && payload.actual_cost_ttc !== null && Number(payload.actual_cost_ttc) > 0
@@ -7954,7 +8218,69 @@ apiRouter.post('/assistant/commit-action', (req, res) => {
         action_type: 'expense',
         id,
         mission_code: mission.code,
-        message: `Frais de ${amount_ht.toFixed(2).replace('.', ',')} € HT (${category}) enregistré avec succès dans [${mission.code}].`,
+        message: `Frais de ${amount_ht.toFixed(2).replace('.', ',')} € HT (${category}${sncfApplied ? ', carte SNCF -30 %' : ''}) enregistré avec succès dans [${mission.code}].`,
+      });
+    }
+
+    if (action_type === 'invoice_payment') {
+      let targetInvId = payload?.invoice_id ? String(payload.invoice_id).trim() : '';
+      if (!targetInvId && payload?.invoice_number) {
+        const found = db.prepare('SELECT id FROM invoices WHERE LOWER(invoice_number) = LOWER(?)').get(String(payload.invoice_number).trim()) as any;
+        if (found) targetInvId = found.id;
+      }
+      if (!targetInvId) {
+        return res.status(400).json({ error: "Veuillez sélectionner une facture à encaisser." });
+      }
+      const result = recordInvoicePaymentCore(targetInvId, {
+        payment_date: payload.payment_date || new Date().toISOString().slice(0, 10),
+        payment_method: payload.payment_method || 'Virement',
+        paid_amount: payload.paid_amount,
+        payer_name: payload.payer_name || undefined,
+        mode: 'add',
+      });
+      if (!result.ok) {
+        return res.status(result.statusCode).json({ error: result.error });
+      }
+      return res.json({
+        success: true,
+        action_type: 'invoice_payment',
+        id: targetInvId,
+        invoice_number: result.invoice_number,
+        mission_code: result.mission_code,
+        status: result.status,
+        paid_amount: result.paid_amount,
+        remaining_amount: result.remaining_amount,
+        message: result.message,
+      });
+    }
+
+    if (action_type === 'mission_deadline') {
+      if (!mission_id) return res.status(400).json({ error: "Veuillez sélectionner un dossier de rattachement." });
+      const mission = db.prepare('SELECT id, code FROM missions WHERE id = ?').get(mission_id) as any;
+      if (!mission) return res.status(404).json({ error: "Dossier introuvable." });
+      const dueDate = String(payload?.due_date || '').trim();
+      const label = String(payload?.label || '').trim();
+      if (!dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+        return res.status(400).json({ error: "Date d'échéance invalide (format AAAA-MM-JJ requis)." });
+      }
+      if (!label) {
+        return res.status(400).json({ error: "Libellé d'échéance requis." });
+      }
+      const dlType = ['dire', 'rapport', 'reunion', 'relance', 'autre'].includes(String(payload?.deadline_type || ''))
+        ? String(payload.deadline_type)
+        : 'autre';
+      const id = `dl-${uuidv4().slice(0, 8)}`;
+      db.prepare(`
+        INSERT INTO mission_deadlines (id, mission_id, mission_code, due_date, label, type, status, source, notes)
+        VALUES (?, ?, ?, ?, ?, ?, 'a_venir', 'rocco', ?)
+      `).run(id, mission.id, mission.code, dueDate, label, dlType, payload?.notes ? String(payload.notes).trim() : '');
+      syncMissionNextDeadline(mission.id);
+      return res.json({
+        success: true,
+        action_type: 'mission_deadline',
+        id,
+        mission_code: mission.code,
+        message: `Échéance du ${dueDate.split('-').reverse().join('/')} (« ${label} ») ajoutée au dossier [${mission.code}].`,
       });
     }
 

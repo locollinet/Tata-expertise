@@ -533,7 +533,7 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
   };
 
   const handleDeleteActivity = async (act: EnrichedActivity) => {
-    if (act.status !== 'a_facturer') return;
+    if (act.status === 'facture' || act.status === 'reserve' || (act.status as string) === 'brouillon_facture') return;
     setDeletingId(act.id);
     try {
       await api.deleteActivity(act.id);
@@ -1354,14 +1354,21 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                                           {CATEGORY_SHORT_LABELS[act.category] || act.category}
                                         </span>
                                       </td>
-                                      <td className="py-2 px-3 text-slate-800">
-                                        <div>{act.label}</div>
-                                        {act.notes && (
-                                          <div className="text-[10px] text-slate-400 italic truncate max-w-xs">
-                                            {act.notes}
+                                        <td className="py-2 px-3 text-slate-800">
+                                          <div className="flex items-center flex-wrap gap-1.5">
+                                            <span>{act.label}</span>
+                                            {act.status === 'non_facturable' && (
+                                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                                                Non facturable
+                                              </span>
+                                            )}
                                           </div>
-                                        )}
-                                      </td>
+                                          {act.notes && (
+                                            <div className="text-[10px] text-slate-400 italic truncate max-w-xs">
+                                              {act.notes}
+                                            </div>
+                                          )}
+                                        </td>
                                       <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
                                         {formatHoursFr(act.hours)} h
                                       </td>
@@ -1489,7 +1496,14 @@ export const PointagesView: React.FC<PointagesViewProps> = ({
                       </span>
                     </td>
                     <td className="py-2.5 px-3 text-slate-800">
-                      <div>{act.label}</div>
+                      <div className="flex items-center flex-wrap gap-1.5">
+                        <span>{act.label}</span>
+                        {act.status === 'non_facturable' && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                            Non facturable
+                          </span>
+                        )}
+                      </div>
                       {act.notes && (
                         <div className="text-[10px] text-slate-400 italic truncate max-w-xs">
                           {act.notes}

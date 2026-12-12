@@ -3,7 +3,8 @@ import {
   Bot, Sparkles, Send, X, Copy, Check, RotateCcw, AlertCircle,
   ChevronRight, Camera, Paperclip, FileText, Receipt, FolderPlus,
   ArrowRight, UploadCloud, CheckCircle2, Mic, Square, Radio, Image as ImageIcon,
-  Clock, BookOpen, Volume2, Search, Wand2, Download, ExternalLink, RefreshCw, AlertTriangle
+  Clock, BookOpen, Volume2, Search, Wand2, Download, ExternalLink, RefreshCw, AlertTriangle,
+  Calendar, Banknote, Building2
 } from 'lucide-react';
 import { api } from '../api.js';
 import { Mission, DeliverableType, DossierVoletKey } from '@shared/types.js';
@@ -13,7 +14,7 @@ import { uploadFileToCloudStorage, fetchUploadBlobWithCloudFallback, restoreMiss
 import { scheduleAutoSyncToFirestore, pushCabinetStateToFirestore } from '../utils/firestoreSync.js';
 
 interface ActionCardData {
-  action_type: 'expense' | 'document' | 'new_mission' | 'activity' | 'field_photo' | 'field_note' | 'attendance_sheet' | 'deliverable_draft' | 'report_ai_draft';
+  action_type: 'expense' | 'document' | 'new_mission' | 'activity' | 'field_photo' | 'field_note' | 'attendance_sheet' | 'deliverable_draft' | 'report_ai_draft' | 'invoice_payment' | 'mission_deadline';
   confidence: number;
   matched_mission_id?: string | null;
   matched_mission_code?: string | null;
@@ -35,6 +36,16 @@ interface ActionCardData {
     document_title?: string;
     document_category?: string;
     deadline?: string;
+    due_date?: string;
+    deadline_type?: string;
+    invoice_id?: string | null;
+    invoice_number?: string;
+    client_name?: string;
+    remaining_ttc?: number;
+    paid_amount?: number;
+    payment_date?: string;
+    payment_method?: string;
+    payer_name?: string;
     caption?: string;
     section?: string;
     hours?: number;
@@ -139,7 +150,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     {
       id: 'welcome',
       sender: 'assistant',
-      text: `Bonjour Valentine. Je suis **Rocco**, connecté en direct à vos dossiers, factures et compta mensuelle.\n* ✍️ **Co-rédiger un rapport IA** : demandez *"Rédige le rapport de constatations sur [dossier]"* (notes terrain + photos + pièces + Bibliothèque VP).\n* 🎙️ **Dicter vos pointages & frais** (micro ou texte) : un seul ou **plusieurs dossiers d'un coup**, avec validation en 1 clic.\n* 🧾 **Suivi facturation & compta** : paliers atteints, impayés (y compris partiels et retards > 4 mois), synthèse mensuelle et analyse de PDF/Word/photos joints.`,
+      text: `Bonjour Valentine. Je suis **Rocco**, connecté en direct à vos dossiers, factures et compta mensuelle.\n* 🎙️ **Tout saisir sans naviguer** (micro ou texte) : pointages (1 ou plusieurs dossiers, répartition 50/50), frais dossier ou **frais cabinet** (SNCF -30 % géré), **encaissements de factures** et **échéances**.\n* ✍️ **Co-rédiger un rapport IA** : demandez *"Rédige le rapport de constatations sur [dossier]"* (notes terrain + photos + pièces + Bibliothèque VP).\n* 🧾 **Suivi facturation & compta** : paliers atteints, impayés & relances prêtes à copier, brouillons en attente, justificatifs manquants et synthèse mensuelle.`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     },
   ]);
@@ -385,10 +396,10 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     const isDirectActionCommand = (text: string): boolean => {
       const t = text.trim().toLowerCase();
       if (!t) return false;
-      const hasActionVerb = /\b(pointe|pointer|ajoute|ajouter|rajoute|rajouter|enregistre|enregistrer|saisis|saisir|note|noter|mets|mettre|cr[eé]e|cr[eé]er|inscris|inscrire)\b/i.test(t)
-        || /\bj[' ]?ai\s+(?:pass[eé]|travaill[eé]|fait|boss[eé]|eu|point[eé])\b/i.test(t);
-      // Never intercept analytical questions, summaries, lists, or table requests (unless explicit action verb + payload below)
-      const isInfoQuery = /\b(quel|quels|quelle|quelles|combien|tableau|liste|lister|r[eé]cap|r[eé]sum[eé]|historique|affiche|montre|donne|fais-moi\s+le\s+point|o[uù]\s+(?:en\s+est|j[' ]?en\s+suis)|comment|pourquoi|quand|est-ce\s+que\s+tu\s+sais)\b/i.test(t);
+      const hasActionVerb = /\b(pointe|pointer|ajoute|ajouter|rajoute|rajouter|enregistre|enregistrer|saisis|saisir|note|noter|mets|mettre|cr[eé]e|cr[eé]er|inscris|inscrire|d[eé]clare|d[eé]clarer|r[eé]partis|r[eé]partir|partage|partager|planifie|planifier|programme|programmer|marque|marquer|encaisse|encaisser)\b/i.test(t)
+        || /\bj[' ]?ai\s+(?:pass[eé]|travaill[eé]|fait|boss[eé]|eu|point[eé]|pay[eé]|re[cç]u)\b/i.test(t);
+      // Never intercept analytical questions, summaries, lists, or table requests
+      const isInfoQuery = /\b(quel|quels|quelle|quelles|combien|tableau|liste|lister|r[eé]cap|r[eé]sum[eé]|historique|affiche|montre|donne|fais-moi\s+le\s+point|o[uù]\s+(?:en\s+est|j[' ]?en\s+suis)|comment|pourquoi|quand|est-ce\s+que|manque[- ]?t[- ]?il|complet)\b/i.test(t);
       if (isInfoQuery) return false;
       if (!hasActionVerb && (t.includes('?') || /\b(dernier|derni[eè]re|derniers)\b/i.test(t))) {
         return false;
@@ -396,15 +407,27 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
 
       const hasHoursOrPointage = /\b(\d+(?:[.,]\d+)?\s*(?:h(?:\d{2})?|heures?|min|minutes?|mn)|demi[- ]?heure|quart\s+d[' ]?heure|pointage|vacation)\b/i.test(t);
       const hasExpenseAmount = /\b\d+(?:[.,]\d+)?\s*(?:€|eur|euros?)\b/i.test(t)
-        && /\b(train|sncf|tgv|p[eé]age|h[oô]tel|repas|resto|restaurant|taxi|uber|vtc|parking|location|frais|d[eé]bours|billet|nuit|d[eé]jeuner|d[iî]ner)\b/i.test(t);
+        && /\b(train|sncf|tgv|avion|vol|air\s*france|transport|m[eé]tro|tram|bus|ratp|navigo|p[eé]age|h[oô]tel|repas|resto|restaurant|taxi|uber|vtc|parking|location|frais|d[eé]bours|billet|nuit|d[eé]jeuner|d[iî]ner|t[eé]l[eé]phone|orange|sfr|free|loyer|comptable|amazon|fourniture|abonnement|cabinet|entreprise|logiciel|ovh|assurance|carte\s+sncf)\b/i.test(t);
       const hasKmExpense = /\b\d+(?:[.,]\d+)?\s*(?:km|kilom[eè]tres?)\b/i.test(t);
       const hasMissionCodeHint = /\b(?:vp|sd)?20\d{2}[a-z0-9-]{2,8}\b/i.test(t) || /\b(?:bf|er|tt)\d{2}\b/i.test(t);
       const hasSurDossierHint = /\bsur\s+(?:le\s+dossier\s+)?[a-z0-9]/i.test(t);
+      const hasCabinetHint = /\b(cabinet|frais\s+g[eé]n[eé]raux|hors\s+dossier|entreprise)\b/i.test(t);
+
+      const hasInvoicePayment =
+        /(?:^|\s)(?:virement\s+re[cç]u|paiement\s+re[cç]u|r[eè]glement\s+re[cç]u|acompte\s+re[cç]u|ch[eè]que\s+re[cç]u)(?:$|\s|[,.:;!?])/i.test(t) ||
+        (/\b(facture|note\s+d[' ]?honoraires)\b/i.test(t) &&
+          /(?:^|\s)(?:pay[eé]e?s?|sold[eé]e?s?|r[eé]gl[eé]e?s?|encaiss[eé]e?s?|virement|re[cç]u)(?:$|\s|[,.:;!?])/i.test(t)) ||
+        (/(?:^|\s)(?:encaisse|encaiss[eé]e?s?)(?:$|\s|[,.:;!?])/i.test(t) && /\b\d+(?:[.,]\d+)?\s*(?:€|eur|euros?)\b/i.test(t));
+
+      const hasDeadlineAction =
+        (hasActionVerb || hasMissionCodeHint || hasSurDossierHint) &&
+        /(?:^|\s)(?:[eé]ch[eé]ances?|d[eé]lais?|date\s+limite|rappels?|retour\s+de\s+dire|d[eé]p[oô]t\s+(?:du\s+)?rapport)(?:$|\s|[,.:;!?])/i.test(t) &&
+        /\b(\d{1,2}\s*(?:\/|-|\s+(?:janv|f[eé]v|mars|avr|mai|juin|juil|ao[uû]t|sept|oct|nov|d[eé]c))|20\d{2}-\d{2}-\d{2}|demain|lundi|mardi|mercredi|jeudi|vendredi|semaine\s+prochaine|dans\s+\d+\s+jours?)\b/i.test(t);
 
       const isPointage = (hasActionVerb && hasHoursOrPointage) || (hasMissionCodeHint && hasHoursOrPointage) || (hasHoursOrPointage && hasSurDossierHint);
-      const isExpense = hasKmExpense && (hasActionVerb || hasMissionCodeHint || hasSurDossierHint)
-        || (hasExpenseAmount && (hasActionVerb || hasMissionCodeHint || hasSurDossierHint));
-      return isPointage || isExpense;
+      const isExpense = (hasKmExpense && (hasActionVerb || hasMissionCodeHint || hasSurDossierHint))
+        || (hasExpenseAmount && (hasActionVerb || hasMissionCodeHint || hasSurDossierHint || hasCabinetHint));
+      return isPointage || isExpense || hasInvoicePayment || hasDeadlineAction;
     };
 
     const isDocumentAnalysisQuestion = (text: string): boolean => {
@@ -786,8 +809,13 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         }
 
         const mapRawToCard = (act: any): ActionCardData => {
-          const defMissionId = act.matched_mission_id || selectedMissionId || null;
-          const defMissionCode = act.matched_mission_code || missions.find(m => m.id === defMissionId)?.code || null;
+          const defMissionId =
+            act.action_type === 'invoice_payment'
+              ? (act.matched_mission_id || null)
+              : (act.matched_mission_id || selectedMissionId || null);
+          const defMissionCode =
+            act.matched_mission_code ||
+            (defMissionId === 'CABINET' ? 'CABINET' : missions.find(m => m.id === defMissionId)?.code || null);
           return {
             action_type: act.action_type,
             confidence: act.confidence ?? 0.9,
@@ -808,7 +836,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
           id: `a-${Date.now()}`,
           sender: 'assistant',
           text: isMulti
-            ? (res.summary || `${mappedCards.length} pointages préparés — vérifiez puis validez en 1 clic :`)
+            ? (res.summary || `${mappedCards.length} actions préparées — vérifiez puis validez en 1 clic :`)
             : (primary?.summary || res.summary || "Action préparée — vérifiez puis validez :"),
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           model: res.model,
@@ -997,7 +1025,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
   };
 
   const updateCardMission = (msgId: string, missionId: string) => {
-    const found = missions.find((m) => m.id === missionId);
+    const found = missionId === 'CABINET' ? null : missions.find((m) => m.id === missionId);
     setMessages((prev) =>
       prev.map((m) => {
         if (m.id === msgId && m.actionCard) {
@@ -1006,7 +1034,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
             actionCard: {
               ...m.actionCard,
               matched_mission_id: missionId,
-              matched_mission_code: found ? found.code : null,
+              matched_mission_code: missionId === 'CABINET' ? 'CABINET' : (found ? found.code : null),
             },
           };
         }
@@ -1041,13 +1069,17 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
   };
 
   const updateBatchCardMission = (msgId: string, cardIdx: number, missionId: string) => {
-    const found = missions.find((m) => m.id === missionId);
+    const found = missionId === 'CABINET' ? null : missions.find((m) => m.id === missionId);
     setMessages((prev) =>
       prev.map((m) => {
         if (m.id === msgId && Array.isArray(m.actionCards)) {
           const next = m.actionCards.map((c, idx) =>
             idx === cardIdx
-              ? { ...c, matched_mission_id: missionId, matched_mission_code: found ? found.code : null }
+              ? {
+                  ...c,
+                  matched_mission_id: missionId,
+                  matched_mission_code: missionId === 'CABINET' ? 'CABINET' : (found ? found.code : null),
+                }
               : c
           );
           return { ...m, actionCards: next };
@@ -1064,6 +1096,13 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
           const next = m.actionCards.map((c, idx) => {
             if (idx !== cardIdx) return c;
             const newPayload = { ...c.payload, [field]: value };
+            if (field === 'amount_ht' || field === 'vat_rate') {
+              const ht = Number(field === 'amount_ht' ? value : newPayload.amount_ht) || 0;
+              const rate = Number(field === 'vat_rate' ? value : newPayload.vat_rate) || 0;
+              const vat = Math.round(ht * rate * 100) / 100;
+              newPayload.vat_amount = vat;
+              newPayload.total_ttc = Math.round((ht + vat) * 100) / 100;
+            }
             return { ...c, payload: newPayload };
           });
           return { ...m, actionCards: next };
@@ -1098,9 +1137,13 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     if (!cards.length) return;
     setSubmittingActionId(msgId);
     let committedCount = 0;
+    let activityCount = 0;
+    let expenseCount = 0;
     let totalHours = 0;
-    let totalHT = 0;
+    let totalActivityHT = 0;
+    let totalExpenseHT = 0;
     const codes = new Set<string>();
+    const uploadedFilenames = new Set<string>();
     const succeededIndices = new Set<number>();
 
     try {
@@ -1115,17 +1158,52 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         });
         succeededIndices.add(i);
         committedCount++;
+
+        // Upload attached receipt/file once to Cloud Storage + optional local Mac sync
+        if (card.filename && !uploadedFilenames.has(card.filename)) {
+          uploadedFilenames.add(card.filename);
+          try {
+            const pickedFile = pendingIngestFilesRef.current.get(card.filename);
+            if (pickedFile) {
+              await uploadFileToCloudStorage(card.filename, pickedFile, {
+                originalName: card.original_filename || pickedFile.name,
+                missionCode: card.matched_mission_code || res.mission_code,
+              });
+              pendingIngestFilesRef.current.delete(card.filename);
+            }
+            const blob = pickedFile || (await fetchUploadBlobWithCloudFallback(card.filename));
+            if (blob && card.action_type === 'expense') {
+              const safeName = card.original_filename || card.filename;
+              const missionCode = card.matched_mission_code || res.mission_code || 'Cabinet_VP';
+              const month = (card.payload?.date || new Date().toISOString()).slice(0, 7);
+              await syncComptaFileToMac({
+                month,
+                subFolder: 'Justificatifs',
+                fileName: `${card.payload?.date || month}_${missionCode}_${safeName}`,
+                data: blob,
+                nativeOnly: true,
+              });
+            }
+          } catch {
+            // Optional local sync failure
+          }
+        }
+
         if (card.matched_mission_code || res.mission_code) {
           codes.add(card.matched_mission_code || res.mission_code || '');
         }
         if (card.action_type === 'activity') {
+          activityCount++;
           const h = Number(card.payload.hours) || 0;
           const targetMission = missions.find((ms) => ms.id === card.matched_mission_id);
           const rate = card.payload.category === 'deplacement'
             ? (targetMission?.custom_travel_rate || 135)
             : (targetMission?.custom_hourly_rate || 190);
           totalHours += h;
-          totalHT += Math.round(h * rate * 100) / 100;
+          totalActivityHT += Math.round(h * rate * 100) / 100;
+        } else if (card.action_type === 'expense') {
+          expenseCount++;
+          totalExpenseHT += Math.round((Number(card.payload.amount_ht) || 0) * 100) / 100;
         }
       }
 
@@ -1138,11 +1216,21 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       }
 
       const hRounded = Math.round(totalHours * 100) / 100;
-      const htRounded = Math.round(totalHT * 100) / 100;
+      const actHtRounded = Math.round(totalActivityHT * 100) / 100;
+      const expHtRounded = Math.round(totalExpenseHT * 100) / 100;
       const codeList = Array.from(codes).filter(Boolean).join(', ');
+      const kindLabel =
+        activityCount === committedCount
+          ? `${committedCount} pointage${committedCount > 1 ? 's' : ''} enregistré${committedCount > 1 ? 's' : ''}`
+          : expenseCount === committedCount
+          ? `${committedCount} frais enregistré${committedCount > 1 ? 's' : ''}`
+          : `${committedCount} ligne${committedCount > 1 ? 's' : ''} enregistrée${committedCount > 1 ? 's' : ''}`;
+      const details: string[] = [];
+      if (hRounded > 0) details.push(`${hRounded} h — ${actHtRounded.toFixed(2).replace('.', ',')} € HT`);
+      if (expHtRounded > 0) details.push(`${expenseCount} frais — ${expHtRounded.toFixed(2).replace('.', ',')} € HT`);
       const msgText =
-        `${committedCount} pointage${committedCount > 1 ? 's' : ''} enregistré${committedCount > 1 ? 's' : ''}` +
-        (hRounded > 0 ? ` (${hRounded} h — ${htRounded.toFixed(2).replace('.', ',')} € HT)` : '') +
+        kindLabel +
+        (details.length > 0 ? ` (${details.join(' + ')})` : '') +
         (codeList ? ` sur ${codeList}` : '') +
         cloudSuffix;
 
@@ -1475,7 +1563,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     { label: '⏱️ Derniers pointages', query: 'Quels sont mes 10 derniers pointages enregistrés ?' },
     { label: '💶 Prêts à facturer', query: 'Quels dossiers ont atteint leur palier de facturation ?' },
     { label: '🧾 Impayés & retards > 4m', query: 'Quelles sont mes factures impayées ou partiellement encaissées (avec retards > 4 mois) ?' },
-    { label: '🏦 Compta du mois', query: 'Fais-moi le point sur ma comptabilité mensuelle à l’encaissement (recettes, dépenses, TVA nette, factures encaissées et justificatifs).' },
+    { label: '🏦 Compta & justifs du mois', query: 'Mon package comptable du mois est-il complet ? (recettes, dépenses, TVA nette, justificatifs manquants et brouillons en attente).' },
   ];
 
   // Parse inline bold (**...**) and inline code (`...`)
@@ -1798,7 +1886,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                                 <span>{card.committedMessage || "Action enregistrée avec succès."}</span>
                               </div>
-                              {card.matched_mission_code && onNavigateToMission && (
+                              {card.matched_mission_code && card.matched_mission_code !== 'CABINET' && onNavigateToMission && (
                                 <button
                                   type="button"
                                     onClick={() => {
@@ -1830,6 +1918,10 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                   <span className={`inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold ${
                                     card.action_type === 'expense'
                                       ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                                      : card.action_type === 'invoice_payment'
+                                      ? 'bg-teal-100 text-teal-900 border border-teal-300'
+                                      : card.action_type === 'mission_deadline'
+                                      ? 'bg-orange-100 text-orange-900 border border-orange-300'
                                       : card.action_type === 'new_mission'
                                       ? 'bg-amber-100 text-amber-900 border border-amber-300'
                                       : card.action_type === 'field_photo'
@@ -1846,7 +1938,9 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                       ? 'bg-blue-100 text-blue-900 border border-blue-300'
                                       : 'bg-indigo-100 text-indigo-900 border border-indigo-300'
                                   }`}>
-                                    {card.action_type === 'expense' && <Receipt className="w-3.5 h-3.5" />}
+                                    {card.action_type === 'expense' && (card.matched_mission_id === 'CABINET' ? <Building2 className="w-3.5 h-3.5" /> : <Receipt className="w-3.5 h-3.5" />)}
+                                    {card.action_type === 'invoice_payment' && <Banknote className="w-3.5 h-3.5" />}
+                                    {card.action_type === 'mission_deadline' && <Calendar className="w-3.5 h-3.5" />}
                                     {card.action_type === 'document' && <FileText className="w-3.5 h-3.5" />}
                                     {card.action_type === 'new_mission' && <FolderPlus className="w-3.5 h-3.5" />}
                                     {card.action_type === 'field_photo' && <ImageIcon className="w-3.5 h-3.5" />}
@@ -1856,7 +1950,9 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                     {card.action_type === 'field_note' && <BookOpen className="w-3.5 h-3.5" />}
                                     {card.action_type === 'activity' && <Clock className="w-3.5 h-3.5" />}
                                     <span>
-                                      {card.action_type === 'expense' && 'Note de frais détectée'}
+                                      {card.action_type === 'expense' && (card.matched_mission_id === 'CABINET' ? 'Frais général cabinet (Compta)' : 'Note de frais détectée')}
+                                      {card.action_type === 'invoice_payment' && 'Encaissement facture détecté'}
+                                      {card.action_type === 'mission_deadline' && 'Échéance dossier détectée'}
                                       {card.action_type === 'document' && 'Pièce de procédure détectée'}
                                       {card.action_type === 'new_mission' && 'Nouveau dossier détecté'}
                                       {card.action_type === 'field_photo' && 'Photo technique de terrain'}
@@ -1883,7 +1979,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                               </div>
 
                               {/* Target Mission Selector with Search Loupe */}
-                              {card.action_type !== 'new_mission' && (() => {
+                              {card.action_type !== 'new_mission' && card.action_type !== 'invoice_payment' && (() => {
                                 const q = (cardMissionSearch[m.id] || '').trim().toLowerCase();
                                 const filteredMissionsForCard = missions.filter(ms => {
                                   if (!q) return true;
@@ -1899,7 +1995,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                   <div className="space-y-1 bg-slate-50 p-2 rounded-lg border border-slate-200">
                                     <div className="flex items-center justify-between">
                                       <label className="block text-[11px] font-bold text-slate-700">
-                                        Dossier de rattachement ({filteredMissionsForCard.length}) :
+                                        {card.action_type === 'expense' ? `Affectation — Dossier ou Cabinet (${filteredMissionsForCard.length}) :` : `Dossier de rattachement (${filteredMissionsForCard.length}) :`}
                                       </label>
                                       {cardMissionSearch[m.id] && (
                                         <button
@@ -1914,7 +2010,9 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
 
                                     {!card.matched_mission_id && (
                                       <div className="px-2.5 py-1.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
-                                        Dossier non reconnu — choisissez le dossier ci-dessous :
+                                        {card.action_type === 'expense'
+                                          ? 'Dossier non reconnu — choisissez un dossier ou « Cabinet (frais généraux) » :'
+                                          : 'Dossier non reconnu — choisissez le dossier ci-dessous :'}
                                       </div>
                                     )}
 
@@ -1929,6 +2027,10 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                           setCardMissionSearch(prev => ({ ...prev, [m.id]: val }));
                                           const query = val.trim().toLowerCase();
                                           if (query) {
+                                            if (card.action_type === 'expense' && ('cabinet'.includes(query) || 'frais generaux'.includes(query))) {
+                                              updateCardMission(m.id, 'CABINET');
+                                              return;
+                                            }
                                             const first = missions.find(ms =>
                                               ms.code.toLowerCase().includes(query) ||
                                               ms.title.toLowerCase().includes(query) ||
@@ -1937,7 +2039,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                             if (first) updateCardMission(m.id, first.id);
                                           }
                                         }}
-                                        placeholder="Filtrer dossier (ex: 728, Alstom)..."
+                                        placeholder={card.action_type === 'expense' ? 'Filtrer dossier (ex: 728, Alstom ou cabinet)...' : 'Filtrer dossier (ex: 728, Alstom)...'}
                                         className="w-full text-xs pl-6 pr-2 py-1 bg-white border border-slate-200 rounded-md focus:border-[#0f3854]"
                                       />
                                     </div>
@@ -1948,6 +2050,9 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                       className="w-full text-xs p-1.5 bg-white border border-slate-300 rounded-lg font-medium text-slate-800 focus:ring-1 focus:ring-[#0f3854]"
                                     >
                                       <option value="" disabled>Sélectionner un dossier...</option>
+                                      {card.action_type === 'expense' && (
+                                        <option value="CABINET">🏢 Cabinet — Frais généraux (hors dossier / Compta)</option>
+                                      )}
                                       {filteredMissionsForCard.map((ms) => (
                                         <option key={ms.id} value={ms.id}>
                                           [{ms.code}] {ms.title.slice(0, 40)}... ({ms.insurance_client})
@@ -2194,11 +2299,26 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                           />
                                           <span>Carte SNCF -30% (facturer plein tarif ÷ 0,7)</span>
                                         </label>
-                                        {Boolean(card.payload.sncf_discount_applied) && card.payload.actual_cost_ttc != null && (
-                                          <span className="text-[10px] font-mono text-indigo-700 shrink-0">
-                                            Payé : {Number(card.payload.actual_cost_ttc).toFixed(2).replace('.', ',')} €
-                                          </span>
-                                        )}
+                                          {Boolean(card.payload.sncf_discount_applied) && (
+                                            <div className="flex items-center gap-1 shrink-0">
+                                              <span className="text-[10px] text-indigo-700 font-medium">Payé :</span>
+                                              <input
+                                                type="number"
+                                                step="0.01"
+                                                min="0"
+                                                value={card.payload.actual_cost_ttc ?? 0}
+                                                onChange={(e) => {
+                                                  const paid = parseFloat(e.target.value) || 0;
+                                                  const fullTariff = Math.round((paid / 0.7) * 100) / 100;
+                                                  updateCardField(m.id, 'actual_cost_ttc', paid);
+                                                  updateCardField(m.id, 'vat_rate', 0);
+                                                  updateCardField(m.id, 'amount_ht', fullTariff);
+                                                }}
+                                                className="w-16 text-right text-[11px] font-mono font-bold px-1 py-0.5 rounded border border-indigo-300 bg-white text-indigo-900"
+                                              />
+                                              <span className="text-[10px] font-mono text-indigo-700">€</span>
+                                            </div>
+                                          )}
                                       </div>
                                     )}
 
@@ -2239,6 +2359,135 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                     </div>
                                   </div>
                                 )}
+
+                              {/* Invoice Payment Specific Form Fields */}
+                              {card.action_type === 'invoice_payment' && (
+                                <div className="space-y-2 bg-white p-3 rounded-lg border border-teal-200">
+                                  {!card.payload.invoice_id && !card.payload.invoice_number && (
+                                    <div className="px-2.5 py-1.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
+                                      Facture non identifiée automatiquement — indiquez le numéro de facture ci-dessous :
+                                    </div>
+                                  )}
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <div>
+                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">N° Facture</label>
+                                      <input
+                                        type="text"
+                                        value={card.payload.invoice_number || ''}
+                                        onChange={(e) => updateCardField(m.id, 'invoice_number', e.target.value)}
+                                        placeholder="ex: 2026-0042"
+                                        className="w-full text-xs p-1 border rounded bg-slate-50/50 font-mono font-bold text-slate-900"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Date d&apos;encaissement</label>
+                                      <input
+                                        type="date"
+                                        value={card.payload.payment_date || ''}
+                                        onChange={(e) => updateCardField(m.id, 'payment_date', e.target.value)}
+                                        className="w-full text-xs p-1 border rounded bg-slate-50/50"
+                                      />
+                                    </div>
+                                  </div>
+                                  {(card.payload.client_name || (card.payload.remaining_ttc != null && card.payload.remaining_ttc > 0)) && (
+                                    <div className="flex items-center justify-between text-[11px] px-2 py-1 rounded bg-teal-50/70 border border-teal-200/70 text-teal-900">
+                                      <span className="font-semibold truncate">{card.payload.client_name || 'Client'}</span>
+                                      {card.payload.remaining_ttc != null && card.payload.remaining_ttc > 0 && (
+                                        <span className="font-mono shrink-0">
+                                          Reste dû : <strong>{Number(card.payload.remaining_ttc).toFixed(2).replace('.', ',')} €</strong>
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <div>
+                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Montant encaissé (€ TTC)</label>
+                                      <input
+                                        type="number"
+                                        step="0.01"
+                                        min="0.01"
+                                        value={card.payload.paid_amount ?? 0}
+                                        onChange={(e) => updateCardField(m.id, 'paid_amount', parseFloat(e.target.value) || 0)}
+                                        className="w-full text-xs p-1 border rounded font-mono font-bold text-emerald-900 bg-emerald-50/40"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Mode de règlement</label>
+                                      <select
+                                        value={card.payload.payment_method || 'virement'}
+                                        onChange={(e) => updateCardField(m.id, 'payment_method', e.target.value)}
+                                        className="w-full text-xs p-1 border rounded bg-slate-50/50 font-medium"
+                                      >
+                                        <option value="virement">Virement bancaire</option>
+                                        <option value="cheque">Chèque</option>
+                                        <option value="cb">Carte bancaire</option>
+                                        <option value="especes">Espèces</option>
+                                      </select>
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] text-slate-500 font-semibold uppercase">Payeur / Commentaire (facultatif)</label>
+                                    <input
+                                      type="text"
+                                      value={card.payload.payer_name || ''}
+                                      onChange={(e) => updateCardField(m.id, 'payer_name', e.target.value)}
+                                      placeholder="ex: AXA / Co-assureur Allianz"
+                                      className="w-full text-xs p-1 border rounded bg-slate-50/50"
+                                    />
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Mission Deadline Specific Form Fields */}
+                              {card.action_type === 'mission_deadline' && (
+                                <div className="space-y-2 bg-white p-3 rounded-lg border border-orange-200">
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <div>
+                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Date d&apos;échéance</label>
+                                      <input
+                                        type="date"
+                                        value={card.payload.due_date || ''}
+                                        onChange={(e) => updateCardField(m.id, 'due_date', e.target.value)}
+                                        className="w-full text-xs p-1 border rounded bg-slate-50/50 font-mono font-bold"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-[10px] text-slate-500 font-semibold uppercase">Type</label>
+                                      <select
+                                        value={card.payload.deadline_type || 'autre'}
+                                        onChange={(e) => updateCardField(m.id, 'deadline_type', e.target.value)}
+                                        className="w-full text-xs p-1 border rounded bg-slate-50/50 font-medium"
+                                      >
+                                        <option value="dire">Retour de dire</option>
+                                        <option value="rapport">Dépôt de rapport</option>
+                                        <option value="reunion">Réunion d&apos;expertise</option>
+                                        <option value="relance">Relance pièces / assureur</option>
+                                        <option value="autre">Autre échéance</option>
+                                      </select>
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] text-slate-500 font-semibold uppercase">Intitulé de l&apos;échéance</label>
+                                    <input
+                                      type="text"
+                                      value={card.payload.label || ''}
+                                      onChange={(e) => updateCardField(m.id, 'label', e.target.value)}
+                                      placeholder="ex: Retour du dire de Me Dupont"
+                                      className="w-full text-xs p-1 border rounded bg-slate-50/50 font-medium"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[10px] text-slate-500 font-semibold uppercase">Notes (facultatif)</label>
+                                    <input
+                                      type="text"
+                                      value={card.payload.notes || ''}
+                                      onChange={(e) => updateCardField(m.id, 'notes', e.target.value)}
+                                      placeholder="Précisions éventuelles"
+                                      className="w-full text-xs p-1 border rounded bg-slate-50/50"
+                                    />
+                                  </div>
+                                </div>
+                              )}
 
                               {/* Document Specific Form Fields */}
                               {card.action_type === 'document' && (
@@ -2577,7 +2826,14 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                 ) : (
                                   <button
                                     type="button"
-                                    disabled={submittingActionId === m.id || !card.matched_mission_id}
+                                    disabled={
+                                      submittingActionId === m.id ||
+                                      (card.action_type === 'invoice_payment'
+                                        ? !(Boolean(card.payload.invoice_id || (card.payload.invoice_number || '').trim()) && Number(card.payload.paid_amount) > 0)
+                                        : card.action_type === 'mission_deadline'
+                                        ? !(Boolean(card.matched_mission_id) && Boolean(card.payload.due_date) && Boolean((card.payload.label || '').trim()))
+                                        : !card.matched_mission_id)
+                                    }
                                     onClick={() => handleCommitAction(m.id, card)}
                                     className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold transition-all shadow-xs flex items-center space-x-1.5 disabled:opacity-50 cursor-pointer"
                                   >
@@ -2597,14 +2853,16 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                         </div>
                       )}
 
-                      {/* MULTI-POINTAGE / MULTI-DOSSIERS BATCH VALIDATION CARD */}
+                      {/* MULTI-ACTION / MULTI-DOSSIERS BATCH VALIDATION CARD */}
                       {!isUser && Array.isArray(m.actionCards) && m.actionCards.length > 0 && (() => {
                         const batchCards = m.actionCards;
+                        const activityCards = batchCards.filter((c) => c.action_type === 'activity');
+                        const expenseCards = batchCards.filter((c) => c.action_type === 'expense');
                         const totalBatchHours = Math.round(
-                          batchCards.reduce((s, c) => s + (Number(c.payload.hours) || 0), 0) * 100
+                          activityCards.reduce((s, c) => s + (Number(c.payload.hours) || 0), 0) * 100
                         ) / 100;
-                        const totalBatchHT = Math.round(
-                          batchCards.reduce((s, c) => {
+                        const totalBatchActivityHT = Math.round(
+                          activityCards.reduce((s, c) => {
                             const ms = missions.find((x) => x.id === c.matched_mission_id);
                             const rate = c.payload.category === 'deplacement'
                               ? (ms?.custom_travel_rate || 135)
@@ -2612,9 +2870,30 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                             return s + (Number(c.payload.hours) || 0) * rate;
                           }, 0) * 100
                         ) / 100;
-                        const allValid = batchCards.every(
-                          (c) => Boolean(c.matched_mission_id) && (c.action_type !== 'activity' || Number(c.payload.hours) > 0)
-                        );
+                        const totalBatchExpenseHT = Math.round(
+                          expenseCards.reduce((s, c) => s + (Number(c.payload.amount_ht) || 0), 0) * 100
+                        ) / 100;
+                        const allValid = batchCards.every((c) => {
+                          if (c.action_type === 'activity') {
+                            return Boolean(c.matched_mission_id) && Number(c.payload.hours) > 0;
+                          }
+                          if (c.action_type === 'expense') {
+                            return Boolean(c.matched_mission_id) && Number(c.payload.amount_ht) > 0;
+                          }
+                          if (c.action_type === 'invoice_payment') {
+                            return Boolean(c.payload.invoice_id || (c.payload.invoice_number || '').trim()) && Number(c.payload.paid_amount) > 0;
+                          }
+                          if (c.action_type === 'mission_deadline') {
+                            return Boolean(c.matched_mission_id) && Boolean(c.payload.due_date);
+                          }
+                          return Boolean(c.matched_mission_id);
+                        });
+                        const batchUnitLabel =
+                          activityCards.length === batchCards.length
+                            ? 'pointages'
+                            : expenseCards.length === batchCards.length
+                            ? 'frais'
+                            : 'lignes';
 
                         return (
                           <div className="mt-3 pt-3 border-t border-slate-200/80">
@@ -2622,7 +2901,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                               <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex items-start space-x-2 text-xs text-emerald-900">
                                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                                 <div>
-                                  <p className="font-bold">Pointages enregistrés !</p>
+                                  <p className="font-bold">Enregistrement groupé validé !</p>
                                   <p className="text-emerald-800 mt-0.5">{m.batchCommittedMessage}</p>
                                 </div>
                               </div>
@@ -2632,24 +2911,42 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                               </div>
                             ) : (
                               <div className="rounded-xl border border-[#0f3854]/20 bg-slate-50/70 p-3 space-y-2.5 text-xs">
-                                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-200">
+                                <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-200">
                                   <span className="font-bold text-[#0f3854] flex items-center space-x-1.5">
                                     <Clock className="w-4 h-4 text-[#0f3854]" />
-                                    <span>Validation groupée ({batchCards.length} lignes)</span>
+                                    <span>Validation groupée ({batchCards.length} {batchUnitLabel})</span>
                                   </span>
-                                  <span className="font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
-                                    {totalBatchHours} h · {totalBatchHT.toFixed(2).replace('.', ',')} € HT
-                                  </span>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {totalBatchHours > 0 && (
+                                      <span className="font-mono font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                                        {totalBatchHours} h · {totalBatchActivityHT.toFixed(2).replace('.', ',')} € HT
+                                      </span>
+                                    )}
+                                    {totalBatchExpenseHT > 0 && (
+                                      <span className="font-mono font-bold text-sky-900 bg-sky-50 border border-sky-200 px-2 py-0.5 rounded-md">
+                                        Frais {totalBatchExpenseHT.toFixed(2).replace('.', ',')} € HT
+                                      </span>
+                                    )}
+                                  </div>
                                 </div>
 
                                 <div className="space-y-2">
                                   {batchCards.map((bCard, idx) => {
-                                    const targetMission = missions.find((ms) => ms.id === bCard.matched_mission_id);
-                                    const cat = bCard.payload.category || 'expertise';
+                                    const targetMission = bCard.matched_mission_id === 'CABINET' ? null : missions.find((ms) => ms.id === bCard.matched_mission_id);
+                                    const cat = bCard.payload.category || (bCard.action_type === 'expense' ? 'train' : 'expertise');
                                     const rate = cat === 'deplacement'
                                       ? (targetMission?.custom_travel_rate || 135)
                                       : (targetMission?.custom_hourly_rate || 190);
-                                    const lineHT = Math.round((Number(bCard.payload.hours) || 0) * rate * 100) / 100;
+                                    const lineAmountLabel =
+                                      bCard.action_type === 'activity'
+                                        ? `${(Math.round((Number(bCard.payload.hours) || 0) * rate * 100) / 100).toFixed(2).replace('.', ',')} € HT`
+                                        : bCard.action_type === 'expense'
+                                        ? `${(Number(bCard.payload.amount_ht) || 0).toFixed(2).replace('.', ',')} € HT`
+                                        : bCard.action_type === 'invoice_payment'
+                                        ? `${(Number(bCard.payload.paid_amount) || 0).toFixed(2).replace('.', ',')} €`
+                                        : bCard.action_type === 'mission_deadline'
+                                        ? (bCard.payload.due_date || '')
+                                        : '';
                                     const searchKey = `${m.id}_${idx}`;
                                     const q = (cardMissionSearch[searchKey] || '').trim().toLowerCase();
                                     const filtered = missions.filter((ms) =>
@@ -2658,17 +2955,34 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                       ms.title.toLowerCase().includes(q) ||
                                       (ms.insurance_client || '').toLowerCase().includes(q)
                                     );
+                                    const rowBadge =
+                                      bCard.action_type === 'expense'
+                                        ? (bCard.matched_mission_id === 'CABINET' ? 'Frais cabinet' : 'Frais')
+                                        : bCard.action_type === 'invoice_payment'
+                                        ? 'Encaissement'
+                                        : bCard.action_type === 'mission_deadline'
+                                        ? 'Échéance'
+                                        : 'Temps';
 
                                     return (
                                       <div key={idx} className="bg-white border border-slate-200 rounded-lg p-2.5 space-y-2">
                                         <div className="flex items-center justify-between gap-2">
-                                          <span className="text-[11px] font-bold text-slate-700">
-                                            Ligne {idx + 1} · {bCard.matched_mission_code || 'Dossier à choisir'}
+                                          <span className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
+                                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[#0f3854] text-[10px] font-bold">{rowBadge}</span>
+                                            <span>
+                                              Ligne {idx + 1} · {bCard.action_type === 'invoice_payment'
+                                                ? (bCard.payload.invoice_number || 'Facture')
+                                                : bCard.matched_mission_id === 'CABINET'
+                                                ? 'CABINET (hors dossier)'
+                                                : (bCard.matched_mission_code || 'Dossier à choisir')}
+                                            </span>
                                           </span>
                                           <div className="flex items-center gap-2">
-                                            <span className="text-[11px] font-mono font-bold text-emerald-800">
-                                              {lineHT.toFixed(2).replace('.', ',')} € HT
-                                            </span>
+                                            {lineAmountLabel && (
+                                              <span className="text-[11px] font-mono font-bold text-emerald-800">
+                                                {lineAmountLabel}
+                                              </span>
+                                            )}
                                             <button
                                               type="button"
                                               onClick={() => removeBatchCard(m.id, idx)}
@@ -2680,41 +2994,50 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                           </div>
                                         </div>
 
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                                          <div className="relative">
-                                            <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-                                            <input
-                                              type="text"
-                                              value={cardMissionSearch[searchKey] || ''}
-                                              onChange={(e) => {
-                                                const val = e.target.value;
-                                                setCardMissionSearch(prev => ({ ...prev, [searchKey]: val }));
-                                                const fq = val.trim().toLowerCase();
-                                                if (fq) {
-                                                  const hit = missions.find(ms =>
-                                                    ms.code.toLowerCase().includes(fq) ||
-                                                    ms.title.toLowerCase().includes(fq)
-                                                  );
-                                                  if (hit) updateBatchCardMission(m.id, idx, hit.id);
-                                                }
-                                              }}
-                                              placeholder="Filtrer dossier..."
-                                              className="w-full text-[11px] pl-6 pr-2 py-1 bg-slate-50 border border-slate-200 rounded"
-                                            />
+                                        {bCard.action_type !== 'invoice_payment' && (
+                                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                            <div className="relative">
+                                              <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                              <input
+                                                type="text"
+                                                value={cardMissionSearch[searchKey] || ''}
+                                                onChange={(e) => {
+                                                  const val = e.target.value;
+                                                  setCardMissionSearch(prev => ({ ...prev, [searchKey]: val }));
+                                                  const fq = val.trim().toLowerCase();
+                                                  if (fq) {
+                                                    if (bCard.action_type === 'expense' && 'cabinet'.includes(fq)) {
+                                                      updateBatchCardMission(m.id, idx, 'CABINET');
+                                                      return;
+                                                    }
+                                                    const hit = missions.find(ms =>
+                                                      ms.code.toLowerCase().includes(fq) ||
+                                                      ms.title.toLowerCase().includes(fq)
+                                                    );
+                                                    if (hit) updateBatchCardMission(m.id, idx, hit.id);
+                                                  }
+                                                }}
+                                                placeholder={bCard.action_type === 'expense' ? 'Filtrer dossier ou cabinet...' : 'Filtrer dossier...'}
+                                                className="w-full text-[11px] pl-6 pr-2 py-1 bg-slate-50 border border-slate-200 rounded"
+                                              />
+                                            </div>
+                                            <select
+                                              value={bCard.matched_mission_id || ''}
+                                              onChange={(e) => updateBatchCardMission(m.id, idx, e.target.value)}
+                                              className="w-full text-[11px] p-1 bg-white border border-slate-300 rounded font-medium text-slate-800"
+                                            >
+                                              <option value="" disabled>Dossier...</option>
+                                              {bCard.action_type === 'expense' && (
+                                                <option value="CABINET">🏢 Cabinet — Frais généraux (hors dossier)</option>
+                                              )}
+                                              {filtered.map((ms) => (
+                                                <option key={ms.id} value={ms.id}>
+                                                  [{ms.code}] {ms.title.slice(0, 32)}
+                                                </option>
+                                              ))}
+                                            </select>
                                           </div>
-                                          <select
-                                            value={bCard.matched_mission_id || ''}
-                                            onChange={(e) => updateBatchCardMission(m.id, idx, e.target.value)}
-                                            className="w-full text-[11px] p-1 bg-white border border-slate-300 rounded font-medium text-slate-800"
-                                          >
-                                            <option value="" disabled>Dossier...</option>
-                                            {filtered.map((ms) => (
-                                              <option key={ms.id} value={ms.id}>
-                                                [{ms.code}] {ms.title.slice(0, 32)}
-                                              </option>
-                                            ))}
-                                          </select>
-                                        </div>
+                                        )}
 
                                         {bCard.action_type === 'activity' ? (
                                           <>
@@ -2758,6 +3081,130 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                               className="w-full text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60"
                                             />
                                           </>
+                                        ) : bCard.action_type === 'expense' ? (
+                                          <>
+                                            <div className="grid grid-cols-3 gap-1.5">
+                                              <input
+                                                type="date"
+                                                value={bCard.payload.date || ''}
+                                                onChange={(e) => updateBatchCardField(m.id, idx, 'date', e.target.value)}
+                                                className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60"
+                                              />
+                                              <select
+                                                value={cat}
+                                                onChange={(e) => {
+                                                  const nextCat = e.target.value;
+                                                  updateBatchCardField(m.id, idx, 'category', nextCat);
+                                                  const defaultVat =
+                                                    nextCat === 'train' || nextCat === 'avion' || nextCat === 'transport' || nextCat === 'km'
+                                                      ? 0
+                                                      : nextCat === 'hotel' || nextCat === 'repas' || nextCat === 'taxi'
+                                                      ? 0.1
+                                                      : 0.2;
+                                                  updateBatchCardField(m.id, idx, 'vat_rate', defaultVat);
+                                                }}
+                                                className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60 font-medium"
+                                              >
+                                                <option value="train">Train (SNCF)</option>
+                                                <option value="avion">Avion</option>
+                                                <option value="transport">Transport</option>
+                                                <option value="hotel">Hôtel</option>
+                                                <option value="repas">Repas</option>
+                                                <option value="peage">Péage</option>
+                                                <option value="parking">Parking</option>
+                                                <option value="taxi">Taxi / VTC</option>
+                                                <option value="location_voiture">Location voiture</option>
+                                                <option value="km">Km</option>
+                                                <option value="autre">Autre frais</option>
+                                              </select>
+                                              <input
+                                                type="number"
+                                                step="0.01"
+                                                min="0"
+                                                value={bCard.payload.amount_ht ?? 0}
+                                                onChange={(e) => updateBatchCardField(m.id, idx, 'amount_ht', parseFloat(e.target.value) || 0)}
+                                                className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60 font-mono font-bold text-right"
+                                              />
+                                            </div>
+                                            {(cat === 'train' || cat === 'transport') && (
+                                              <label className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-indigo-50/70 border border-indigo-200/70 text-[10px] font-semibold text-indigo-900 cursor-pointer">
+                                                <span className="flex items-center gap-1.5">
+                                                  <input
+                                                    type="checkbox"
+                                                    checked={Boolean(bCard.payload.sncf_discount_applied)}
+                                                    onChange={(e) => {
+                                                      const checked = e.target.checked;
+                                                      if (checked) {
+                                                        const paid = Number(bCard.payload.actual_cost_ttc ?? bCard.payload.amount_ht) || 0;
+                                                        const fullTariff = Math.round((paid / 0.7) * 100) / 100;
+                                                        updateBatchCardField(m.id, idx, 'sncf_discount_applied', true);
+                                                        updateBatchCardField(m.id, idx, 'actual_cost_ttc', paid);
+                                                        updateBatchCardField(m.id, idx, 'vat_rate', 0);
+                                                        updateBatchCardField(m.id, idx, 'amount_ht', fullTariff);
+                                                      } else {
+                                                        const origPaid = Number(bCard.payload.actual_cost_ttc) || Number(bCard.payload.amount_ht) || 0;
+                                                        updateBatchCardField(m.id, idx, 'sncf_discount_applied', false);
+                                                        updateBatchCardField(m.id, idx, 'actual_cost_ttc', null);
+                                                        updateBatchCardField(m.id, idx, 'amount_ht', origPaid);
+                                                      }
+                                                    }}
+                                                    className="rounded border-indigo-300 text-indigo-700"
+                                                  />
+                                                  <span>Carte SNCF -30 % (÷ 0,7)</span>
+                                                </span>
+                                                {Boolean(bCard.payload.sncf_discount_applied) && bCard.payload.actual_cost_ttc != null && (
+                                                  <span className="font-mono text-indigo-700">Payé {Number(bCard.payload.actual_cost_ttc).toFixed(2).replace('.', ',')} €</span>
+                                                )}
+                                              </label>
+                                            )}
+                                            <input
+                                              type="text"
+                                              value={bCard.payload.label || ''}
+                                              onChange={(e) => updateBatchCardField(m.id, idx, 'label', e.target.value)}
+                                              placeholder="Libellé du frais"
+                                              className="w-full text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60"
+                                            />
+                                          </>
+                                        ) : bCard.action_type === 'invoice_payment' ? (
+                                          <div className="grid grid-cols-3 gap-1.5">
+                                            <input
+                                              type="text"
+                                              value={bCard.payload.invoice_number || ''}
+                                              onChange={(e) => updateBatchCardField(m.id, idx, 'invoice_number', e.target.value)}
+                                              placeholder="N° facture"
+                                              className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60 font-mono font-bold"
+                                            />
+                                            <input
+                                              type="date"
+                                              value={bCard.payload.payment_date || ''}
+                                              onChange={(e) => updateBatchCardField(m.id, idx, 'payment_date', e.target.value)}
+                                              className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60"
+                                            />
+                                            <input
+                                              type="number"
+                                              step="0.01"
+                                              min="0.01"
+                                              value={bCard.payload.paid_amount ?? 0}
+                                              onChange={(e) => updateBatchCardField(m.id, idx, 'paid_amount', parseFloat(e.target.value) || 0)}
+                                              className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60 font-mono font-bold text-right"
+                                            />
+                                          </div>
+                                        ) : bCard.action_type === 'mission_deadline' ? (
+                                          <div className="grid grid-cols-2 gap-1.5">
+                                            <input
+                                              type="date"
+                                              value={bCard.payload.due_date || ''}
+                                              onChange={(e) => updateBatchCardField(m.id, idx, 'due_date', e.target.value)}
+                                              className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60 font-mono"
+                                            />
+                                            <input
+                                              type="text"
+                                              value={bCard.payload.label || ''}
+                                              onChange={(e) => updateBatchCardField(m.id, idx, 'label', e.target.value)}
+                                              placeholder="Intitulé de l'échéance"
+                                              className="text-[11px] p-1 border border-slate-200 rounded bg-slate-50/60"
+                                            />
+                                          </div>
                                         ) : (
                                           <p className="text-[11px] text-slate-600">{bCard.summary || bCard.payload.label || bCard.action_type}</p>
                                         )}
@@ -2785,7 +3232,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                     <span>
                                       {submittingActionId === m.id
                                         ? 'Enregistrement...'
-                                        : `Tout valider (${batchCards.length} pointages)`}
+                                        : `Tout valider (${batchCards.length} ${batchUnitLabel})`}
                                     </span>
                                   </button>
                                 </div>

@@ -117,16 +117,16 @@ const EXPENSE_DEFAULTS: Record<
   ExpenseCategoryKey,
   { label: string; vatRate: number; defaultUnitPrice?: string }
 > = {
-  km: { label: 'Frais kilométriques', vatRate: 0.2 },
-  train: { label: 'Frais de déplacement (train)', vatRate: 0.2 },
-  avion: { label: 'Frais de déplacement (avion)', vatRate: 0.2 },
-  transport: { label: 'Frais de transport', vatRate: 0.2 },
+  km: { label: 'Frais kilométriques', vatRate: 0 },
+  train: { label: 'Frais de déplacement (train)', vatRate: 0 },
+  avion: { label: 'Frais de déplacement (avion)', vatRate: 0 },
+  transport: { label: 'Frais de transport', vatRate: 0 },
   peage: { label: 'Péage', vatRate: 0.2 },
   parking: { label: 'Parking', vatRate: 0.2 },
   location_voiture: { label: 'Voiture de location', vatRate: 0.2 },
-  repas: { label: 'Repas', vatRate: 0.2 },
-  hotel: { label: 'Hôtel', vatRate: 0.2 },
-  taxi: { label: 'Taxi', vatRate: 0.2 },
+  repas: { label: 'Repas', vatRate: 0.1 },
+  hotel: { label: 'Hôtel', vatRate: 0.1 },
+  taxi: { label: 'Taxi', vatRate: 0.1 },
   autre: { label: 'Autre frais de mission', vatRate: 0.2 },
 };
 
@@ -155,7 +155,7 @@ function createDefaultRow(
     expLabel: 'Frais kilométriques',
     expQty: '',
     expUnitPrice: kmRate,
-    expVatRate: 0.2,
+    expVatRate: 0,
     sncfCardApplied: false,
     sncfPaidAmount: '',
     receiptFile: null,
@@ -657,6 +657,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
               : r.expLabel,
           expQty: wasKmOrDefault ? '1' : r.expQty || '1',
           expUnitPrice: wasKmOrDefault ? '' : r.expUnitPrice,
+          expVatRate: wasKmOrDefault ? EXPENSE_DEFAULTS.autre.vatRate : r.expVatRate,
         };
       }
       const mObj = missionById.get(nextMissionId) || null;
@@ -705,6 +706,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
           sncfCardApplied: true,
           sncfPaidAmount: currentPaid > 0 ? String(currentPaid) : '',
           expUnitPrice: fullFare > 0 ? String(fullFare) : r.expUnitPrice,
+          expVatRate: 0,
         };
       }
       // Disable: restore unit price back to the paid amount if present
@@ -1699,6 +1701,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                   onChange={(e) => {
                     const nextCat = e.target.value as ExpenseCategoryKey;
                     setEditExpCategory(nextCat);
+                    setEditExpVatRate(EXPENSE_DEFAULTS[nextCat]?.vatRate ?? 0.2);
                     if (nextCat !== 'train' && nextCat !== 'transport') {
                       setEditExpSncfApplied(false);
                     }
@@ -1736,6 +1739,7 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
                         const checked = e.target.checked;
                         setEditExpSncfApplied(checked);
                         if (checked) {
+                          setEditExpVatRate(0);
                           const paid = parseFrNumber(editExpSncfPaid || editExpUnitPrice);
                           if (paid > 0) {
                             setEditExpSncfPaid(String(paid));

@@ -661,6 +661,173 @@ test('E2E Dossier -> Pointages & Frais (split, SNCF -30%, justificatifs) -> Prof
       const bankHelpJson = await bankHelpRes.json();
       assert.ok(bankHelpJson.reply.includes('échange/remboursement'), 'Rocco doit mentionner la détection des paires échange/remboursement');
       assert.ok(bankHelpJson.reply.includes('Package Comptable (.zip)'), 'Rocco doit mentionner le Package Comptable (.zip)');
+
+      // Verify monthly package completeness question is NOT intercepted by static bank-reconciliation help
+      const pkgStatusRes = await fetch(`${baseUrl}/assistant/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: `Mon package comptable de ${testMonthExpense} est-il complet ?` }),
+      });
+      const pkgStatusJson = await pkgStatusRes.json();
+      assert.notEqual(
+        pkgStatusJson.model,
+        'Rocco (Rapprochement)',
+        'Une question sur le statut du package comptable ne doit pas être court-circuitée par l’aide statique rapprochement'
+      );
+
+      // ============================================================
+      // 11. ROCCO ZERO-NAVIGATION : FRAIS CABINET, SNCF -30%, AVION 0% TVA, ÉCHÉANCE & ENCAISSEMENT
+      // ============================================================
+      // 11a. Commit frais cabinet (CABINET -> accounting_entries sans mission_code)
+      const cabExpRes = await fetch(`${baseUrl}/assistant/commit-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action_type: 'expense',
+          mission_id: 'CABINET',
+          payload: {
+            date: `${testMonthExpense}-22`,
+            category: 'autre',
+            label: 'Abonnement téléphone cabinet E2E',
+            supplier: 'Orange Pro',
+            amount_ht: 40,
+            vat_rate: 0.2,
+          },
+        }),
+      });
+      assert.equal(cabExpRes.status, 200);
+      const cabExpJson = await cabExpRes.json();
+      assert.ok(cabExpJson.id, 'Le frais cabinet doit créer une écriture comptable');
+      createdAccIds.push(cabExpJson.id);
+      const cabRow = db.prepare('SELECT type, mission_code, amount_ttc, receipt_filename FROM accounting_entries WHERE id = ?').get(cabExpJson.id);
+      assert.equal(cabRow.type, 'depense');
+      assert.equal(cabRow.mission_code, null);
+      assert.equal(Number(cabRow.amount_ttc), 48);
+
+      // Verify Rocco snapshot flags missing receipt & counts sans_justif
+      const snapWithMissing = buildRoccoCompactSnapshot(db, `${testMonthExpense}-28`);
+      assert.ok(snapWithMissing.includes('sans_justif'), 'La synthèse compta Rocco doit exposer sans_justif');
+      assert.ok(
+        snapWithMissing.includes('Abonnement téléphone cabinet E2E') || snapWithMissing.includes('Orange Pro'),
+        'Rocco doit lister les dépenses récentes sans justificatif'
+      );
+
+      // 11b. Commit mission_deadline via Rocco -> mission_deadlines + missions.next_deadline
+      const dlRes = await fetch(`${baseUrl}/assistant/commit-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action_type: 'mission_deadline',
+          mission_id: mA.id,
+          payload: {
+            due_date: '2027-10-15',
+            deadline_type: 'dire',
+            label: 'Retour dire avocat adverse E2E',
+            notes: 'Créé par Rocco',
+          },
+        }),
+      });
+      assert.equal(dlRes.status, 200);
+      const dlRow = db.prepare('SELECT * FROM mission_deadlines WHERE mission_id = ?').get(mA.id);
+      assert.ok(dlRow, 'L’échéance Rocco doit être insérée dans mission_deadlines');
+      assert.equal(dlRow.due_date, '2027-10-15');
+      const missionAAfterDl = db.prepare('SELECT next_deadline FROM missions WHERE id = ?').get(mA.id);
+      assert.equal(missionAAfterDl.next_deadline, '2027-10-15', 'missions.next_deadline doit être synchronisé');
+
+      // 11c. Draft visible in Rocco snapshot + invoice_payment via Rocco (partial then full by invoice_number)
+      const roccoDraftRes = await fetch(`${baseUrl}/invoices/prepare`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mission_id: mA.id,
+          date: `${testMonthPay1}-01`,
+          client_name: 'AXA XL E2E',
+          vat_rate: 0.2,
+          activity_ids: [act1.id],
+          expense_ids: [],
+        }),
+      });
+      assert.equal(roccoDraftRes.status, 200);
+      const roccoDraft = await roccoDraftRes.json();
+      createdInvoiceIds.push(roccoDraft.invoiceId);
+      createdInvoiceNumbers.push(roccoDraft.nextNum);
+
+      const snapWithRoccoDraft = buildRoccoCompactSnapshot(db, `${testMonthPay1}-05`);
+      assert.ok(snapWithRoccoDraft.includes('Brouillons en attente') && snapWithRoccoDraft.includes(roccoDraft.nextNum), 'Rocco doit voir les brouillons de facture en attente');
+
+      const emitRoccoInv = await fetch(`${baseUrl}/invoices/${roccoDraft.invoiceId}/emit`, { method: 'POST' });
+      assert.equal(emitRoccoInv.status, 200);
+      const roccoInvTotal = Number(db.prepare('SELECT total_ttc FROM invoices WHERE id = ?').get(roccoDraft.invoiceId).total_ttc);
+      const firstPart = Math.round((roccoInvTotal / 2) * 100) / 100;
+      const restPart = Math.round((roccoInvTotal - firstPart) * 100) / 100;
+
+      // Partial payment via Rocco commit-action
+      const roccoPay1 = await fetch(`${baseUrl}/assistant/commit-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action_type: 'invoice_payment',
+          payload: {
+            invoice_id: roccoDraft.invoiceId,
+            paid_amount: firstPart,
+            payment_date: `${testMonthPay1}-14`,
+            payment_method: 'Virement',
+            payer_name: 'AXA XL E2E',
+          },
+        }),
+      });
+      assert.equal(roccoPay1.status, 200);
+      const roccoPay1Json = await roccoPay1.json();
+      assert.equal(roccoPay1Json.status, 'regle_partiel');
+
+      // Final balance via Rocco commit-action resolving by invoice_number only
+      const roccoPay2 = await fetch(`${baseUrl}/assistant/commit-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action_type: 'invoice_payment',
+          payload: {
+            invoice_number: roccoDraft.nextNum,
+            paid_amount: restPart,
+            payment_date: `${testMonthPay1}-25`,
+            payment_method: 'Virement',
+          },
+        }),
+      });
+      assert.equal(roccoPay2.status, 200);
+      const roccoPay2Json = await roccoPay2.json();
+      assert.equal(roccoPay2Json.status, 'regle');
+      assert.equal(roccoPay2Json.remaining_amount, 0);
+
+      // 11d. Rocco /assistant/ingest deterministic checks (SNCF -30%, avion 0% TVA, CABINET, deadline)
+      const ingestText = async (text) => {
+        const fd = new FormData();
+        fd.append('text', text);
+        const r = await fetch(`${baseUrl}/assistant/ingest`, { method: 'POST', body: fd });
+        assert.equal(r.status, 200);
+        return r.json();
+      };
+
+      const sncfIngest = await ingestText(`Ajoute billet train SNCF 70 € avec carte SNCF -30% sur ${codeA}`);
+      assert.equal(sncfIngest.action?.action_type, 'expense');
+      assert.equal(sncfIngest.action?.payload?.sncf_discount_applied, true);
+      assert.equal(Number(sncfIngest.action?.payload?.actual_cost_ttc), 70);
+      assert.equal(Number(sncfIngest.action?.payload?.amount_ht), 100);
+      assert.equal(Number(sncfIngest.action?.payload?.vat_rate), 0);
+
+      const avionIngest = await ingestText(`Enregistre billet avion 180 € sur ${codeA}`);
+      assert.equal(avionIngest.action?.action_type, 'expense');
+      assert.equal(avionIngest.action?.payload?.category, 'avion');
+      assert.equal(Number(avionIngest.action?.payload?.vat_rate), 0);
+
+      const cabIngest = await ingestText('Ajoute un frais cabinet téléphone Orange 49 €');
+      assert.equal(cabIngest.action?.action_type, 'expense');
+      assert.equal(cabIngest.action?.matched_mission_id, 'CABINET');
+
+      const dlIngest = await ingestText(`Ajoute une échéance au 2027-10-18 pour retour de dire sur ${codeA}`);
+      assert.equal(dlIngest.action?.action_type, 'mission_deadline');
+      assert.equal(dlIngest.action?.payload?.due_date, '2027-10-18');
+      assert.equal(dlIngest.action?.matched_mission_id, mA.id);
     } finally {
       // Strict cleanup of every single synthetic artifact so live DB & uploads stay spotless
       for (const invNum of createdInvoiceNumbers) {
@@ -682,9 +849,11 @@ test('E2E Dossier -> Pointages & Frais (split, SNCF -30%, justificatifs) -> Prof
         }
         db.prepare('DELETE FROM activities WHERE mission_id = ?').run(mId);
         db.prepare('DELETE FROM expenses WHERE mission_id = ?').run(mId);
+        db.prepare('DELETE FROM mission_deadlines WHERE mission_id = ?').run(mId);
         db.prepare('DELETE FROM missions WHERE id = ?').run(mId);
       }
       db.prepare("DELETE FROM accounting_entries WHERE mission_code IN (?, ?, ?)").run(codeA, codeB, expOnlyCode);
+      db.prepare("DELETE FROM accounting_entries WHERE month IN (?, ?, ?)").run(testMonthExpense, testMonthPay1, testMonthPay2);
       db.prepare("DELETE FROM client_directory WHERE name IN ('AXA XL E2E', 'ALLIANZ E2E', 'CHUBB E2E')").run();
       for (const fn of new Set(uploadedFiles)) {
         cleanupUpload(fn);

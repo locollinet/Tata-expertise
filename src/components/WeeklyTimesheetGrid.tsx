@@ -534,7 +534,7 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
   };
 
   const handleDeleteExistingEntry = async (act: WeeklyEnrichedActivity) => {
-    if (act.status !== 'a_facturer') return;
+    if (act.status === 'facture' || act.status === 'reserve' || (act.status as string) === 'brouillon_facture') return;
     setBusyEntryId(act.id);
     setCellError(null);
     try {
@@ -818,7 +818,10 @@ export const WeeklyTimesheetGrid: React.FC<WeeklyTimesheetGridProps> = ({
                       const allBilled =
                         entries.length > 0 && entries.every((a) => a.status === 'facture');
                       const allLocked =
-                        entries.length > 0 && entries.every((a) => a.status !== 'a_facturer');
+                        entries.length > 0 &&
+                        entries.every(
+                          (a) => a.status === 'facture' || a.status === 'reserve' || (a.status as string) === 'brouillon_facture'
+                        );
                       const singleCategory =
                         entries.length === 1
                           ? SHORT_CATEGORY_MAP[entries[0].category] || ''

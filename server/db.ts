@@ -423,6 +423,7 @@ export function initDatabase() {
     "ALTER TABLE recurring_expenses ADD COLUMN effective_from TEXT DEFAULT ''",
     "ALTER TABLE expenses ADD COLUMN actual_cost_ttc REAL",
     "ALTER TABLE expenses ADD COLUMN sncf_discount_applied INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE invoices ADD COLUMN updated_at TEXT",
   ];
 
   for (const stmt of alterStatements) {

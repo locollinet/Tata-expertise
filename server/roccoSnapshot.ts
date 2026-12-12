@@ -187,6 +187,7 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
     ? "SUM(CASE WHEN type = 'depense' AND receipt_filename IS NOT NULL AND receipt_filename != '' THEN 1 ELSE 0 END)"
     : '0';
 
+  const currentMonthIso = todayIso.slice(0, 7);
   const recentComptaMonths = db
     .prepare(`
       SELECT month,
@@ -194,14 +195,32 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
              ROUND(COALESCE(SUM(CASE WHEN type = 'depense' THEN ${accTtcExpr} ELSE 0 END), 0), 2) as depenses_ttc,
              ROUND(COALESCE(SUM(CASE WHEN type = 'recette' THEN vat_amount ELSE -vat_amount END), 0), 2) as tva_nette,
              ${accInvCountExpr} as factures_encaissees,
+             SUM(CASE WHEN type = 'depense' THEN 1 ELSE 0 END) as depenses_nb,
              ${accJustifCountExpr} as justifs_joints
       FROM accounting_entries
-      WHERE month IS NOT NULL AND LENGTH(month) = 7
+      WHERE month IS NOT NULL AND LENGTH(month) = 7 AND month <= ?
       GROUP BY month
       ORDER BY month DESC
       LIMIT 3
     `)
-    .all() as any[];
+    .all(currentMonthIso) as any[];
+
+  const missingOrderPrefix = accCols.has('recurring_expense_id')
+    ? 'CASE WHEN recurring_expense_id IS NULL THEN 0 ELSE 1 END, '
+    : '';
+  const missingReceiptEntries = accCols.has('receipt_filename')
+    ? (db
+        .prepare(`
+          SELECT month, date, mission_code, party, object, ${accTtcExpr} as amount_ttc
+          FROM accounting_entries
+          WHERE type = 'depense'
+            AND (receipt_filename IS NULL OR TRIM(receipt_filename) = '')
+            AND month IS NOT NULL AND LENGTH(month) = 7 AND month <= ?
+          ORDER BY ${missingOrderPrefix}month DESC, date DESC
+          LIMIT 15
+        `)
+        .all(currentMonthIso) as any[])
+    : [];
 
   const hasSyncMetaTable = (
     db.prepare("SELECT COUNT(*) as c FROM sqlite_master WHERE type = 'table' AND name = 'sync_meta'").get() as { c: number }
@@ -226,13 +245,25 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
       topClientsAll.map((c) => `${sanitizeField(c.client, 36)}=${fmtNum(c.total_ht)}€(${c.inv_count}f/${c.dossiers_count}d)`).join(' ; ') || 'Aucun'
     }`,
     `## SYNTHESE COMPTA MENSUELLE (3 DERNIERS MOIS — A L'ENCAISSEMENT)`,
-    `mois | recettes_ttc | depenses_ttc | tva_nette | factures_encaissees | justifs_joints | releve_bancaire`,
+    `mois | recettes_ttc | depenses_ttc | tva_nette | factures_encaissees | depenses_nb | justifs_joints | sans_justif | releve_bancaire`,
     ...(recentComptaMonths.length > 0
-      ? recentComptaMonths.map(
-          (cm) =>
-            `${cm.month} | ${fmtNum(cm.recettes_ttc)} | ${fmtNum(cm.depenses_ttc)} | ${fmtNum(cm.tva_nette)} | ${cm.factures_encaissees || 0} | ${cm.justifs_joints || 0} | ${bankStatementMonths.has(cm.month) ? 'oui' : 'non'}`
-        )
+      ? recentComptaMonths.map((cm) => {
+          const depNb = Number(cm.depenses_nb || 0);
+          const justifs = Number(cm.justifs_joints || 0);
+          const missing = Math.max(0, depNb - justifs);
+          return `${cm.month} | ${fmtNum(cm.recettes_ttc)} | ${fmtNum(cm.depenses_ttc)} | ${fmtNum(cm.tva_nette)} | ${cm.factures_encaissees || 0} | ${depNb} | ${justifs} | ${missing} | ${bankStatementMonths.has(cm.month) ? 'oui' : 'non'}`;
+        })
       : ['Aucune écriture']),
+    ...(missingReceiptEntries.length > 0
+      ? [
+          `Dépenses récentes sans justificatif (${missingReceiptEntries.length} affichées): ${missingReceiptEntries
+            .map(
+              (mr) =>
+                `${mr.date} [${mr.mission_code ? sanitizeField(mr.mission_code, 16) : 'Cabinet'}] ${sanitizeField(mr.party || mr.object, 28)} (${fmtNum(mr.amount_ttc)}€ TTC)`
+            )
+            .join(' ; ')}`,
+        ]
+      : []),
   ];
 
   // 2. Portefeuille missions actives complet (100% des non-clôturées)
@@ -480,8 +511,31 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
     `)
     .all() as any[];
 
+  const draftInvoices = db
+    .prepare(`
+      SELECT i.invoice_number, i.mission_code,
+             COALESCE(NULLIF(NULLIF(TRIM(i.client_name), ''), 'Client'), m.insurance_client, i.client_name) as client,
+             i.date, i.total_ht, i.total_ttc
+      FROM invoices i
+      LEFT JOIN missions m ON i.mission_id = m.id
+      WHERE i.status = 'brouillon'
+      ORDER BY i.date DESC, i.invoice_number DESC
+      LIMIT 15
+    `)
+    .all() as any[];
+
   const invoicesLines = [
     `## FACTURES IMPAYEES & 20 DERNIERES FACTURES`,
+    ...(draftInvoices.length > 0
+      ? [
+          `Brouillons en attente d'émission (${draftInvoices.length}): ${draftInvoices
+            .map(
+              (d) =>
+                `${sanitizeField(d.invoice_number, 16)} [${sanitizeField(d.mission_code, 18)}] ${sanitizeField(d.client, 26)} (${d.date}, ${fmtNum(d.total_ht)}€ HT)`
+            )
+            .join(' ; ')}`,
+        ]
+      : []),
     `Impayées (${unpaidInvoices.length} affichées — dont ${overdue4mStats.c} en retard > 4 mois):`,
     ...(unpaidInvoices.length > 0
       ? unpaidInvoices.map((i) => {
