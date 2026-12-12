@@ -3561,6 +3561,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                     <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden text-xs max-h-72 overflow-y-auto">
                       {(mission.activities || []).map((act: any) => {
                         const isReservedAct = act.status === 'reserve' || act.status === 'brouillon_facture';
+                        const isEditableAct = act.status !== 'facture' && !isReservedAct;
                         const linkedInvNum = act.invoice_id ? invoiceNumberById[act.invoice_id] : undefined;
                         return (
                         <div key={act.id} className="p-2.5 flex items-center justify-between hover:bg-slate-50 gap-2">
@@ -3594,19 +3595,19 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                               <>
                                 <button
                                   type="button"
-                                  disabled={act.status !== 'a_facturer' && !isReservedAct}
+                                  disabled={!isEditableAct && !isReservedAct}
                                   onClick={() => {
                                     if (isReservedAct) {
                                       document.getElementById('dossier-invoices-section')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
                                       return;
                                     }
-                                    if (act.status !== 'a_facturer') return;
+                                    if (!isEditableAct) return;
                                     setEditingActId(act.id);
                                     setEditActHours(String(act.hours));
                                   }}
-                                  className={`text-right ${act.status === 'a_facturer' || isReservedAct ? 'hover:underline cursor-pointer' : 'cursor-default'}`}
+                                  className={`text-right ${isEditableAct || isReservedAct ? 'hover:underline cursor-pointer' : 'cursor-default'}`}
                                   title={
-                                    act.status === 'a_facturer'
+                                    isEditableAct
                                       ? 'Cliquer pour ajuster les heures'
                                       : isReservedAct
                                       ? `Inclus dans le brouillon de facture ${linkedInvNum || ''}. Supprimez ce brouillon ci-dessous pour modifier ou supprimer ce pointage.`
@@ -3622,6 +3623,8 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                         ? 'text-emerald-700'
                                         : isReservedAct
                                         ? 'text-amber-700'
+                                        : act.status === 'non_facturable'
+                                        ? 'text-slate-500'
                                         : 'text-[#0f3854]'
                                     }`}
                                   >
@@ -3632,10 +3635,12 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                                       ? linkedInvNum
                                         ? `Brouillon ${linkedInvNum}`
                                         : 'Facture brouillon'
+                                      : act.status === 'non_facturable'
+                                      ? 'Non facturable'
                                       : 'À facturer'}
                                   </span>
                                 </button>
-                                {act.status === 'a_facturer' && (
+                                {isEditableAct && (
                                   <div className="flex items-center space-x-0.5">
                                     {onEditActivity && (
                                       <button

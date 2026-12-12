@@ -780,7 +780,7 @@ test('E2E Dossier -> Pointages & Frais (split, SNCF -30%, justificatifs) -> Prof
       const roccoPay1Json = await roccoPay1.json();
       assert.equal(roccoPay1Json.status, 'regle_partiel');
 
-      // Final balance via Rocco commit-action resolving by invoice_number only
+      // Final balance via Rocco commit-action resolving by invoice_number only (+ lowercase payment_method normalized)
       const roccoPay2 = await fetch(`${baseUrl}/assistant/commit-action`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -790,7 +790,7 @@ test('E2E Dossier -> Pointages & Frais (split, SNCF -30%, justificatifs) -> Prof
             invoice_number: roccoDraft.nextNum,
             paid_amount: restPart,
             payment_date: `${testMonthPay1}-25`,
-            payment_method: 'Virement',
+            payment_method: 'cheque',
           },
         }),
       });
@@ -798,8 +798,26 @@ test('E2E Dossier -> Pointages & Frais (split, SNCF -30%, justificatifs) -> Prof
       const roccoPay2Json = await roccoPay2.json();
       assert.equal(roccoPay2Json.status, 'regle');
       assert.equal(roccoPay2Json.remaining_amount, 0);
+      const roccoInvFinalRow = db.prepare('SELECT payment_method FROM invoices WHERE id = ?').get(roccoDraft.invoiceId);
+      assert.equal(roccoInvFinalRow.payment_method, 'Chèque', 'payment_method doit être normalisé (cheque -> Chèque)');
 
-      // 11d. Rocco /assistant/ingest deterministic checks (SNCF -30%, avion 0% TVA, CABINET, deadline)
+      // Stale invoice_id must NEVER pay the wrong invoice if invoice_number was edited to an unknown/different number
+      const stalePayRes = await fetch(`${baseUrl}/assistant/commit-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action_type: 'invoice_payment',
+          payload: {
+            invoice_id: roccoDraft.invoiceId,
+            invoice_number: '2099-9999',
+            paid_amount: 100,
+            payment_date: `${testMonthPay1}-26`,
+          },
+        }),
+      });
+      assert.equal(stalePayRes.status, 404, 'Un invoice_number modifié introuvable ne doit jamais retomber sur un ancien invoice_id');
+
+      // 11d. Rocco /assistant/ingest deterministic checks (SNCF -30%, avion 0% TVA, CABINET, deadline, reçu avec espace milliers)
       const ingestText = async (text) => {
         const fd = new FormData();
         fd.append('text', text);
@@ -828,6 +846,16 @@ test('E2E Dossier -> Pointages & Frais (split, SNCF -30%, justificatifs) -> Prof
       assert.equal(dlIngest.action?.action_type, 'mission_deadline');
       assert.equal(dlIngest.action?.payload?.due_date, '2027-10-18');
       assert.equal(dlIngest.action?.matched_mission_id, mA.id);
+
+      const dlFrIngest = await ingestText(`Ajoute une échéance au 15 mars 2027 sur ${codeA} : dépôt rapport final`);
+      assert.equal(dlFrIngest.action?.action_type, 'mission_deadline');
+      assert.equal(dlFrIngest.action?.payload?.due_date, '2027-03-15');
+      assert.equal(dlFrIngest.action?.payload?.deadline_type, 'rapport');
+
+      const payShortIngest = await ingestText(`Reçu 1 250 € sur ${roccoDraft.nextNum}`);
+      assert.equal(payShortIngest.action?.action_type, 'invoice_payment');
+      assert.equal(Number(payShortIngest.action?.payload?.paid_amount), 1250);
+      assert.equal(payShortIngest.action?.payload?.invoice_number, roccoDraft.nextNum);
     } finally {
       // Strict cleanup of every single synthetic artifact so live DB & uploads stay spotless
       for (const invNum of createdInvoiceNumbers) {

@@ -529,7 +529,12 @@ export const MonthlyAnnualTimesheetGrid: React.FC<MonthlyAnnualTimesheetGridProp
     setActiveCell({ missionId: mission.id, missionCode: mission.code, dateIso });
     setCellError(null);
 
-    if (entries.length === 1 && entries[0].status === 'a_facturer') {
+    if (
+      entries.length === 1 &&
+      entries[0].status !== 'facture' &&
+      entries[0].status !== 'reserve' &&
+      (entries[0].status as string) !== 'brouillon_facture'
+    ) {
       const single = entries[0];
       setEditingActivityId(single.id);
       setCellHours(String(single.hours));

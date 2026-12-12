@@ -3246,13 +3246,25 @@ function recordInvoicePaymentCore(
 } | { ok: false; statusCode: number; error: string } {
   const {
     payment_date = new Date().toISOString().slice(0, 10),
-    payment_method = 'Virement',
+    payment_method: rawPaymentMethod = 'Virement',
     paid_amount,
     split_details,
     payer_name,
     split_index,
     mode = 'add',
   } = params || {};
+  const pmNormMap: Record<string, string> = {
+    virement: 'Virement',
+    cheque: 'Chèque',
+    'chèque': 'Chèque',
+    cb: 'Carte bancaire',
+    'carte bancaire': 'Carte bancaire',
+    especes: 'Espèces',
+    'espèces': 'Espèces',
+    autre: 'Autre',
+  };
+  const trimmedPm = String(rawPaymentMethod || 'Virement').trim();
+  const payment_method = pmNormMap[trimmedPm.toLowerCase()] || trimmedPm || 'Virement';
   const inv = db.prepare('SELECT * FROM invoices WHERE id = ?').get(invoiceId) as any;
   if (!inv) return { ok: false, statusCode: 404, error: "Facture non trouvée" };
   if (inv.status === 'brouillon') {
@@ -7473,6 +7485,36 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
           const yyyy = frDateMatch[3] || today.slice(0, 4);
           return `${yyyy}-${mm}-${dd}`;
         }
+        const frMonths: Array<[RegExp, string]> = [
+          [/^janv/i, '01'], [/^f[eé]v/i, '02'], [/^mars/i, '03'], [/^avr/i, '04'],
+          [/^mai/i, '05'], [/^juin/i, '06'], [/^juil/i, '07'], [/^ao[uû]t/i, '08'],
+          [/^sept/i, '09'], [/^oct/i, '10'], [/^nov/i, '11'], [/^d[eé]c/i, '12'],
+        ];
+        const frNamedMatch = txt.match(/\b(\d{1,2})(?:er)?\s+(janv(?:ier)?|f[eé]v(?:rier)?|mars|avr(?:il)?|mai|juin|juil(?:let)?|ao[uû]t|sept(?:embre)?|oct(?:obre)?|nov(?:embre)?|d[eé]c(?:embre)?)(?:\s+(20\d{2}))?\b/i);
+        if (frNamedMatch) {
+          const dd = frNamedMatch[1].padStart(2, '0');
+          const mEntry = frMonths.find(([re]) => re.test(frNamedMatch[2]));
+          if (mEntry) {
+            const yyyy = frNamedMatch[3] || today.slice(0, 4);
+            return `${yyyy}-${mEntry[1]}-${dd}`;
+          }
+        }
+        if (/\bapr[eè]s[- ]?demain\b/i.test(txt)) {
+          const d = new Date();
+          d.setDate(d.getDate() + 2);
+          return d.toISOString().slice(0, 10);
+        }
+        if (/\bdemain\b/i.test(txt)) {
+          const d = new Date();
+          d.setDate(d.getDate() + 1);
+          return d.toISOString().slice(0, 10);
+        }
+        const inDaysMatch = txt.match(/\bdans\s+(\d{1,3})\s+jours?\b/i);
+        if (inDaysMatch) {
+          const d = new Date();
+          d.setDate(d.getDate() + parseInt(inDaysMatch[1], 10));
+          return d.toISOString().slice(0, 10);
+        }
         if (/\bavant[- ]?hier\b/i.test(txt)) {
           const d = new Date();
           d.setDate(d.getDate() - 2);
@@ -7557,7 +7599,11 @@ Renvoie UNIQUEMENT un JSON valide sans balise Markdown :
             meeting_time: (lower.match(/(\d{1,2}h(?:\d{2})?)/i)?.[1]) || '10h00',
           },
         }];
-      } else if (!file && /(?:^|\W)(?:encaiss[eé]e?s?|virement\s+re[cç]u|paiement\s+re[cç]u|r[eè]glement\s+re[cç]u|facture\s+(?:n[°o]\s*)?(?:20\d{2}-)?\d{2,4}\s+(?:pay[eé]e?s?|sold[eé]e?s?|r[eé]gl[eé]e?s?|encaiss[eé]e?s?))(?:$|\W)/i.test(lower)) {
+      } else if (
+        !file &&
+        (/(?:^|\W)(?:encaiss[eé]e?s?|virement\s+re[cç]u|paiement\s+re[cç]u|r[eè]glement\s+re[cç]u|facture\s+(?:n[°o]\s*)?(?:20\d{2}-)?\d{2,4}\s+(?:pay[eé]e?s?|sold[eé]e?s?|r[eé]gl[eé]e?s?|encaiss[eé]e?s?))(?:$|\W)/i.test(lower) ||
+          (/(?:^|\W)re[cç]u(?:$|\W)/i.test(lower) && /\b20\d{2}-\d{2,4}\b/.test(lower)))
+      ) {
         const matchedInv = resolveOpenInvoice(null, instruction);
         const rem = matchedInv
           ? Math.max(0, Math.round((Number(matchedInv.net_payable ?? matchedInv.total_ttc ?? 0) - Number(matchedInv.paid_amount || 0)) * 100) / 100)
@@ -8223,10 +8269,22 @@ apiRouter.post('/assistant/commit-action', (req, res) => {
     }
 
     if (action_type === 'invoice_payment') {
-      let targetInvId = payload?.invoice_id ? String(payload.invoice_id).trim() : '';
-      if (!targetInvId && payload?.invoice_number) {
-        const found = db.prepare('SELECT id FROM invoices WHERE LOWER(invoice_number) = LOWER(?)').get(String(payload.invoice_number).trim()) as any;
-        if (found) targetInvId = found.id;
+      const requestedInvId = payload?.invoice_id ? String(payload.invoice_id).trim() : '';
+      const requestedInvNum = payload?.invoice_number ? String(payload.invoice_number).trim() : '';
+      let targetInvId = '';
+      if (requestedInvId) {
+        const byId = db.prepare('SELECT id, invoice_number FROM invoices WHERE id = ?').get(requestedInvId) as any;
+        if (byId && (!requestedInvNum || String(byId.invoice_number).toLowerCase() === requestedInvNum.toLowerCase())) {
+          targetInvId = byId.id;
+        }
+      }
+      if (!targetInvId && requestedInvNum) {
+        const found = db.prepare('SELECT id FROM invoices WHERE LOWER(invoice_number) = LOWER(?)').get(requestedInvNum) as any;
+        if (found) {
+          targetInvId = found.id;
+        } else {
+          return res.status(404).json({ error: `Facture n° ${requestedInvNum} introuvable.` });
+        }
       }
       if (!targetInvId) {
         return res.status(400).json({ error: "Veuillez sélectionner une facture à encaisser." });

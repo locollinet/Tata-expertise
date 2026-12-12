@@ -406,10 +406,12 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       }
 
       const hasHoursOrPointage = /\b(\d+(?:[.,]\d+)?\s*(?:h(?:\d{2})?|heures?|min|minutes?|mn)|demi[- ]?heure|quart\s+d[' ]?heure|pointage|vacation)\b/i.test(t);
-      const hasExpenseAmount = /\b\d+(?:[.,]\d+)?\s*(?:€|eur|euros?)\b/i.test(t)
+      const hasEuroAmount = /\b\d+(?:[\s\u00a0]\d{3})*(?:[.,]\d+)?\s*(?:€|eur|euros?)\b/i.test(t);
+      const hasExpenseAmount = hasEuroAmount
         && /\b(train|sncf|tgv|avion|vol|air\s*france|transport|m[eé]tro|tram|bus|ratp|navigo|p[eé]age|h[oô]tel|repas|resto|restaurant|taxi|uber|vtc|parking|location|frais|d[eé]bours|billet|nuit|d[eé]jeuner|d[iî]ner|t[eé]l[eé]phone|orange|sfr|free|loyer|comptable|amazon|fourniture|abonnement|cabinet|entreprise|logiciel|ovh|assurance|carte\s+sncf)\b/i.test(t);
       const hasKmExpense = /\b\d+(?:[.,]\d+)?\s*(?:km|kilom[eè]tres?)\b/i.test(t);
       const hasMissionCodeHint = /\b(?:vp|sd)?20\d{2}[a-z0-9-]{2,8}\b/i.test(t) || /\b(?:bf|er|tt)\d{2}\b/i.test(t);
+      const hasInvoiceNumberHint = /\b20\d{2}-\d{2,4}\b/.test(t);
       const hasSurDossierHint = /\bsur\s+(?:le\s+dossier\s+)?[a-z0-9]/i.test(t);
       const hasCabinetHint = /\b(cabinet|frais\s+g[eé]n[eé]raux|hors\s+dossier|entreprise)\b/i.test(t);
 
@@ -417,7 +419,8 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         /(?:^|\s)(?:virement\s+re[cç]u|paiement\s+re[cç]u|r[eè]glement\s+re[cç]u|acompte\s+re[cç]u|ch[eè]que\s+re[cç]u)(?:$|\s|[,.:;!?])/i.test(t) ||
         (/\b(facture|note\s+d[' ]?honoraires)\b/i.test(t) &&
           /(?:^|\s)(?:pay[eé]e?s?|sold[eé]e?s?|r[eé]gl[eé]e?s?|encaiss[eé]e?s?|virement|re[cç]u)(?:$|\s|[,.:;!?])/i.test(t)) ||
-        (/(?:^|\s)(?:encaisse|encaiss[eé]e?s?)(?:$|\s|[,.:;!?])/i.test(t) && /\b\d+(?:[.,]\d+)?\s*(?:€|eur|euros?)\b/i.test(t));
+        (/(?:^|\s)(?:encaisse|encaiss[eé]e?s?)(?:$|\s|[,.:;!?])/i.test(t) && hasEuroAmount) ||
+        (/(?:^|\s)re[cç]u(?:$|\s|[,.:;!?])/i.test(t) && hasInvoiceNumberHint);
 
       const hasDeadlineAction =
         (hasActionVerb || hasMissionCodeHint || hasSurDossierHint) &&
@@ -1048,6 +1051,11 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
       prev.map((m) => {
         if (m.id === msgId && m.actionCard) {
           const newPayload = { ...m.actionCard.payload, [field]: value };
+          if (field === 'invoice_number') {
+            newPayload.invoice_id = '';
+            newPayload.client_name = '';
+            newPayload.remaining_ttc = undefined;
+          }
           if (field === 'amount_ht' || field === 'vat_rate') {
             const ht = Number(field === 'amount_ht' ? value : newPayload.amount_ht) || 0;
             const rate = Number(field === 'vat_rate' ? value : newPayload.vat_rate) || 0;
@@ -1096,6 +1104,11 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
           const next = m.actionCards.map((c, idx) => {
             if (idx !== cardIdx) return c;
             const newPayload = { ...c.payload, [field]: value };
+            if (field === 'invoice_number') {
+              newPayload.invoice_id = '';
+              newPayload.client_name = '';
+              newPayload.remaining_ttc = undefined;
+            }
             if (field === 'amount_ht' || field === 'vat_rate') {
               const ht = Number(field === 'amount_ht' ? value : newPayload.amount_ht) || 0;
               const rate = Number(field === 'vat_rate' ? value : newPayload.vat_rate) || 0;
@@ -1215,6 +1228,14 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
         cloudSuffix = ' — ⚠️ Enregistré localement, échec sauvegarde Cloud (voir bandeau rouge en haut)';
       }
 
+      let paymentCount = 0;
+      let deadlineCount = 0;
+      for (const idx of succeededIndices) {
+        const c = cards[idx];
+        if (c?.action_type === 'invoice_payment') paymentCount++;
+        if (c?.action_type === 'mission_deadline') deadlineCount++;
+      }
+
       const hRounded = Math.round(totalHours * 100) / 100;
       const actHtRounded = Math.round(totalActivityHT * 100) / 100;
       const expHtRounded = Math.round(totalExpenseHT * 100) / 100;
@@ -1224,10 +1245,16 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
           ? `${committedCount} pointage${committedCount > 1 ? 's' : ''} enregistré${committedCount > 1 ? 's' : ''}`
           : expenseCount === committedCount
           ? `${committedCount} frais enregistré${committedCount > 1 ? 's' : ''}`
+          : paymentCount === committedCount
+          ? `${committedCount} encaissement${committedCount > 1 ? 's' : ''} enregistré${committedCount > 1 ? 's' : ''}`
+          : deadlineCount === committedCount
+          ? `${committedCount} échéance${committedCount > 1 ? 's' : ''} enregistrée${committedCount > 1 ? 's' : ''}`
           : `${committedCount} ligne${committedCount > 1 ? 's' : ''} enregistrée${committedCount > 1 ? 's' : ''}`;
       const details: string[] = [];
       if (hRounded > 0) details.push(`${hRounded} h — ${actHtRounded.toFixed(2).replace('.', ',')} € HT`);
       if (expHtRounded > 0) details.push(`${expenseCount} frais — ${expHtRounded.toFixed(2).replace('.', ',')} € HT`);
+      if (paymentCount > 0 && paymentCount !== committedCount) details.push(`${paymentCount} encaissement${paymentCount > 1 ? 's' : ''}`);
+      if (deadlineCount > 0 && deadlineCount !== committedCount) details.push(`${deadlineCount} échéance${deadlineCount > 1 ? 's' : ''}`);
       const msgText =
         kindLabel +
         (details.length > 0 ? ` (${details.join(' + ')})` : '') +
@@ -2248,6 +2275,12 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                           onChange={(e) => {
                                             const cat = e.target.value;
                                             updateCardField(m.id, 'category', cat);
+                                            if (cat !== 'train' && cat !== 'transport' && card.payload.sncf_discount_applied) {
+                                              const origPaid = Number(card.payload.actual_cost_ttc) || Number(card.payload.amount_ht) || 0;
+                                              updateCardField(m.id, 'sncf_discount_applied', false);
+                                              updateCardField(m.id, 'actual_cost_ttc', null);
+                                              updateCardField(m.id, 'amount_ht', origPaid);
+                                            }
                                             const defaultVat =
                                               cat === 'train' || cat === 'avion' || cat === 'transport' || cat === 'km'
                                                 ? 0
@@ -2414,14 +2447,15 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                     <div>
                                       <label className="block text-[10px] text-slate-500 font-semibold uppercase">Mode de règlement</label>
                                       <select
-                                        value={card.payload.payment_method || 'virement'}
+                                        value={card.payload.payment_method || 'Virement'}
                                         onChange={(e) => updateCardField(m.id, 'payment_method', e.target.value)}
                                         className="w-full text-xs p-1 border rounded bg-slate-50/50 font-medium"
                                       >
-                                        <option value="virement">Virement bancaire</option>
-                                        <option value="cheque">Chèque</option>
-                                        <option value="cb">Carte bancaire</option>
-                                        <option value="especes">Espèces</option>
+                                        <option value="Virement">Virement bancaire</option>
+                                        <option value="Chèque">Chèque</option>
+                                        <option value="Carte bancaire">Carte bancaire</option>
+                                        <option value="Espèces">Espèces</option>
+                                        <option value="Autre">Autre</option>
                                       </select>
                                     </div>
                                   </div>
@@ -3095,6 +3129,12 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
                                                 onChange={(e) => {
                                                   const nextCat = e.target.value;
                                                   updateBatchCardField(m.id, idx, 'category', nextCat);
+                                                  if (nextCat !== 'train' && nextCat !== 'transport' && bCard.payload.sncf_discount_applied) {
+                                                    const origPaid = Number(bCard.payload.actual_cost_ttc) || Number(bCard.payload.amount_ht) || 0;
+                                                    updateBatchCardField(m.id, idx, 'sncf_discount_applied', false);
+                                                    updateBatchCardField(m.id, idx, 'actual_cost_ttc', null);
+                                                    updateBatchCardField(m.id, idx, 'amount_ht', origPaid);
+                                                  }
                                                   const defaultVat =
                                                     nextCat === 'train' || nextCat === 'avion' || nextCat === 'transport' || nextCat === 'km'
                                                       ? 0
