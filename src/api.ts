@@ -38,7 +38,7 @@ function shouldAutoSync(url: string, method?: string): boolean {
   return !READ_ONLY_POST_PATHS.some((p) => url.includes(p));
 }
 
-async function fetchJSON<T>(url: string, options?: RequestInit): Promise<T> {
+async function fetchJSON<T>(url: string, options?: RequestInit, _retriedAfterHydration = false): Promise<T> {
   const isMutating = shouldAutoSync(url, options?.method);
   if (isMutating) {
     await ensureServerHydratedBeforeWrite();
@@ -51,6 +51,23 @@ async function fetchJSON<T>(url: string, options?: RequestInit): Promise<T> {
     },
   });
   observeServerSyncHeaders(res.headers);
+
+  // CRITICAL ANTI-GHOST-DATA GUARD FOR GET READS:
+  // If Cloud Run just restarted / redeployed a fresh container (X-Sync-Cloud-Hydrated === '0'),
+  // hydrate SQLite from Firestore immediately and transparently replay this GET request so
+  // open browser tabs NEVER see the stale baked-in seed snapshot (e.g. old invoice # or 0h this week).
+  if (
+    !isMutating &&
+    !_retriedAfterHydration &&
+    !url.startsWith('/sync/') &&
+    res.headers.get('X-Sync-Cloud-Hydrated') === '0'
+  ) {
+    const hydrated = await ensureServerHydratedBeforeWrite(true);
+    if (hydrated) {
+      return fetchJSON<T>(url, options, true);
+    }
+  }
+
   if (!res.ok) {
     let errMsg = `Erreur HTTP ${res.status}`;
     try {
@@ -77,12 +94,12 @@ export const api = {
     if (status) params.set('status', status);
     return fetchJSON<Mission[]>(`/missions?${params.toString()}`);
   },
-  getMission: (id: string) => fetchJSON<any>(`/missions/${id}`),
+  getMission: (id: string) => fetchJSON<any>(`/missions/${encodeURIComponent(id)}`),
   createMission: (data: Partial<Mission>) => fetchJSON<{ id: string; message: string }>('/missions', {
     method: 'POST',
     body: JSON.stringify(data),
   }),
-  updateMission: (id: string, data: Partial<Mission> & { stake_note?: string; stake_date?: string }) => fetchJSON<{ message: string; code?: string; stake_history?: any[]; adverse_parties?: any[] }>(`/missions/${id}`, {
+  updateMission: (id: string, data: Partial<Mission> & { stake_note?: string; stake_date?: string }) => fetchJSON<{ message: string; code?: string; stake_history?: any[]; adverse_parties?: any[] }>(`/missions/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(data),
   }),
@@ -210,10 +227,12 @@ export const api = {
     return json;
   },
   removeExpenseReceipt: async (id: string) => {
-    const res = await fetchJSON<{ message: string; receipt_filename?: string | null }>(`/expenses/${id}/receipt`, {
+    const res = await fetchJSON<{ message: string; receipt_filename?: string | null; receipt_still_used?: boolean }>(`/expenses/${id}/receipt`, {
       method: 'DELETE',
     });
-    if (res.receipt_filename) await deleteFileFromCloudStorage(res.receipt_filename);
+    if (res.receipt_filename && !res.receipt_still_used) {
+      await deleteFileFromCloudStorage(res.receipt_filename);
+    }
     return res;
   },
 
@@ -889,10 +908,12 @@ export const api = {
     return json;
   },
   deleteAccountingReceipt: async (entryId: string) => {
-    const res = await fetchJSON<{ message: string; receipt_filename?: string | null }>(`/compta/entries/${entryId}/receipt`, {
+    const res = await fetchJSON<{ message: string; receipt_filename?: string | null; receipt_still_used?: boolean }>(`/compta/entries/${entryId}/receipt`, {
       method: 'DELETE',
     });
-    if (res.receipt_filename) await deleteFileFromCloudStorage(res.receipt_filename);
+    if (res.receipt_filename && !res.receipt_still_used) {
+      await deleteFileFromCloudStorage(res.receipt_filename);
+    }
     return res;
   },
   deleteAccountingEntry: (id: string) =>
@@ -921,11 +942,19 @@ export const api = {
       method: 'POST',
       body: formData,
     });
+    observeServerSyncHeaders(res.headers);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `Erreur de rapprochement bancaire (${res.status})`);
     }
-    return res.json();
+    const report = await res.json() as BankReconciliationReport & { statement_filename?: string };
+    if (report.statement_filename) {
+      await uploadFileToCloudStorage(report.statement_filename, file, {
+        originalName: file.name,
+      });
+    }
+    scheduleAutoSyncToFirestore();
+    return report;
   },
   addAccountingEntryFromBank: (data: {
     month: string;

@@ -139,7 +139,7 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     {
       id: 'welcome',
       sender: 'assistant',
-      text: `Bonjour Valentine. Je suis **Rocco**, prêt en direct sur tous vos dossiers.\n* ✍️ **Co-rédiger un rapport IA** : demandez *"Rédige le rapport de constatations sur [dossier]"* (notes terrain + photos + pièces + Bibliothèque VP).\n* 🎙️ **Dicter vos pointages** (micro ou texte) : un seul ou **plusieurs dossiers d'un coup**, je prépare chaque ligne à valider en 1 clic.\n* 📋 **Suivi & pièces** : posez une question, glissez un PDF/Word/photo ou vérifiez vos pointages et impayés.`,
+      text: `Bonjour Valentine. Je suis **Rocco**, connecté en direct à vos dossiers, factures et compta mensuelle.\n* ✍️ **Co-rédiger un rapport IA** : demandez *"Rédige le rapport de constatations sur [dossier]"* (notes terrain + photos + pièces + Bibliothèque VP).\n* 🎙️ **Dicter vos pointages & frais** (micro ou texte) : un seul ou **plusieurs dossiers d'un coup**, avec validation en 1 clic.\n* 🧾 **Suivi facturation & compta** : paliers atteints, impayés (y compris partiels et retards > 4 mois), synthèse mensuelle et analyse de PDF/Word/photos joints.`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     },
   ]);
@@ -1474,7 +1474,8 @@ export const AIAssistantDrawer: React.FC<AIAssistantDrawerProps> = ({
     { label: '📋 Tableau des pointages', query: 'Fais-moi le tableau de pointage par dossier à facturer (dossier, dernier pointage, heures, détail par nature, montant HT) avec le total.' },
     { label: '⏱️ Derniers pointages', query: 'Quels sont mes 10 derniers pointages enregistrés ?' },
     { label: '💶 Prêts à facturer', query: 'Quels dossiers ont atteint leur palier de facturation ?' },
-    { label: '🧾 Factures impayées', query: 'Quelles sont mes factures en attente de règlement ?' },
+    { label: '🧾 Impayés & retards > 4m', query: 'Quelles sont mes factures impayées ou partiellement encaissées (avec retards > 4 mois) ?' },
+    { label: '🏦 Compta du mois', query: 'Fais-moi le point sur ma comptabilité mensuelle à l’encaissement (recettes, dépenses, TVA nette, factures encaissées et justificatifs).' },
   ];
 
   // Parse inline bold (**...**) and inline code (`...`)

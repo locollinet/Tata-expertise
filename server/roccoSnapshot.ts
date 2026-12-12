@@ -79,16 +79,35 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
     .prepare('SELECT COUNT(*) as c, ROUND(COALESCE(SUM(total_ht), 0), 2) as total_ht FROM credit_notes')
     .get() as { c: number; total_ht: number };
 
-  // 1. CA & Compta par année
+  const invoiceCols = new Set(
+    (db.prepare('PRAGMA table_info(invoices)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  const accCols = new Set(
+    (db.prepare('PRAGMA table_info(accounting_entries)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  const remainingExpr = (alias = '') => {
+    const p = alias ? `${alias}.` : '';
+    const netExpr = invoiceCols.has('net_payable') ? `COALESCE(${p}net_payable, ${p}total_ttc)` : `${p}total_ttc`;
+    const paidExpr = invoiceCols.has('paid_amount') ? `COALESCE(${p}paid_amount, 0)` : '0';
+    return `MAX(0, ${netExpr} - ${paidExpr})`;
+  };
+  const paidSelect = (alias = '') => (invoiceCols.has('paid_amount') ? `${alias ? `${alias}.` : ''}paid_amount` : '0 as paid_amount');
+  const netSelect = (alias = '') => (invoiceCols.has('net_payable') ? `${alias ? `${alias}.` : ''}net_payable` : `${alias ? `${alias}.` : ''}total_ttc as net_payable`);
+
+  // 1. CA & Compta par année (hors brouillons et annulées)
+  const draftsCount = (
+    db.prepare("SELECT COUNT(*) as c FROM invoices WHERE status = 'brouillon'").get() as { c: number }
+  ).c;
+
   const invoicesByYear = db
     .prepare(`
       SELECT SUBSTR(date, 1, 4) as year,
              COUNT(*) as inv_count,
              ROUND(COALESCE(SUM(total_ht), 0), 2) as total_ht,
-             SUM(CASE WHEN status = 'emis' THEN 1 ELSE 0 END) as unpaid_count,
-             ROUND(COALESCE(SUM(CASE WHEN status = 'emis' THEN total_ttc ELSE 0 END), 0), 2) as unpaid_ttc
+             SUM(CASE WHEN status IN ('emis', 'regle_partiel') THEN 1 ELSE 0 END) as unpaid_count,
+             ROUND(COALESCE(SUM(CASE WHEN status IN ('emis', 'regle_partiel') THEN ${remainingExpr()} ELSE 0 END), 0), 2) as unpaid_ttc
       FROM invoices
-      WHERE status != 'annule' AND date IS NOT NULL AND LENGTH(date) >= 4
+      WHERE status NOT IN ('annule', 'brouillon') AND date IS NOT NULL AND LENGTH(date) >= 4
       GROUP BY year
       ORDER BY year ASC
     `)
@@ -134,21 +153,70 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
              ROUND(COALESCE(SUM(i.total_ht), 0), 2) as total_ht
       FROM invoices i
       LEFT JOIN missions m ON i.mission_id = m.id
-      WHERE i.status != 'annule'
+      WHERE i.status NOT IN ('annule', 'brouillon')
       GROUP BY client
       ORDER BY total_ht DESC
       LIMIT 15
     `)
     .all() as any[];
 
+  // Calcul des factures en retard > 4 mois (hors brouillons & annulées)
+  const cutoffDateObj = new Date(`${todayIso.slice(0, 10)}T00:00:00Z`);
+  cutoffDateObj.setUTCMonth(cutoffDateObj.getUTCMonth() - 4);
+  const overdueCutoffIso = cutoffDateObj.toISOString().slice(0, 10);
+  const overdue4mStats = db
+    .prepare(`
+      SELECT COUNT(*) as c,
+             ROUND(COALESCE(SUM(${remainingExpr()}), 0), 2) as remaining_ttc
+      FROM invoices
+      WHERE status IN ('emis', 'regle_partiel') AND date IS NOT NULL AND date <= ?
+    `)
+    .get(overdueCutoffIso) as { c: number; remaining_ttc: number };
+
   const headerLines = [
     `# BASE METIER TEMPS REEL VP EXPERTISE (Valentine Pecheux)`,
-    `date_jour=${todayIso} | dossiers_total=${totalMissions} | actifs=${activeMissions} | clotures=${closedMissions} | judiciaires=${judicialCount} | factures=${totalInvoicesAll} | avoirs=${creditNotesStats.c} (${fmtNum(creditNotesStats.total_ht)}€ HT) | pointages_total=${totalActivitiesCount}`,
+    `date_jour=${todayIso} | dossiers_total=${totalMissions} | actifs=${activeMissions} | clotures=${closedMissions} | judiciaires=${judicialCount} | factures_emises=${totalInvoicesAll} | brouillons=${draftsCount} | retards_plus_4m=${overdue4mStats.c} (${fmtNum(overdue4mStats.remaining_ttc)}€) | avoirs=${creditNotesStats.c} (${fmtNum(creditNotesStats.total_ht)}€ HT) | pointages_total=${totalActivitiesCount}`,
   ];
+
+  // Synthèse compta mensuelle (3 derniers mois — comptabilité à l'encaissement)
+  const accTtcExpr = accCols.has('amount_ttc') ? 'amount_ttc' : '(COALESCE(amount_ht, 0) + COALESCE(vat_amount, 0))';
+  const accInvCountExpr = accCols.has('invoice_number')
+    ? "COUNT(DISTINCT CASE WHEN type = 'recette' AND invoice_number IS NOT NULL AND invoice_number != '' THEN invoice_number END)"
+    : '0';
+  const accJustifCountExpr = accCols.has('receipt_filename')
+    ? "SUM(CASE WHEN type = 'depense' AND receipt_filename IS NOT NULL AND receipt_filename != '' THEN 1 ELSE 0 END)"
+    : '0';
+
+  const recentComptaMonths = db
+    .prepare(`
+      SELECT month,
+             ROUND(COALESCE(SUM(CASE WHEN type = 'recette' THEN ${accTtcExpr} ELSE 0 END), 0), 2) as recettes_ttc,
+             ROUND(COALESCE(SUM(CASE WHEN type = 'depense' THEN ${accTtcExpr} ELSE 0 END), 0), 2) as depenses_ttc,
+             ROUND(COALESCE(SUM(CASE WHEN type = 'recette' THEN vat_amount ELSE -vat_amount END), 0), 2) as tva_nette,
+             ${accInvCountExpr} as factures_encaissees,
+             ${accJustifCountExpr} as justifs_joints
+      FROM accounting_entries
+      WHERE month IS NOT NULL AND LENGTH(month) = 7
+      GROUP BY month
+      ORDER BY month DESC
+      LIMIT 3
+    `)
+    .all() as any[];
+
+  const hasSyncMetaTable = (
+    db.prepare("SELECT COUNT(*) as c FROM sqlite_master WHERE type = 'table' AND name = 'sync_meta'").get() as { c: number }
+  ).c > 0;
+  const bankStatementMonths = new Set<string>();
+  if (hasSyncMetaTable) {
+    const bsRows = db.prepare("SELECT key FROM sync_meta WHERE key LIKE 'bank_statement_%'").all() as Array<{ key: string }>;
+    for (const r of bsRows) {
+      bankStatementMonths.add(r.key.replace('bank_statement_', ''));
+    }
+  }
 
   const caComptaLines = [
     `## BILAN CA & COMPTA PAR ANNEE`,
-    `annee | nb_factures | ca_ht | impayes_nb | impayes_ttc | recettes_compta_ht | depenses_compta_ht | tva_nette`,
+    `annee | nb_factures | ca_ht | impayes_nb | impayes_solde_ttc | recettes_compta_ht | depenses_compta_ht | tva_nette`,
     ...sortedYears.map((yr) => {
       const iv = invYearMap.get(yr);
       const ac = accYearMap.get(yr);
@@ -157,6 +225,14 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
     `Top 15 mandants (CA HT cumulé): ${
       topClientsAll.map((c) => `${sanitizeField(c.client, 36)}=${fmtNum(c.total_ht)}€(${c.inv_count}f/${c.dossiers_count}d)`).join(' ; ') || 'Aucun'
     }`,
+    `## SYNTHESE COMPTA MENSUELLE (3 DERNIERS MOIS — A L'ENCAISSEMENT)`,
+    `mois | recettes_ttc | depenses_ttc | tva_nette | factures_encaissees | justifs_joints | releve_bancaire`,
+    ...(recentComptaMonths.length > 0
+      ? recentComptaMonths.map(
+          (cm) =>
+            `${cm.month} | ${fmtNum(cm.recettes_ttc)} | ${fmtNum(cm.depenses_ttc)} | ${fmtNum(cm.tva_nette)} | ${cm.factures_encaissees || 0} | ${cm.justifs_joints || 0} | ${bankStatementMonths.has(cm.month) ? 'oui' : 'non'}`
+        )
+      : ['Aucune écriture']),
   ];
 
   // 2. Portefeuille missions actives complet (100% des non-clôturées)
@@ -174,7 +250,7 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
       FROM missions m
       LEFT JOIN (
         SELECT mission_id, ROUND(SUM(total_ht), 2) as billed_ht
-        FROM invoices WHERE status != 'annule' GROUP BY mission_id
+        FROM invoices WHERE status NOT IN ('annule', 'brouillon') GROUP BY mission_id
       ) inv ON inv.mission_id = m.id
       LEFT JOIN (
         SELECT mission_id, ROUND(SUM(hours), 2) as unbilled_hours, ROUND(SUM(total_ht), 2) as unbilled_act_ht
@@ -234,7 +310,7 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
       FROM missions m
       LEFT JOIN (
         SELECT mission_id, SUM(total_ht) as billed_ht
-        FROM invoices WHERE status != 'annule' GROUP BY mission_id
+        FROM invoices WHERE status NOT IN ('annule', 'brouillon') GROUP BY mission_id
       ) inv ON inv.mission_id = m.id
       WHERE m.status = 'cloture'
       GROUP BY year
@@ -250,7 +326,7 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
       FROM missions m
       LEFT JOIN (
         SELECT mission_id, SUM(total_ht) as billed_ht
-        FROM invoices WHERE status != 'annule' GROUP BY mission_id
+        FROM invoices WHERE status NOT IN ('annule', 'brouillon') GROUP BY mission_id
       ) inv ON inv.mission_id = m.id
       WHERE m.status = 'cloture'
       GROUP BY mandant
@@ -266,7 +342,7 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
       FROM missions m
       LEFT JOIN (
         SELECT mission_id, SUM(total_ht) as billed_ht
-        FROM invoices WHERE status != 'annule' GROUP BY mission_id
+        FROM invoices WHERE status NOT IN ('annule', 'brouillon') GROUP BY mission_id
       ) inv ON inv.mission_id = m.id
       WHERE m.status = 'cloture'
       ORDER BY m.reception_date DESC, m.code DESC
@@ -306,16 +382,40 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
 
   const unbilledExpRows = db
     .prepare(`
-      SELECT mission_code, ROUND(SUM(total_ht), 2) as exp_ht
-      FROM expenses
-      WHERE status = 'a_facturer' AND is_refacturable = 1
-      GROUP BY mission_code
+      SELECT e.mission_id, e.mission_code, ${thresholdExpr} as billing_threshold,
+             ROUND(SUM(e.total_ht), 2) as exp_ht, MAX(e.date) as last_exp_date
+      FROM expenses e
+      LEFT JOIN missions m ON e.mission_id = m.id
+      WHERE e.status = 'a_facturer' AND e.is_refacturable = 1
+      GROUP BY e.mission_id, e.mission_code
     `)
     .all() as any[];
-  const unbilledExpMap = new Map<string, number>();
+  const unbilledExpMap = new Map<string, any>();
   for (const er of unbilledExpRows) {
     if (er.mission_code && Number(er.exp_ht) > 0) {
-      unbilledExpMap.set(er.mission_code, Number(er.exp_ht));
+      unbilledExpMap.set(er.mission_code, er);
+    }
+  }
+
+  const unbilledCombinedRows: any[] = [...unbilledActivitiesRows];
+  const seenUnbilledCodes = new Set(unbilledActivitiesRows.map((r) => r.mission_code));
+  for (const [code, er] of unbilledExpMap.entries()) {
+    if (!seenUnbilledCodes.has(code)) {
+      unbilledCombinedRows.push({
+        mission_id: er.mission_id,
+        mission_code: code,
+        billing_threshold: er.billing_threshold || 3500,
+        lines_count: 0,
+        total_hours: 0,
+        expertise_hours: 0,
+        travel_hours: 0,
+        visio_hours: 0,
+        assure_hours: 0,
+        redaction_hours: 0,
+        etude_hours: 0,
+        total_ht: 0,
+        last_date: er.last_exp_date || '-',
+      });
     }
   }
 
@@ -324,10 +424,10 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
   let totalUnbilledExpHtSum = 0;
 
   const unbilledLines = [
-    `## SYNTHESE POINTAGES NON FACTURES PAR DOSSIER (${unbilledActivitiesRows.length} dossiers)`,
+    `## SYNTHESE POINTAGES NON FACTURES PAR DOSSIER (${unbilledCombinedRows.length} dossiers)`,
     `code | dernier_pointage | heures_nf | detail_nature | honoraires_ht | frais_nf_ht | total_ht | palier`,
-    ...unbilledActivitiesRows.map((r) => {
-      const expHt = unbilledExpMap.get(r.mission_code) || 0;
+    ...unbilledCombinedRows.map((r) => {
+      const expHt = Number(unbilledExpMap.get(r.mission_code)?.exp_ht || 0);
       const actHt = Number(r.total_ht || 0);
       const totHt = Math.round((actHt + expHt) * 100) / 100;
       const threshold = Number(r.billing_threshold || 3500);
@@ -340,16 +440,30 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
     `TOTAL_NF | - | ${fmtNum(totalUnbilledHoursSum)} | - | ${fmtNum(totalUnbilledActHtSum)} | ${fmtNum(totalUnbilledExpHtSum)} | ${fmtNum(totalUnbilledActHtSum + totalUnbilledExpHtSum)} | -`,
   ];
 
-  // 5. Factures impayées & 20 dernières factures
+  // 5. Factures impayées (émises + partielles) & 20 dernières factures
+  const formatInvoiceStatusFr = (st: string) =>
+    st === 'regle'
+      ? 'Encaissée'
+      : st === 'regle_partiel'
+      ? 'Partielle'
+      : st === 'emis'
+      ? 'Émise'
+      : st === 'brouillon'
+      ? 'Brouillon'
+      : st === 'annule'
+      ? 'Annulée'
+      : st;
+
   const unpaidInvoices = db
     .prepare(`
       SELECT i.invoice_number, i.mission_code,
              COALESCE(NULLIF(NULLIF(TRIM(i.client_name), ''), 'Client'), m.insurance_client, i.client_name) as client,
-             i.date, i.total_ht, i.total_ttc
+             i.date, i.total_ht, i.total_ttc, ${netSelect('i')}, ${paidSelect('i')}, i.status,
+             ROUND(${remainingExpr('i')}, 2) as remaining_ttc
       FROM invoices i
       LEFT JOIN missions m ON i.mission_id = m.id
-      WHERE i.status = 'emis'
-      ORDER BY i.date DESC, i.total_ttc DESC
+      WHERE i.status IN ('emis', 'regle_partiel')
+      ORDER BY i.date DESC, remaining_ttc DESC
       LIMIT 40
     `)
     .all() as any[];
@@ -358,7 +472,7 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
     .prepare(`
       SELECT i.invoice_number, i.mission_code,
              COALESCE(NULLIF(NULLIF(TRIM(i.client_name), ''), 'Client'), m.insurance_client, i.client_name) as client,
-             i.date, i.total_ht, i.total_ttc, i.status, i.payment_date
+             i.date, i.total_ht, i.total_ttc, ${paidSelect('i')}, ${netSelect('i')}, i.status, i.payment_date
       FROM invoices i
       LEFT JOIN missions m ON i.mission_id = m.id
       ORDER BY i.date DESC, SUBSTR(i.invoice_number, 1, 4) DESC, CAST(SUBSTR(i.invoice_number, 6) AS INTEGER) DESC
@@ -368,15 +482,20 @@ export function buildRoccoCompactSnapshot(db: any, todayIso: string): string {
 
   const invoicesLines = [
     `## FACTURES IMPAYEES & 20 DERNIERES FACTURES`,
-    `Impayées (${unpaidInvoices.length} affichées):`,
+    `Impayées (${unpaidInvoices.length} affichées — dont ${overdue4mStats.c} en retard > 4 mois):`,
     ...(unpaidInvoices.length > 0
-      ? unpaidInvoices.map(
-          (i) => `${sanitizeField(i.invoice_number, 16)} | ${sanitizeField(i.mission_code, 20)} | ${sanitizeField(i.client, 30)} | ${i.date} | ${fmtNum(i.total_ht)} HT | ${fmtNum(i.total_ttc)} TTC`
-        )
+      ? unpaidInvoices.map((i) => {
+          const partialTag =
+            i.status === 'regle_partiel'
+              ? ` | Partielle (encaissé ${fmtNum(i.paid_amount)}€ / reste ${fmtNum(i.remaining_ttc)}€)`
+              : '';
+          const overdueTag = i.date && i.date <= overdueCutoffIso ? ' [>4 MOIS]' : '';
+          return `${sanitizeField(i.invoice_number, 16)} | ${sanitizeField(i.mission_code, 20)} | ${sanitizeField(i.client, 30)} | ${i.date} | ${fmtNum(i.total_ht)} HT | ${fmtNum(i.remaining_ttc)} TTC restant${partialTag}${overdueTag}`;
+        })
       : ['Aucune']),
-    `20 dernières factures émises:`,
+    `20 dernières factures:`,
     ...latestInvoices.map(
-      (i) => `${sanitizeField(i.invoice_number, 16)} | ${sanitizeField(i.mission_code, 20)} | ${sanitizeField(i.client, 30)} | ${i.date} | ${fmtNum(i.total_ht)} HT | ${i.status}${i.payment_date ? `(${i.payment_date})` : ''}`
+      (i) => `${sanitizeField(i.invoice_number, 16)} | ${sanitizeField(i.mission_code, 20)} | ${sanitizeField(i.client, 30)} | ${i.date} | ${fmtNum(i.total_ht)} HT | ${formatInvoiceStatusFr(i.status)}${i.payment_date ? `(${i.payment_date})` : ''}`
     ),
   ];
 

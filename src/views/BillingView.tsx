@@ -161,10 +161,13 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [paymentPayerName, setPaymentPayerName] = useState('');
   const [paymentSplitIndex, setPaymentSplitIndex] = useState<number | undefined>(undefined);
   const [paymentModalError, setPaymentModalError] = useState<string | null>(null);
+  const [paymentSaving, setPaymentSaving] = useState(false);
+  const [emittingInvoiceId, setEmittingInvoiceId] = useState<string | null>(null);
 
   // Credit Note (Avoir) state
   const [creditNoteModalInvoice, setCreditNoteModalInvoice] = useState<Invoice | null>(null);
   const [creditReason, setCreditReason] = useState('');
+  const [creditSaving, setCreditSaving] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<{ type: 'success' | 'error'; message: string; invoice?: Invoice } | null>(null);
 
   // Email Relance (Apple Mail / OVH Option A) state
@@ -874,6 +877,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
   };
 
   const handleEmitInvoice = async (invoiceId: string) => {
+    if (emittingInvoiceId) return;
+    setEmittingInvoiceId(invoiceId);
     try {
       const targetInv = invoices.find((inv) => inv.id === invoiceId);
       const res = await api.emitInvoice(invoiceId);
@@ -891,6 +896,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
       void flushPendingSyncToFirestore();
     } catch (err: any) {
       setActionFeedback({ type: 'error', message: "Erreur : " + err.message });
+    } finally {
+      setEmittingInvoiceId(null);
     }
   };
 
@@ -1001,8 +1008,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
   const handleRecordPayment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!paymentModalInvoice) return;
+    if (!paymentModalInvoice || paymentSaving) return;
     setPaymentModalError(null);
+    setPaymentSaving(true);
     try {
       const amt = parseFloat(paymentAmount.replace(/\s+/g, '').replace(',', '.'));
       const res = await api.recordPayment(paymentModalInvoice.id, {
@@ -1023,12 +1031,15 @@ export const BillingView: React.FC<BillingViewProps> = ({
       setTimeout(() => setActionFeedback(null), 5000);
     } catch (err: any) {
       setPaymentModalError("Erreur : " + err.message);
+    } finally {
+      setPaymentSaving(false);
     }
   };
 
   const handleCreateCreditNote = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!creditNoteModalInvoice || !creditReason.trim()) return;
+    if (!creditNoteModalInvoice || !creditReason.trim() || creditSaving) return;
+    setCreditSaving(true);
     try {
       const res = await api.createCreditNote({
         original_invoice_id: creditNoteModalInvoice.id,
@@ -1037,10 +1048,16 @@ export const BillingView: React.FC<BillingViewProps> = ({
       setActionFeedback({ type: 'success', message: res.message });
       setCreditNoteModalInvoice(null);
       setCreditReason('');
-      loadInvoices();
+      window.dispatchEvent(new CustomEvent('vp-mission-data-updated'));
+      await loadInvoices();
+      await loadSelectedMission();
+      onRefreshMissions();
+      void flushPendingSyncToFirestore();
       setTimeout(() => setActionFeedback(null), 4000);
     } catch (err: any) {
       setActionFeedback({ type: 'error', message: "Erreur : " + err.message });
+    } finally {
+      setCreditSaving(false);
     }
   };
 
@@ -1151,11 +1168,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={emittingInvoiceId === draft.id}
                     onClick={() => handleEmitInvoice(draft.id)}
-                    className="inline-flex items-center space-x-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold shadow-2xs transition-colors cursor-pointer"
+                    className="inline-flex items-center space-x-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-2xs transition-colors cursor-pointer"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    <span>Valider &amp; Émettre</span>
+                    <span>{emittingInvoiceId === draft.id ? 'Émission…' : 'Valider & Émettre'}</span>
                   </button>
                   {confirmCancelInvoiceId === draft.id ? (
                     <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1">
@@ -2967,9 +2985,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
                   </button>
                   <button
                     type="submit"
-                    className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded cursor-pointer"
+                    disabled={paymentSaving}
+                    className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-semibold rounded cursor-pointer"
                   >
-                    {willBeFullyPaid ? 'Valider & passer en Encaissée' : 'Enregistrer cet encaissement'}
+                    {paymentSaving
+                      ? 'Enregistrement…'
+                      : (willBeFullyPaid ? 'Valider & passer en Encaissée' : 'Enregistrer cet encaissement')}
                   </button>
                 </div>
               </form>
@@ -3141,9 +3162,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold rounded"
+                  disabled={creditSaving}
+                  className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-semibold rounded cursor-pointer"
                 >
-                  Confirmer l'avoir
+                  {creditSaving ? 'Création…' : "Confirmer l'avoir"}
                 </button>
               </div>
             </form>

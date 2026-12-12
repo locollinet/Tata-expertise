@@ -343,25 +343,55 @@ export const QuickAddModal: React.FC<QuickAddModalProps> = ({
   const [draggingReceiptRowId, setDraggingReceiptRowId] = useState<string | null>(null);
 
   // Edit single activity state
-  const [editMissionId, setEditMissionId] = useState('');
-  const [editDate, setEditDate] = useState(getTodayLocalIso);
-  const [editCategory, setEditCategory] = useState<ActivityCategory>('etude_documents');
-  const [editHours, setEditHours] = useState('1');
-  const [editNotes, setEditNotes] = useState('');
+  const [editMissionId, setEditMissionId] = useState(() => editingActivity?.mission_id || '');
+  const [editDate, setEditDate] = useState(() => editingActivity?.date || getTodayLocalIso());
+  const [editCategory, setEditCategory] = useState<ActivityCategory>(
+    () => (editingActivity?.category as ActivityCategory) || 'etude_documents'
+  );
+  const [editHours, setEditHours] = useState(() =>
+    editingActivity?.hours !== undefined ? String(editingActivity.hours) : '1'
+  );
+  const [editNotes, setEditNotes] = useState(() => editingActivity?.notes || '');
 
   // Edit single expense state
-  const [editExpMissionId, setEditExpMissionId] = useState('');
-  const [editExpDate, setEditExpDate] = useState(getTodayLocalIso);
-  const [editExpCategory, setEditExpCategory] = useState<ExpenseCategoryKey>('train');
-  const [editExpLabel, setEditExpLabel] = useState('');
-  const [editExpQty, setEditExpQty] = useState('1');
-  const [editExpUnitPrice, setEditExpUnitPrice] = useState('');
-  const [editExpVatRate, setEditExpVatRate] = useState<number>(0.2);
-  const [editExpRefacturable, setEditExpRefacturable] = useState<boolean>(true);
-  const [editExpSncfApplied, setEditExpSncfApplied] = useState<boolean>(false);
-  const [editExpSncfPaid, setEditExpSncfPaid] = useState<string>('');
+  const [editExpMissionId, setEditExpMissionId] = useState(() => editingExpense?.mission_id || '');
+  const [editExpDate, setEditExpDate] = useState(() => editingExpense?.date || getTodayLocalIso());
+  const [editExpCategory, setEditExpCategory] = useState<ExpenseCategoryKey>(
+    () => (editingExpense?.category as ExpenseCategoryKey) || 'train'
+  );
+  const [editExpLabel, setEditExpLabel] = useState(() => editingExpense?.label || '');
+  const [editExpQty, setEditExpQty] = useState(() =>
+    editingExpense?.quantity !== undefined ? String(editingExpense.quantity) : '1'
+  );
+  const [editExpUnitPrice, setEditExpUnitPrice] = useState(() =>
+    editingExpense?.unit_price !== undefined ? String(editingExpense.unit_price) : ''
+  );
+  const [editExpVatRate, setEditExpVatRate] = useState<number>(() =>
+    typeof editingExpense?.vat_rate === 'number' && Number.isFinite(editingExpense.vat_rate)
+      ? editingExpense.vat_rate
+      : 0.2
+  );
+  const [editExpRefacturable, setEditExpRefacturable] = useState<boolean>(() =>
+    editingExpense ? editingExpense.is_refacturable !== false && (editingExpense.is_refacturable as any) !== 0 : true
+  );
+  const [editExpSncfApplied, setEditExpSncfApplied] = useState<boolean>(() =>
+    Boolean(editingExpense?.sncf_discount_applied)
+  );
+  const [editExpSncfPaid, setEditExpSncfPaid] = useState<string>(() =>
+    editingExpense?.actual_cost_ttc && Number(editingExpense.actual_cost_ttc) > 0
+      ? String(editingExpense.actual_cost_ttc)
+      : ''
+  );
   const [editExpReceiptFile, setEditExpReceiptFile] = useState<File | null>(null);
-  const [editExpExistingReceipt, setEditExpExistingReceipt] = useState<{ filename: string; originalName: string } | null>(null);
+  const [editExpExistingReceipt, setEditExpExistingReceipt] = useState<{ filename: string; originalName: string } | null>(
+    () =>
+      editingExpense?.receipt_filename
+        ? {
+            filename: editingExpense.receipt_filename,
+            originalName: editingExpense.receipt_original_name || editingExpense.receipt_filename,
+          }
+        : null
+  );
   const [editExpRemoveReceipt, setEditExpRemoveReceipt] = useState<boolean>(false);
 
   // Split across 2 dossiers (shared between Edit Activity & Edit Expense)

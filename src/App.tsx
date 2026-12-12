@@ -249,10 +249,21 @@ export function App() {
 
   const activateCabinetSession = async () => {
     setHydratingCloud(true);
-    try {
-      await hydrateBackendFromFirestore(true, false, 'cold_start');
-    } catch (err) {
-      console.warn('[Firestore] Hydratation initiale ignorée :', err);
+    let hydratedOk = false;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await hydrateBackendFromFirestore(true, false, 'cold_start');
+        hydratedOk = true;
+        break;
+      } catch (err) {
+        console.warn(`[Firestore] Hydratation initiale échouée (tentative ${attempt}/2) :`, err);
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+      }
+    }
+    if (!hydratedOk) {
+      console.error('[Firestore] Impossible d’hydrater le serveur au démarrage.');
     }
     await refreshData(false, true);
     setHydratingCloud(false);

@@ -158,18 +158,17 @@ async function fetchServerSyncStatus(): Promise<{
  * Prevents a freshly cold-started container (populated only with historical_seed.json) from
  * accepting a new pointage and then overwriting Firestore with stale seeded data!
  */
-export async function ensureServerHydratedBeforeWrite(): Promise<void> {
+export async function ensureServerHydratedBeforeWrite(forceCheck = false): Promise<boolean> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) return;
+  if (!user || !user.emailVerified || !isAuthorizedCabinetEmail(user.email)) return false;
 
   // Fast path: server was verified hydrated within the last 15 seconds (0 extra HTTP overhead during rapid pointage!)
-  if (knownServerCloudHydrated && Date.now() - lastServerCheckAt < 15000) {
-    return;
+  if (!forceCheck && knownServerCloudHydrated && Date.now() - lastServerCheckAt < 15000) {
+    return false;
   }
 
   if (activePreWriteHydrationPromise) {
-    await activePreWriteHydrationPromise;
-    return;
+    return activePreWriteHydrationPromise;
   }
 
   activePreWriteHydrationPromise = (async (): Promise<boolean> => {
@@ -194,18 +193,18 @@ export async function ensureServerHydratedBeforeWrite(): Promise<void> {
       return false;
     }
 
-    // Hydrate the freshly restarted server from Firestore BEFORE letting the new pointage/edit write!
+    // Hydrate the freshly restarted server from Firestore BEFORE letting any stale seeded data reach the UI or writes!
     const res = await hydrateBackendFromFirestore(true, false, 'cold_start');
     knownServerCloudHydrated = true;
     lastServerCheckAt = Date.now();
     if (res.hydrated && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('vp-cloud-rehydrated'));
     }
-    return res.hydrated;
+    return Boolean(res.hydrated);
   })();
 
   try {
-    await activePreWriteHydrationPromise;
+    return await activePreWriteHydrationPromise;
   } finally {
     activePreWriteHydrationPromise = null;
   }

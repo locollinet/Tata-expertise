@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   ArrowLeft, Clock, Receipt, FileText, Mail, Train, Plus, Trash2, Download,
   CheckCircle2, AlertCircle, Save, ExternalLink, Calendar, Copy, Check,
@@ -265,39 +265,66 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
 
   // Volet 1 (Page de garde — Synthesis Table)
   const [editingParties, setEditingParties] = useState(false);
+  const editingPartiesRef = useRef(false);
+  editingPartiesRef.current = editingParties;
   const [savingParties, setSavingParties] = useState(false);
-  const [selectedGuaranteesEdit, setSelectedGuaranteesEdit] = useState<string[]>(['RC']);
-  const [assignedModeEdit, setAssignedModeEdit] = useState<'Valentine' | 'Collaborateur'>('Valentine');
-  const [collabNameEdit, setCollabNameEdit] = useState('');
-  const [isJudicialEdit, setIsJudicialEdit] = useState(false);
-  const [coSignerEdit, setCoSignerEdit] = useState('');
-  const [clientName, setClientName] = useState('');
-  const [clientRef, setClientRef] = useState('');
-  const [clientContact, setClientContact] = useState('');
-  const [insurerCompany, setInsurerCompany] = useState('');
-  const [billingAddress, setBillingAddress] = useState('');
-  const [insuredParty, setInsuredParty] = useState('');
-  const [insuredContact, setInsuredContact] = useState('');
-  const [insuredRef, setInsuredRef] = useState('');
-  const [brokerName, setBrokerName] = useState('');
-  const [brokerRef, setBrokerRef] = useState('');
-  const [clientLawyer, setClientLawyer] = useState('');
-  const [courtReferenceEdit, setCourtReferenceEdit] = useState('');
-  const [judicialExpertEdit, setJudicialExpertEdit] = useState('');
-  const [incidentDateEdit, setIncidentDateEdit] = useState('');
-  const [receptionDateEdit, setReceptionDateEdit] = useState('');
-  const [descriptionEdit, setDescriptionEdit] = useState('');
-  const [preliminaryAnalysisEdit, setPreliminaryAnalysisEdit] = useState('');
-  const [pvDommagesDateEdit, setPvDommagesDateEdit] = useState('');
-  const [expertiseOperationsEdit, setExpertiseOperationsEdit] = useState<ExpertiseOperationRow[]>([]);
+  const [selectedGuaranteesEdit, setSelectedGuaranteesEdit] = useState<string[]>(() =>
+    initialMission ? parseGuaranteeTypes(initialMission.guarantee_type) : ['RC']
+  );
+  const [assignedModeEdit, setAssignedModeEdit] = useState<'Valentine' | 'Collaborateur'>(() => {
+    const a = String(initialMission?.assigned_to || 'Valentine').trim();
+    return a && a.toLowerCase() !== 'valentine' ? 'Collaborateur' : 'Valentine';
+  });
+  const [collabNameEdit, setCollabNameEdit] = useState(() => {
+    const a = String(initialMission?.assigned_to || '').trim();
+    return a && a.toLowerCase() !== 'valentine' && a !== 'Collaborateur' ? a : '';
+  });
+  const [isJudicialEdit, setIsJudicialEdit] = useState(() =>
+    Boolean(initialMission?.is_judicial || initialMission?.court_reference || initialMission?.judicial_expert)
+  );
+  const [coSignerEdit, setCoSignerEdit] = useState(() => initialMission?.co_signer || '');
+  const [clientName, setClientName] = useState(() => initialMission?.insurance_client || '');
+  const [clientRef, setClientRef] = useState(() => initialMission?.case_reference || '');
+  const [clientContact, setClientContact] = useState(() => initialMission?.client_contact || initialMission?.insurer_contact || '');
+  const [insurerCompany, setInsurerCompany] = useState(() => initialMission?.insurer_company || '');
+  const [billingAddress, setBillingAddress] = useState(() => initialMission?.billing_address || initialMission?.resolved_billing_address || '');
+  const [insuredParty, setInsuredParty] = useState(() => initialMission?.insured_party || '');
+  const [insuredContact, setInsuredContact] = useState(() => initialMission?.insured_contact || '');
+  const [insuredRef, setInsuredRef] = useState(() => initialMission?.insured_reference || '');
+  const [brokerName, setBrokerName] = useState(() => initialMission?.broker_name || '');
+  const [brokerRef, setBrokerRef] = useState(() => initialMission?.broker_reference || '');
+  const [clientLawyer, setClientLawyer] = useState(() => initialMission?.client_lawyer || '');
+  const [courtReferenceEdit, setCourtReferenceEdit] = useState(() => initialMission?.court_reference || '');
+  const [judicialExpertEdit, setJudicialExpertEdit] = useState(() => initialMission?.judicial_expert || '');
+  const [incidentDateEdit, setIncidentDateEdit] = useState(() => initialMission?.incident_date || '');
+  const [receptionDateEdit, setReceptionDateEdit] = useState(() => initialMission?.reception_date || '');
+  const [descriptionEdit, setDescriptionEdit] = useState(() => initialMission?.description || '');
+  const [preliminaryAnalysisEdit, setPreliminaryAnalysisEdit] = useState(() => initialMission?.preliminary_analysis || '');
+  const [pvDommagesDateEdit, setPvDommagesDateEdit] = useState(() => initialMission?.pv_dommages_date || '');
+  const [expertiseOperationsEdit, setExpertiseOperationsEdit] = useState<ExpertiseOperationRow[]>(() =>
+    Array.isArray(initialMission?.expertise_operations) && initialMission.expertise_operations.length > 0
+      ? initialMission.expertise_operations
+      : [
+          { id: 'op-1', label: '1', expertise_date: '', report_date: '', quantum: initialMission?.stake_amount ?? null, invoice_number: '', invoice_amount_ht: null, invoice_date: '' },
+          { id: 'op-2', label: '2', expertise_date: '', report_date: '', quantum: null, invoice_number: '', invoice_amount_ht: null, invoice_date: '' },
+          { id: 'op-3', label: '3', expertise_date: '', report_date: '', quantum: null, invoice_number: '', invoice_amount_ht: null, invoice_date: '' },
+          { id: 'op-def', label: 'Définitif', expertise_date: '', report_date: '', quantum: null, invoice_number: '', invoice_amount_ht: null, invoice_date: '' },
+        ]
+  );
   const [editingOperations, setEditingOperations] = useState(false);
-  const [missionCodeEdit, setMissionCodeEdit] = useState('');
-  const [missionTitleEdit, setMissionTitleEdit] = useState('');
-  const [adverseParties, setAdverseParties] = useState<AdverseParty[]>([]);
+  const editingOperationsRef = useRef(false);
+  editingOperationsRef.current = editingOperations;
+  const [missionCodeEdit, setMissionCodeEdit] = useState(() => initialMission?.code || '');
+  const [missionTitleEdit, setMissionTitleEdit] = useState(() => initialMission?.title || '');
+  const [adverseParties, setAdverseParties] = useState<AdverseParty[]>(() =>
+    Array.isArray(initialMission?.adverse_parties) ? initialMission.adverse_parties : []
+  );
 
   // Enjeu / Quantum
   const [showUpdateStake, setShowUpdateStake] = useState(false);
-  const [newStakeAmount, setNewStakeAmount] = useState('');
+  const [newStakeAmount, setNewStakeAmount] = useState(() =>
+    initialMission?.stake_amount ? String(initialMission.stake_amount) : ''
+  );
   const [newStakeNote, setNewStakeNote] = useState('');
 
   // Pointage, Frais & Tarifs
@@ -409,6 +436,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
   };
 
   const syncFormStateFromMission = (data: any) => {
+    if (!data) return;
     setSelectedGuaranteesEdit(parseGuaranteeTypes(data.guarantee_type));
     const assigned = (data.assigned_to || 'Valentine').trim();
     if (assigned && assigned.toLowerCase() !== 'valentine') {
@@ -422,7 +450,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
     setClientRef(data.case_reference || '');
     setClientContact(data.client_contact || data.insurer_contact || '');
     setInsurerCompany(data.insurer_company || '');
-    setBillingAddress(data.billing_address || '');
+    setBillingAddress(data.billing_address || data.resolved_billing_address || '');
     setInsuredParty(data.insured_party || '');
     setInsuredContact(data.insured_contact || '');
     setInsuredRef(data.insured_reference || '');
@@ -436,7 +464,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
     setDelivCoSigner(data.co_signer || '');
     setIncidentDateEdit(data.incident_date || '');
     setReceptionDateEdit(data.reception_date || '');
-    setDescriptionEdit(data.description || '');
+    setDescriptionEdit(data.description || data.summary || '');
     setPreliminaryAnalysisEdit(data.preliminary_analysis || '');
     setPvDommagesDateEdit(data.pv_dommages_date || '');
     const ops: ExpertiseOperationRow[] = Array.isArray(data.expertise_operations) && data.expertise_operations.length > 0
@@ -484,12 +512,42 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
     }
   };
 
-  const loadData = async (overrideId?: string) => {
+  const openPartiesEditor = () => {
+    if (mission) {
+      syncFormStateFromMission(mission);
+    }
+    setEditingParties(true);
+  };
+
+  const togglePartiesEditor = () => {
+    if (editingParties) {
+      setEditingParties(false);
+    } else {
+      openPartiesEditor();
+    }
+  };
+
+  const toggleOperationsEditor = () => {
+    if (editingOperations) {
+      setEditingOperations(false);
+    } else {
+      if (mission) {
+        syncFormStateFromMission(mission);
+      }
+      setEditingOperations(true);
+    }
+  };
+
+  const loadData = async (overrideId?: string, forceSyncForm = false) => {
     try {
-      const data = await api.getMission(overrideId || mission?.id || missionId);
+      const targetId = overrideId || missionId || mission?.id;
+      if (!targetId) return;
+      const data = await api.getMission(targetId);
       setMission(data);
       onCacheMission?.(data);
-      syncFormStateFromMission(data);
+      if (forceSyncForm || (!editingPartiesRef.current && !editingOperationsRef.current)) {
+        syncFormStateFromMission(data);
+      }
       runFinderDiffScan(data);
     } catch (err) {
       console.error(err);
@@ -499,12 +557,23 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
   };
 
   useEffect(() => {
-    if (initialMission && (!mission || mission.id !== missionId)) {
-      setMission(initialMission);
-      syncFormStateFromMission(initialMission);
+    const isSwitchingDossier = Boolean(mission && mission.id !== missionId && mission.code !== missionId);
+    if (isSwitchingDossier) {
+      editingPartiesRef.current = false;
+      editingOperationsRef.current = false;
+      setEditingParties(false);
+      setEditingOperations(false);
+    }
+    if (initialMission) {
+      if (!mission || isSwitchingDossier) {
+        setMission(initialMission);
+      }
+      if (isSwitchingDossier || (!editingPartiesRef.current && !editingOperationsRef.current)) {
+        syncFormStateFromMission(initialMission);
+      }
       setLoading(!initialMission.activities);
     }
-    loadData();
+    loadData(missionId, isSwitchingDossier);
 
     const handleRefreshEvent = () => {
       loadData();
@@ -516,6 +585,16 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
       window.removeEventListener('vp-local-sync-changed', handleRefreshEvent);
     };
   }, [missionId]);
+
+  useEffect(() => {
+    if (!mission && initialMission) {
+      setMission(initialMission);
+      if (!editingPartiesRef.current && !editingOperationsRef.current) {
+        syncFormStateFromMission(initialMission);
+      }
+      setLoading(!initialMission.activities);
+    }
+  }, [initialMission]);
 
   useEffect(() => {
     if (activeVolet === 'rapports' && mission?.id && !delivSubject && !delivLoading) {
@@ -825,7 +904,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
         trimmedCode,
         isJudicialEdit || Boolean(courtReferenceEdit.trim() || judicialExpertEdit.trim())
       );
-      await loadData(mission.id);
+      await loadData(mission.id, true);
       onDataChanged?.();
       void flushPendingSyncToFirestore();
       setEditingParties(false);
@@ -847,7 +926,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
       });
       setEditingOperations(false);
       showToast('Tableau des opérations d’expertise et commentaires enregistrés.');
-      loadData();
+      loadData(mission.id, true);
     } catch (err: any) {
       showToast(err.message, 'error');
     }
@@ -2444,7 +2523,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => setEditingParties(!editingParties)}
+                    onClick={togglePartiesEditor}
                     className="px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-[#0f3854] transition-colors cursor-pointer"
                   >
                     {editingParties ? 'Fermer l’édition' : '✎ Modifier la fiche de garde'}
@@ -2991,7 +3070,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                         </div>
                         <div className="flex items-baseline justify-between gap-2">
                           <span className="text-slate-500">Interlocuteur :</span>
-                          <span className="font-semibold text-[#0f3854] text-right">{mission.insurer_contact || '—'}</span>
+                          <span className="font-semibold text-[#0f3854] text-right">{mission.client_contact || mission.insurer_contact || '—'}</span>
                         </div>
                         <div className="flex items-baseline justify-between gap-2">
                           <span className="text-slate-500">Compagnie :</span>
@@ -3009,7 +3088,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                             <span className="text-slate-500">Adresse facturation :</span>
                             <button
                               type="button"
-                              onClick={() => setEditingParties(true)}
+                              onClick={openPartiesEditor}
                               className="text-[10px] font-bold text-[#0f3854] hover:underline cursor-pointer"
                             >
                               ✎ Modifier
@@ -3053,24 +3132,29 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                       </div>
 
                       {/* Tiers, Compagnie tiers, Expert tiers, Avocat tiers */}
+                      {(() => {
+                        const displayAdverse: AdverseParty[] = Array.isArray(mission.adverse_parties)
+                          ? mission.adverse_parties
+                          : adverseParties;
+                        return (
                       <div className="p-3.5 rounded-xl bg-slate-50/70 border border-slate-200/80 space-y-2">
                         <div className="flex items-center justify-between">
                           <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                            Tiers & Confrères ({adverseParties.length})
+                            Tiers & Confrères ({displayAdverse.length})
                           </span>
                           <button
                             type="button"
-                            onClick={() => setEditingParties(true)}
-                            className="text-[11px] font-semibold text-[#0f3854] hover:underline"
+                            onClick={openPartiesEditor}
+                            className="text-[11px] font-semibold text-[#0f3854] hover:underline cursor-pointer"
                           >
                             + Gérer les tiers
                           </button>
                         </div>
-                        {adverseParties.length === 0 ? (
+                        {displayAdverse.length === 0 ? (
                           <p className="text-slate-400 italic">Aucun tiers renseigné.</p>
                         ) : (
                           <div className="space-y-2 divide-y divide-slate-200/60">
-                            {adverseParties.map((ap, i) => (
+                            {displayAdverse.map((ap, i) => (
                               <div key={i} className={i > 0 ? 'pt-1.5 space-y-0.5' : 'space-y-0.5'}>
                                 <div className="flex items-center justify-between">
                                   <span className="font-bold text-slate-900">Tiers {i + 1} : {ap.party_name}</span>
@@ -3093,6 +3177,8 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                           </div>
                         )}
                       </div>
+                        );
+                      })()}
                     </div>
 
                     {/* Briève description & Analyse préliminaire */}
@@ -3130,7 +3216,7 @@ export const MissionDetailView: React.FC<MissionDetailViewProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setEditingOperations(!editingOperations)}
+                      onClick={toggleOperationsEditor}
                       className="px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-[#0f3854] self-start sm:self-auto cursor-pointer"
                     >
                       {editingOperations ? 'Fermer' : '✎ Mettre à jour le tableau / PV Dommages'}

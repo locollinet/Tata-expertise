@@ -477,47 +477,51 @@ export const ComptaView: React.FC = () => {
     const vat = parseFloat(editVat.replace(',', '.')) || 0;
     const ttc = Math.round((ht + vat) * 100) / 100;
 
-    if (editReceiptFile) {
-      const formData = new FormData();
-      formData.append('date', editDate);
-      formData.append('object', editObject);
-      formData.append('party', editParty);
-      formData.append('amount_ht', String(ht));
-      formData.append('vat_amount', String(vat));
-      formData.append('amount_ttc', String(ttc));
-      formData.append('comment', editComment);
-      formData.append('update_recurring_template', String(updateTemplateToo));
-      formData.append('receipt', editReceiptFile);
-      await api.updateAccountingEntry(editingEntry.id, formData);
+    try {
+      if (editReceiptFile) {
+        const formData = new FormData();
+        formData.append('date', editDate);
+        formData.append('object', editObject);
+        formData.append('party', editParty);
+        formData.append('amount_ht', String(ht));
+        formData.append('vat_amount', String(vat));
+        formData.append('amount_ttc', String(ttc));
+        formData.append('comment', editComment);
+        formData.append('update_recurring_template', String(updateTemplateToo));
+        formData.append('receipt', editReceiptFile);
+        await api.updateAccountingEntry(editingEntry.id, formData);
 
-      await syncComptaFileToMac({
-        month: selectedMonth,
-        subFolder: 'Justificatifs',
-        fileName: `${editDate}_${editParty.replace(/[^a-zA-Z0-9_-]/g, '_')}_${editReceiptFile.name}`,
-        data: editReceiptFile,
-        nativeOnly: true,
-      });
-    } else {
-      await api.updateAccountingEntry(editingEntry.id, {
-        date: editDate,
-        object: editObject,
-        party: editParty,
-        amount_ht: ht,
-        vat_amount: vat,
-        amount_ttc: ttc,
-        comment: editComment,
-        update_recurring_template: updateTemplateToo,
-      });
+        await syncComptaFileToMac({
+          month: selectedMonth,
+          subFolder: 'Justificatifs',
+          fileName: `${editDate}_${editParty.replace(/[^a-zA-Z0-9_-]/g, '_')}_${editReceiptFile.name}`,
+          data: editReceiptFile,
+          nativeOnly: true,
+        });
+      } else {
+        await api.updateAccountingEntry(editingEntry.id, {
+          date: editDate,
+          object: editObject,
+          party: editParty,
+          amount_ht: ht,
+          vat_amount: vat,
+          amount_ttc: ttc,
+          comment: editComment,
+          update_recurring_template: updateTemplateToo,
+        });
+      }
+      setEditingEntry(null);
+      setEditReceiptFile(null);
+      setFeedback(
+        updateTemplateToo
+          ? "Écriture et modèle d'abonnement récurrent mis à jour !"
+          : `Écriture modifiée ponctuellement pour ${monthLabels[selectedMonth] || selectedMonth} !`
+      );
+      setTimeout(() => setFeedback(null), 4000);
+      loadMonthData();
+    } catch (err: any) {
+      setFeedback(`Erreur modification écriture : ${err?.message || 'échec de la sauvegarde'}`);
     }
-    setEditingEntry(null);
-    setEditReceiptFile(null);
-    setFeedback(
-      updateTemplateToo
-        ? "Écriture et modèle d'abonnement récurrent mis à jour !"
-        : `Écriture modifiée ponctuellement pour ${monthLabels[selectedMonth] || selectedMonth} !`
-    );
-    setTimeout(() => setFeedback(null), 4000);
-    loadMonthData();
   };
 
   const handleQuickAttachReceipt = async (entry: AccountingEntry, file: File) => {
@@ -539,8 +543,12 @@ export const ComptaView: React.FC = () => {
   };
 
   const handleDeleteEntry = async (id: string) => {
-    await api.deleteAccountingEntry(id);
-    loadMonthData();
+    try {
+      await api.deleteAccountingEntry(id);
+      loadMonthData();
+    } catch (err: any) {
+      setFeedback(`Erreur suppression écriture : ${err?.message || 'échec de la suppression'}`);
+    }
   };
 
   const openEditRecurringModal = (rec: RecurringExpense) => {
@@ -563,48 +571,60 @@ export const ComptaView: React.FC = () => {
     const vat = parseFloat(recVat.replace(',', '.')) || 0;
     const ttc = Math.round((ht + vat) * 100) / 100;
 
-    if (editingRecurring.id === 'new') {
-      await api.addRecurringExpense({
-        object: recObject,
-        party: recParty,
-        frequency: recFreq,
-        day_of_month: parseInt(recDay, 10) || 5,
-        amount_ht: ht,
-        vat_rate: parseFloat(recVatRate) || 0,
-        vat_amount: vat,
-        amount_ttc: ttc,
-        effective_from: recEffectiveFrom,
-        comment: recComment,
-      });
-      setFeedback(`Abonnement récurrent enregistré à compter de ${recEffectiveFrom} (sans toucher au passé).`);
-    } else {
-      await api.updateRecurringExpense(editingRecurring.id, {
-        object: recObject,
-        party: recParty,
-        frequency: recFreq,
-        day_of_month: parseInt(recDay, 10) || 5,
-        amount_ht: ht,
-        vat_rate: parseFloat(recVatRate) || 0,
-        vat_amount: vat,
-        amount_ttc: ttc,
-        effective_from: recEffectiveFrom,
-        comment: recComment,
-      });
-      setFeedback(`Abonnement mis à jour à compter de ${recEffectiveFrom} (les mois passés restent inchangés).`);
+    try {
+      if (editingRecurring.id === 'new') {
+        await api.addRecurringExpense({
+          object: recObject,
+          party: recParty,
+          frequency: recFreq,
+          day_of_month: parseInt(recDay, 10) || 5,
+          amount_ht: ht,
+          vat_rate: parseFloat(recVatRate) || 0,
+          vat_amount: vat,
+          amount_ttc: ttc,
+          effective_from: recEffectiveFrom,
+          comment: recComment,
+        });
+        setFeedback(`Abonnement récurrent enregistré à compter de ${recEffectiveFrom} (sans toucher au passé).`);
+      } else {
+        await api.updateRecurringExpense(editingRecurring.id, {
+          object: recObject,
+          party: recParty,
+          frequency: recFreq,
+          day_of_month: parseInt(recDay, 10) || 5,
+          amount_ht: ht,
+          vat_rate: parseFloat(recVatRate) || 0,
+          vat_amount: vat,
+          amount_ttc: ttc,
+          effective_from: recEffectiveFrom,
+          comment: recComment,
+        });
+        setFeedback(`Abonnement mis à jour à compter de ${recEffectiveFrom} (les mois passés restent inchangés).`);
+      }
+      setEditingRecurring(null);
+      setTimeout(() => setFeedback(null), 4500);
+      loadMonthData();
+    } catch (err: any) {
+      setFeedback(`Erreur abonnement récurrent : ${err?.message || 'échec de la sauvegarde'}`);
     }
-    setEditingRecurring(null);
-    setTimeout(() => setFeedback(null), 4500);
-    loadMonthData();
   };
 
   const handleToggleRecurringActive = async (rec: RecurringExpense) => {
-    await api.updateRecurringExpense(rec.id, { active: !rec.active });
-    loadMonthData();
+    try {
+      await api.updateRecurringExpense(rec.id, { active: !rec.active });
+      loadMonthData();
+    } catch (err: any) {
+      setFeedback(`Erreur mise à jour abonnement : ${err?.message || 'échec'}`);
+    }
   };
 
   const handleDeleteRecurring = async (id: string) => {
-    await api.deleteRecurringExpense(id);
-    loadMonthData();
+    try {
+      await api.deleteRecurringExpense(id);
+      loadMonthData();
+    } catch (err: any) {
+      setFeedback(`Erreur suppression abonnement : ${err?.message || 'échec'}`);
+    }
   };
 
   const FR_MONTH_NAMES = [
